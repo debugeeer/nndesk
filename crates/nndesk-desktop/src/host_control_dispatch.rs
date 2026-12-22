@@ -453,6 +453,7 @@ pub(super) fn dispatch_authorized_side_effects(
                 payload,
                 WebRtcOfferDeps {
                     peer: Arc::clone(&ctx.peer_ctrl),
+                    session_id: ctx.session_id,
                     host_deps: ctx.deps.clone(),
                     drop_target_resolver: ctx.drop_target_resolver.clone(),
                     file_guard: Arc::clone(&ctx.file_guard),

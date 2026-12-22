@@ -301,23 +301,30 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                             let ext = peer_ext.clone();
                             let gate = args.clip_gate.clone();
                             let offer_epoch = epoch.clone();
-                            let maybe_msg = tokio::task::spawn_blocking(move || {
-                                let raw = sc.poll_changed_files().ok().flatten()?;
-                                if raw.is_empty() {
-                                    return None;
-                                }
+                            let (maybe_msg, retry_later) = tokio::task::spawn_blocking(move || {
+                                let raw = match sc.poll_changed_files() {
+                                    Ok(Some(paths)) if !paths.is_empty() => paths,
+                                    Ok(_) => return (None, false),
+                                    Err(err) => {
+                                        tracing::warn!(%err, "桌面被控端读取剪贴板文件失败，等待下一拍重试");
+                                        return (None, true);
+                                    }
+                                };
                                 let offer = || {
                                     let allowed = fg.replace_clipboard_offered_files(&raw);
                                     if allowed.is_empty() { return None; }
                                     sh.offer_paths(&allowed).to_control_message_for_peer(&ext, true)
                                 };
-                                if let (Some(gate), Some(token)) = (gate, offer_epoch) {
+                                let msg = if let (Some(gate), Some(token)) = (gate, offer_epoch) {
                                     gate.with_epoch(&token, offer).flatten()
-                                } else { offer() }
+                                } else { offer() };
+                                (msg, false)
                             })
                             .await
-                            .ok()
-                            .flatten();
+                            .unwrap_or((None, false));
+                            if retry_later {
+                                continue;
+                            }
                             if let Some(msg) = maybe_msg {
                                 if epoch.as_ref().is_some_and(|token| token.is_cancelled()) {
                                     args.local_clip_shelf.clear_and_withdraw();
@@ -334,6 +341,8 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                     tracing::warn!("发送剪贴板文件供给失败，保留轮询等待下一拍重试");
                                     continue;
                                 }
+                                // 已向对端发送文件供给，作废旧文本/图像出站去重缓存，避免后续复制相同文本被误判重复跳过。
+                                last_sent = None;
                                 last_polled_seq = seq_before;
                                 continue;
                             }

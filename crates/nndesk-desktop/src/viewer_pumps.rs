@@ -531,7 +531,6 @@ pub(crate) async fn start_viewer_pipelines(
                             })
                             .await;
                             if let Ok((cursor, message, retry_later)) = offer {
-                                last_files_seq = cursor;
                                 if retry_later {
                                     continue;
                                 }
@@ -539,7 +538,8 @@ pub(crate) async fn start_viewer_pipelines(
                                     tracing::debug!("主控端检测到本地剪贴板文件，正在下发 ClipboardVirtualFilesOffer");
                                     match send_clipboard_control(&t_clip, &c_clip, "clipboard_offer", &offer_msg).await {
                                         nndesk_application::ClipboardDelivery::Sent => {
-                                            // 已向对端发送文件供给，作废旧文本/图像出站去重缓存，防止后续重新复制同一段文本被误判重复跳过。
+                                            // 仅在真正发送成功后才提交文件游标与作废旧文本/图像出站去重缓存，发送失败保留旧游标自动重试。
+                                            last_files_seq = cursor;
                                             last_sent = None;
                                             last_polled_seq = seq_before;
                                             if let Some(seq) = seq_before {
@@ -551,6 +551,7 @@ pub(crate) async fn start_viewer_pipelines(
                                         nndesk_application::ClipboardDelivery::Cancelled => break,
                                     }
                                 }
+                                last_files_seq = cursor;
                             }
                         }
                         match clipboard.read().await {

@@ -278,17 +278,34 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                             let gate = args.clip_gate.clone();
                             let offer_epoch = epoch.clone();
                             match tokio::task::spawn_blocking(move || {
+                                // 慢速剪贴板读取与跨会话探针必须在 `ClipGate` 锁外执行，避免阻塞其他剪贴板事件。
+                                let raw_paths = match sc.poll_changed_files() {
+                                    Ok(Some(paths)) if !paths.is_empty() => paths,
+                                    Ok(_) => return crate::session_vclip_bridge::VirtualClipboardCollectOutcome::Empty,
+                                    Err(err) => {
+                                        tracing::warn!(%err, "无头被控端读取剪贴板文件列表失败，等待下一拍重试");
+                                        return crate::session_vclip_bridge::VirtualClipboardCollectOutcome::RetryLater;
+                                    }
+                                };
+                                let commit = || {
+                                    let safe_paths = fg.replace_clipboard_offered_files(&raw_paths);
+                                    if safe_paths.is_empty() {
+                                        tracing::warn!(
+                                            raw_count = raw_paths.len(),
+                                            "无头被控端剪贴板文件全部被安全策略过滤或无法规范化"
+                                        );
+                                        return crate::session_vclip_bridge::VirtualClipboardCollectOutcome::Empty;
+                                    }
+                                    match shelf.offer_paths(&safe_paths).to_control_message_for_peer(&caps, true) {
+                                        Some(msg) => crate::session_vclip_bridge::VirtualClipboardCollectOutcome::Offer(msg),
+                                        None => crate::session_vclip_bridge::VirtualClipboardCollectOutcome::Empty,
+                                    }
+                                };
                                 if let (Some(gate), Some(token)) = (gate, offer_epoch) {
-                                    gate.with_epoch(&token, || {
-                                        crate::session_vclip_bridge::collect_virtual_clipboard_tree_offer_outcome(
-                                            &sc, &fg, &shelf, &caps,
-                                        )
-                                    })
-                                    .unwrap_or(crate::session_vclip_bridge::VirtualClipboardCollectOutcome::Empty)
+                                    gate.with_epoch(&token, commit)
+                                        .unwrap_or(crate::session_vclip_bridge::VirtualClipboardCollectOutcome::Empty)
                                 } else {
-                                    crate::session_vclip_bridge::collect_virtual_clipboard_tree_offer_outcome(
-                                        &sc, &fg, &shelf, &caps,
-                                    )
+                                    commit()
                                 }
                             })
                             .await
