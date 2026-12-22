@@ -172,6 +172,7 @@ pub(crate) async fn dispatch_file_transfer_stream_with_guard(
         drop_target_resolver,
         file_guard,
         None,
+        false,
         cancel,
     )
     .await
@@ -184,6 +185,7 @@ pub(crate) async fn dispatch_file_transfer_stream_full(
     drop_target_resolver: Option<DropTargetDirResolver>,
     file_guard: Option<&HostFileAccessGuard>,
     shelf_ctx: Option<(&FileTransferService, &VirtualClipboardShelf)>,
+    report_resolved_path: bool,
     cancel: CancellationToken,
 ) -> Result<PathBuf, AppError> {
     let _ = dispatch_file_transfer_stream;
@@ -214,6 +216,7 @@ pub(crate) async fn dispatch_file_transfer_stream_full(
                 drop_target_resolver,
                 file_guard,
                 offer,
+                report_resolved_path,
                 cancel,
             )
             .await
@@ -270,6 +273,7 @@ pub(crate) async fn receive_file_from_offer(
     drop_target_resolver: Option<DropTargetDirResolver>,
     file_guard: Option<&HostFileAccessGuard>,
     offer: IncomingFileOffer,
+    report_resolved_path: bool,
     cancel: CancellationToken,
 ) -> Result<PathBuf, AppError> {
     let transfer_id = offer.transfer_id;
@@ -349,11 +353,28 @@ pub(crate) async fn receive_file_from_offer(
         };
     let mut writer = BufWriter::with_capacity(STREAMING_FILE_CHUNK_BYTES, file);
 
-    if let Err(err) = stream
-        .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Accept {
+    let accept_frame = if report_resolved_path {
+        let raw = dest_path.to_string_lossy();
+        let resolved_path = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            stripped.to_owned()
+        } else {
+            raw.into_owned()
+        };
+        FileTransferFrame::AcceptWithPath {
             transfer_id,
             resume_offset,
-        }))
+            resolved_path,
+        }
+    } else {
+        FileTransferFrame::Accept {
+            transfer_id,
+            resume_offset,
+        }
+    };
+    if let Err(err) = stream
+        .send_frame(&BulkFrame::FileTransfer(accept_frame))
         .await
     {
         drop(writer);

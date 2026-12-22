@@ -511,11 +511,11 @@ pub(crate) async fn start_viewer_pipelines(
                             let cursor = last_files_seq;
                             let offer = tokio::task::spawn_blocking(move || {
                                 let mut cursor = cursor;
-                                let paths = match sc.poll_changed_files_since(&mut cursor) {
-                                    Ok(paths) => paths,
+                                let (paths, retry_later) = match sc.poll_changed_files_since(&mut cursor) {
+                                    Ok(paths) => (paths, false),
                                     Err(error) => {
                                         tracing::warn!(%error, "读取主控端剪贴板文件失败，等待下一轮重试");
-                                        None
+                                        (None, true)
                                     }
                                 };
                                 let message = paths.filter(|paths| !paths.is_empty()).and_then(|paths| {
@@ -527,14 +527,20 @@ pub(crate) async fn start_viewer_pipelines(
                                         snap.to_control_message_for_peer(&ext_for_msg, false)
                                     }
                                 });
-                                (cursor, message)
+                                (cursor, message, retry_later)
                             })
                             .await;
-                            if let Ok((cursor, message)) = offer {
+                            if let Ok((cursor, message, retry_later)) = offer {
                                 last_files_seq = cursor;
+                                if retry_later {
+                                    continue;
+                                }
                                 if let Some(offer_msg) = message {
+                                    tracing::debug!("主控端检测到本地剪贴板文件，正在下发 ClipboardVirtualFilesOffer");
                                     match send_clipboard_control(&t_clip, &c_clip, "clipboard_offer", &offer_msg).await {
                                         nndesk_application::ClipboardDelivery::Sent => {
+                                            // 已向对端发送文件供给，作废旧文本/图像出站去重缓存，防止后续重新复制同一段文本被误判重复跳过。
+                                            last_sent = None;
                                             last_polled_seq = seq_before;
                                             if let Some(seq) = seq_before {
                                                 sess_clip.last_synced_clipboard_seq.store(seq, Ordering::Release);

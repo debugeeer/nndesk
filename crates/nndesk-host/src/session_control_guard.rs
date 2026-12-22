@@ -277,31 +277,47 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                             let caps = peer_caps.clone();
                             let gate = args.clip_gate.clone();
                             let offer_epoch = epoch.clone();
-                            if let Ok(Some(offer_msg)) = tokio::task::spawn_blocking(move || {
+                            match tokio::task::spawn_blocking(move || {
                                 if let (Some(gate), Some(token)) = (gate, offer_epoch) {
-                                    gate.with_epoch(&token, || crate::session_vclip_bridge::collect_virtual_clipboard_tree_offer(&sc, &fg, &shelf, &caps)).flatten()
+                                    gate.with_epoch(&token, || {
+                                        crate::session_vclip_bridge::collect_virtual_clipboard_tree_offer_outcome(
+                                            &sc, &fg, &shelf, &caps,
+                                        )
+                                    })
+                                    .unwrap_or(crate::session_vclip_bridge::VirtualClipboardCollectOutcome::Empty)
                                 } else {
-                                    crate::session_vclip_bridge::collect_virtual_clipboard_tree_offer(&sc, &fg, &shelf, &caps)
+                                    crate::session_vclip_bridge::collect_virtual_clipboard_tree_offer_outcome(
+                                        &sc, &fg, &shelf, &caps,
+                                    )
                                 }
                             })
                             .await
                             {
-                                if epoch.as_ref().is_some_and(|token| token.is_cancelled()) {
-                                    args.virtual_clip_shelf.clear_and_withdraw();
-                                    args.file_guard.clear_clipboard_offered_files();
+                                Ok(crate::session_vclip_bridge::VirtualClipboardCollectOutcome::Offer(offer_msg)) => {
+                                    if epoch.as_ref().is_some_and(|token| token.is_cancelled()) {
+                                        args.virtual_clip_shelf.clear_and_withdraw();
+                                        args.file_guard.clear_clipboard_offered_files();
+                                        continue;
+                                    }
+                                    if args
+                                        .webrtc_slot
+                                        .send_control_prefer_p2p(&args.peer, &offer_msg)
+                                        .await
+                                        .is_err()
+                                    {
+                                        // 瞬时拥塞/超时不得让剪贴板同步永久停摆。
+                                        tracing::warn!("发送被控端剪贴板文件供给失败，保留轮询等待下一拍重试");
+                                        continue;
+                                    }
+                                    last_sent = None;
+                                    last_polled_seq = seq_before;
                                     continue;
                                 }
-                                if args
-                                    .webrtc_slot
-                                    .send_control_prefer_p2p(&args.peer, &offer_msg)
-                                    .await
-                                    .is_err()
-                                {
-                                    // 瞬时拥塞/超时不得让剪贴板同步永久停摆。
-                                    tracing::warn!("发送被控端剪贴板文件供给失败，保留轮询等待下一拍重试");
+                                Ok(crate::session_vclip_bridge::VirtualClipboardCollectOutcome::RetryLater) => {
+                                    // 瞬时剪贴板锁冲突：不推进 `last_polled_seq`，下一拍自动重试。
+                                    continue;
                                 }
-                                last_polled_seq = seq_before;
-                                continue;
+                                Ok(crate::session_vclip_bridge::VirtualClipboardCollectOutcome::Empty) | Err(_) => {}
                             }
                         } else if peer_caps.supports(nndesk_protocol::FEAT_REMOTE_FILE_OFFER) {
                             let sc = Arc::clone(&args.clipboard);

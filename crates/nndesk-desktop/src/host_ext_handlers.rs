@@ -443,6 +443,7 @@ impl WebRtcSessionSlot {
                             local_clip_shelf: Some(Arc::clone(&local_clip_shelf)),
                             terminal_port: host_deps.terminal_port.clone(),
                             granted_mode,
+                            peer_supports_resolved_path: None,
                             cancel: cancel_in.child_token(),
                         };
                         tokio::spawn(async move {
