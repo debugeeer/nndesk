@@ -1,6 +1,8 @@
 //! 本机被远控桌面置顶安全胶囊窗生命周期编排（`windowing` 子模块）：
-//! - 当存在入站远控会话时，按 `388 × 44` 打开无标题栏置顶胶囊窗：macOS/Linux 保持顶部原位置与采集行为；
+//! - 当存在入站远控会话时，按 `388 × 44` 打开无标题栏置顶胶囊窗：
 //!   Windows 隐藏创建并在首帧后按主屏工作区底部居中无焦点显示（WDA_NONE 主控可见、本地输入保护 subclass）；
+//!   macOS 创建/重建时停靠主屏 `visibleFrame` 底部居中并启用 `NSWindowSharingReadOnly` 让远端主控可见（暂未接入本地输入隔离）；
+//!   Linux 保持顶部原位置与采集行为；
 //! - 后续 `1000ms` 读秒刷新仅幂等维护窗口属性与视图内容，不重置本地拖动后的位置；
 //! - 当全部入站远控会话结束或被主动踢出时，立即销毁关闭悬浮胶囊窗并刷新主控制台返回原导航页。
 //!
@@ -17,10 +19,12 @@ use nndesk_ui::{ActiveThemePreferences, HostControlledBannerView};
 use tracing::warn;
 
 use super::WindowRegistry;
+#[cfg(any(windows, target_os = "macos"))]
+use crate::win_window_ops::position_host_controlled_banner_window_initial;
 #[cfg(windows)]
 use crate::win_window_ops::{
     active_host_controlled_banner_local_press_generation, controlled_banner_window_hwnd,
-    position_host_controlled_banner_window_initial, show_host_controlled_banner_window_no_activate,
+    show_host_controlled_banner_window_no_activate,
     take_host_controlled_banner_action_authorization_for_generation,
 };
 use crate::{
@@ -248,9 +252,9 @@ pub(super) fn sync_incoming_host_banner(
     match gpui_kit::open_window(window_options, cx, move |window, cx| {
         let target_handle = window.window_handle();
         let configured = configure_host_controlled_banner_window(window);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let positioned = configured && position_host_controlled_banner_window_initial(window);
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let positioned = true;
         let ready = configured && positioned;
         #[cfg(windows)]

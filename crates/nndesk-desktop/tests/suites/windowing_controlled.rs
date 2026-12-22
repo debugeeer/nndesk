@@ -8,6 +8,7 @@ use super::{
     BannerClearOutcome, ControlledBannerSlot, ExistingBannerOutcome, clear_banner_if_matching,
     sync_existing_banner_slot,
 };
+use crate::win_window_ops::{MAC_BANNER_BOTTOM_MARGIN_PT, compute_mac_banner_bottom_center_origin};
 
 #[derive(Default)]
 struct FakeRegistry {
@@ -91,4 +92,75 @@ fn successful_refresh_keeps_slot_and_empty_slot_rebuilds() {
     let empty = RefCell::new(FakeRegistry::default());
     let outcome = sync_existing_banner_slot(&empty, |_, _| panic!("空槽位不得调用刷新闭包"));
     assert_eq!(outcome, ExistingBannerOutcome::Rebuild);
+}
+
+/// 标准 1680×1050 含菜单栏与 Dock 的 macOS 可见区，胶囊应底部居中并留出 16pt 安全边距。
+#[test]
+fn mac_banner_bottom_center_standard_visible_frame() {
+    let (x, y) = compute_mac_banner_bottom_center_origin(
+        0.0,
+        68.0,
+        1680.0,
+        957.0,
+        388.0,
+        44.0,
+        MAC_BANNER_BOTTOM_MARGIN_PT,
+    );
+    assert_eq!((x, y), (646.0, 84.0));
+}
+
+/// 窄屏（visible_w < win_w）下水平原点必须夹紧到 visible_x，不向左侧溢出可见区。
+#[test]
+fn mac_banner_bottom_center_clamps_narrow_screen() {
+    let (x, y) = compute_mac_banner_bottom_center_origin(
+        10.0,
+        40.0,
+        300.0,
+        600.0,
+        388.0,
+        44.0,
+        MAC_BANNER_BOTTOM_MARGIN_PT,
+    );
+    assert_eq!((x, y), (10.0, 56.0));
+}
+
+/// 矮屏（visible_h < win_h + margin）下垂直原点夹紧到 max_y 或 visible_y，防止顶边被裁出屏幕。
+#[test]
+fn mac_banner_bottom_center_clamps_short_screen() {
+    let (x, y) = compute_mac_banner_bottom_center_origin(
+        0.0,
+        68.0,
+        1280.0,
+        50.0,
+        388.0,
+        44.0,
+        MAC_BANNER_BOTTOM_MARGIN_PT,
+    );
+    assert_eq!((x, y), (446.0, 74.0));
+
+    let (x_ultra, y_ultra) = compute_mac_banner_bottom_center_origin(
+        0.0,
+        68.0,
+        1280.0,
+        30.0,
+        388.0,
+        44.0,
+        MAC_BANNER_BOTTOM_MARGIN_PT,
+    );
+    assert_eq!((x_ultra, y_ultra), (446.0, 68.0));
+}
+
+/// 负坐标或非零副屏原点下，结果保持相对于该屏幕 visibleFrame 正确居中与抬高。
+#[test]
+fn mac_banner_bottom_center_supports_negative_secondary_origin() {
+    let (x, y) = compute_mac_banner_bottom_center_origin(
+        -1920.0,
+        40.0,
+        1920.0,
+        1000.0,
+        388.0,
+        44.0,
+        MAC_BANNER_BOTTOM_MARGIN_PT,
+    );
+    assert_eq!((x, y), (-1154.0, 56.0));
 }

@@ -170,11 +170,49 @@ pub(crate) fn controlled_banner_window_hwnd(window: &gpui_kit::Window) -> Option
     resolve_verified_gpui_hwnd(window).map(|hwnd| hwnd as isize)
 }
 
+/// macOS 被控悬浮胶囊底部安全边距（AppKit 逻辑点，避开 Dock 与底部圆角）。
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MAC_BANNER_BOTTOM_MARGIN_PT: f64 = 16.0;
+
+/// 按 AppKit 左下原点坐标系计算被控胶囊在主屏 `visibleFrame` 底部居中的窗口原点：
+/// 自动夹紧进可见工作区，兼容窄屏、矮屏、负坐标与非零副屏原点。
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn compute_mac_banner_bottom_center_origin(
+    visible_x: f64,
+    visible_y: f64,
+    visible_w: f64,
+    visible_h: f64,
+    win_w: f64,
+    win_h: f64,
+    margin: f64,
+) -> (f64, f64) {
+    let finite_or_zero = |v: f64| if v.is_finite() { v } else { 0.0 };
+    let finite_non_neg = |v: f64| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    let vx = finite_or_zero(visible_x);
+    let vy = finite_or_zero(visible_y);
+    let vw = finite_non_neg(visible_w);
+    let vh = finite_non_neg(visible_h);
+    let ww = finite_non_neg(win_w);
+    let wh = finite_non_neg(win_h);
+    let safe_margin = finite_non_neg(margin);
+    let max_x = (vx + vw - ww).max(vx);
+    let x = (vx + (vw - ww) * 0.5).clamp(vx, max_x);
+    let max_y = (vy + vh - wh).max(vy);
+    let y = (vy + safe_margin).clamp(vy, max_y);
+    (x, y)
+}
+
 /// 对 GPUI 被控胶囊窗口执行首次主屏工作区底部居中定位。
 #[cfg(windows)]
 pub(crate) fn position_host_controlled_banner_window_initial(window: &gpui_kit::Window) -> bool {
     resolve_verified_gpui_hwnd(window)
         .is_some_and(|hwnd| position_host_controlled_banner_initial(hwnd as isize))
+}
+
+/// 对 macOS GPUI 被控胶囊窗口执行首次主屏 `visibleFrame` 底部居中定位（不重排刷新后的拖动位置）。
+#[cfg(target_os = "macos")]
+pub(crate) fn position_host_controlled_banner_window_initial(window: &gpui_kit::Window) -> bool {
+    crate::mac_window_ops::position_controlled_banner_initial(window)
 }
 
 /// 对 GPUI 被控胶囊窗口执行无焦点延迟显示。
@@ -186,7 +224,8 @@ pub(crate) fn show_host_controlled_banner_window_no_activate(window: &gpui_kit::
 
 /// 将桌面「本机被控中」悬浮胶囊窗配置为置顶安全提示窗：
 /// Windows 保持 HWND_TOPMOST、取消 WDA_EXCLUDEFROMCAPTURE（WDA_NONE）让主控端可见，并安装本地输入保护 subclass；
-/// macOS 保持 NSFloatingWindowLevel + NSWindowSharingNone 防采集；Linux 保持现有行为。
+/// macOS 使用 NSFloatingWindowLevel + NSWindowSharingReadOnly 对远端可见，并仅在创建/重建时停靠主屏 visibleFrame 底部居中；
+/// Linux 保持现有行为。
 pub fn configure_host_controlled_banner_window(window: &gpui_kit::Window) -> bool {
     #[cfg(windows)]
     {
@@ -197,8 +236,7 @@ pub fn configure_host_controlled_banner_window(window: &gpui_kit::Window) -> boo
     }
     #[cfg(target_os = "macos")]
     {
-        crate::mac_window_ops::configure_controlled_banner(window);
-        true
+        crate::mac_window_ops::configure_controlled_banner(window)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {

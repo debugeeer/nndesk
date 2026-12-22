@@ -12,6 +12,10 @@ use nndesk_domain::SessionId;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 pub(crate) use chrome::focus_session;
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) use chrome::position_host_controlled_banner_window_initial;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) use chrome::{MAC_BANNER_BOTTOM_MARGIN_PT, compute_mac_banner_bottom_center_origin};
 #[cfg(windows)]
 pub use chrome::{
     TaggedConsumptionSnapshot, active_host_controlled_banner_local_press_generation,
@@ -27,8 +31,7 @@ pub use chrome::{
 };
 #[cfg(windows)]
 pub(crate) use chrome::{
-    controlled_banner_window_hwnd, position_host_controlled_banner_window_initial,
-    show_host_controlled_banner_window_no_activate,
+    controlled_banner_window_hwnd, show_host_controlled_banner_window_no_activate,
 };
 
 #[cfg(windows)]
