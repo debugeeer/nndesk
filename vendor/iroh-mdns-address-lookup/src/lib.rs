@@ -58,7 +58,7 @@
 // NNDesk additions:
 // 1. `multicast_interfaces_v4` forwards selected LAN interfaces to `swarm_discovery::Discoverer::with_multicast_interfaces_v4`.
 // 2. Throttled subscriber heartbeat refresh (`SUBSCRIBER_REFRESH_INTERVAL`) for unchanged live peers so downstream TTL caches do not evict stable LAN peers after 30s.
-// 3. Initial `endpoint_addrs` snapshot replay on `Message::Subscribe` to eliminate the `build() -> subscribe()` startup race.
+// 3. Initial `endpoint_addrs` snapshot replay on `Message::Subscribe` to eliminate the `build() -> subscribe()` startup race (unicast only; must not update `last_subscriber_emit`).
 use std::{
     collections::{BTreeSet, HashMap},
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -421,8 +421,11 @@ impl MdnsAddressLookup {
                                 ?discovered_endpoint_id,
                                 "removing endpoint from Mdns address book"
                             );
-                            endpoint_addrs.remove(&discovered_endpoint_id);
-                            last_subscriber_emit.remove(&discovered_endpoint_id);
+                            expire_cached_endpoint(
+                                &mut endpoint_addrs,
+                                &mut last_subscriber_emit,
+                                &discovered_endpoint_id,
+                            );
                             subscribers.send(DiscoveryEvent::Expired {
                                 endpoint_id: discovered_endpoint_id,
                             });
@@ -503,29 +506,7 @@ impl MdnsAddressLookup {
                     }
                     Message::Subscribe(subscriber) => {
                         trace!("Mdns Message::Subscribe");
-                        let now = std::time::Instant::now();
-                        let mut closed = false;
-                        for (peer_id, item) in &endpoint_addrs {
-                            match subscriber.try_send(DiscoveryEvent::Discovered {
-                                endpoint_info: item.endpoint_info().clone(),
-                                last_updated: item.last_updated(),
-                            }) {
-                                Ok(()) => {
-                                    last_subscriber_emit.insert(*peer_id, now);
-                                }
-                                Err(TrySendError::Full(_)) => {
-                                    warn!(
-                                        ?peer_id,
-                                        "dropping initial mDNS replay event: subscriber channel full"
-                                    );
-                                }
-                                Err(TrySendError::Closed(_)) => {
-                                    closed = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if !closed {
+                        if replay_cached_endpoints(&endpoint_addrs, &subscriber) {
                             subscribers.push(subscriber);
                         }
                     }
@@ -635,6 +616,48 @@ fn should_emit_subscriber_discovery(
 ) -> bool {
     changed
         || last_emitted.is_none_or(|prev| now.saturating_duration_since(prev) >= refresh_interval)
+}
+
+/// 清理过期节点的地址缓存与广播心跳节流状态。
+///
+/// 与地址缓存同步移除节流时间戳，可避免失效节点残留占用状态表，
+/// 并确保后续在 `changed == false` 路径（例如刚经历一次 `Resolve` 去重后）
+/// 不会被旧时间戳误节流。
+fn expire_cached_endpoint(
+    endpoint_addrs: &mut HashMap<PublicKey, AddressLookupItem>,
+    last_subscriber_emit: &mut HashMap<PublicKey, std::time::Instant>,
+    endpoint_id: &PublicKey,
+) {
+    endpoint_addrs.remove(endpoint_id);
+    last_subscriber_emit.remove(endpoint_id);
+}
+
+/// 向新订阅者单播回放当前已缓存的节点快照，返回订阅端是否仍处于打开状态。
+///
+/// 刻意不接收也不写入 `last_subscriber_emit`：快照回放仅服务于单个新订阅者，
+/// 若更新全局广播心跳节流时间戳，会在订阅者频繁接入时饿死既有订阅者的周期性保活刷新。
+fn replay_cached_endpoints(
+    endpoint_addrs: &HashMap<PublicKey, AddressLookupItem>,
+    subscriber: &mpsc::Sender<DiscoveryEvent>,
+) -> bool {
+    for (peer_id, item) in endpoint_addrs {
+        match subscriber.try_send(DiscoveryEvent::Discovered {
+            endpoint_info: item.endpoint_info().clone(),
+            last_updated: item.last_updated(),
+        }) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                warn!(
+                    ?peer_id,
+                    "dropping initial mDNS replay event: subscriber channel full"
+                );
+            }
+            Err(TrySendError::Closed(_)) => {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Caches the latest discovery item for an endpoint.
@@ -851,6 +874,99 @@ mod tests {
             Some(t0),
             t0 + Duration::from_secs(5),
             interval
+        ));
+    }
+
+    #[test]
+    fn subscribe_snapshot_replay_does_not_starve_broadcast_heartbeat() {
+        let make_item = |seed: u8, port: u16| {
+            let id = iroh_base::SecretKey::from_bytes(&[seed; 32]).public();
+            let data = EndpointData::from_iter([iroh_base::TransportAddr::Ip(
+                ([192, 168, 1, seed], port).into(),
+            )]);
+            (
+                id,
+                AddressLookupItem::new(EndpointInfo::from_parts(id, data), NAME, Some(42)),
+            )
+        };
+        let (id_a, item_a) = make_item(11, 1234);
+        let (id_b, item_b) = make_item(12, 5678);
+
+        let mut endpoint_addrs = HashMap::new();
+        endpoint_addrs.insert(id_a, item_a.clone());
+
+        let t0 = std::time::Instant::now();
+        let mut last_subscriber_emit = HashMap::new();
+        last_subscriber_emit.insert(id_a, t0);
+
+        // Two new subscribers attach inside SUBSCRIBER_REFRESH_INTERVAL (e.g. at +2s and +4s).
+        for _ in 0..2 {
+            let (tx, mut rx) = mpsc::channel(4);
+            assert!(replay_cached_endpoints(&endpoint_addrs, &tx));
+            let event = rx.try_recv().expect("replayed discovery event");
+            assert_eq!(
+                event,
+                DiscoveryEvent::Discovered {
+                    endpoint_info: item_a.endpoint_info().clone(),
+                    last_updated: item_a.last_updated(),
+                }
+            );
+            assert!(rx.try_recv().is_err());
+        }
+
+        // Unicast replay must never advance the shared broadcast throttle timestamp.
+        assert_eq!(last_subscriber_emit.get(&id_a).copied(), Some(t0));
+        assert!(!should_emit_subscriber_discovery(
+            false,
+            last_subscriber_emit.get(&id_a).copied(),
+            t0 + Duration::from_secs(4),
+            SUBSCRIBER_REFRESH_INTERVAL
+        ));
+        assert!(should_emit_subscriber_discovery(
+            false,
+            last_subscriber_emit.get(&id_a).copied(),
+            t0 + SUBSCRIBER_REFRESH_INTERVAL,
+            SUBSCRIBER_REFRESH_INTERVAL
+        ));
+
+        // Full channel keeps the subscriber open and drops overflowing replay events.
+        endpoint_addrs.insert(id_b, item_b);
+        let (full_tx, mut full_rx) = mpsc::channel(1);
+        assert!(replay_cached_endpoints(&endpoint_addrs, &full_tx));
+        assert!(full_rx.try_recv().is_ok());
+        assert!(full_rx.try_recv().is_err());
+
+        // Closed channel reports closed so the actor skips registering the subscriber.
+        let (closed_tx, closed_rx) = mpsc::channel(4);
+        drop(closed_rx);
+        assert!(!replay_cached_endpoints(&endpoint_addrs, &closed_tx));
+    }
+
+    #[test]
+    fn expiry_clears_throttle_state_for_immediate_rediscovery() {
+        let id = iroh_base::SecretKey::from_bytes(&[13; 32]).public();
+        let data = EndpointData::from_iter([iroh_base::TransportAddr::Ip(
+            ([192, 168, 1, 13], 2345).into(),
+        )]);
+        let item = AddressLookupItem::new(EndpointInfo::from_parts(id, data), NAME, None);
+
+        let t0 = std::time::Instant::now();
+        let mut endpoint_addrs = HashMap::new();
+        endpoint_addrs.insert(id, item.clone());
+        let mut last_subscriber_emit = HashMap::new();
+        last_subscriber_emit.insert(id, t0);
+
+        expire_cached_endpoint(&mut endpoint_addrs, &mut last_subscriber_emit, &id);
+        assert!(!endpoint_addrs.contains_key(&id));
+        assert!(!last_subscriber_emit.contains_key(&id));
+
+        // Rediscovering immediately after expiry is both a cache change and unthrottled.
+        assert!(cache_discovery(&mut endpoint_addrs, item));
+        assert!(should_emit_subscriber_discovery(
+            false,
+            last_subscriber_emit.get(&id).copied(),
+            t0 + Duration::from_millis(100),
+            SUBSCRIBER_REFRESH_INTERVAL
         ));
     }
 
