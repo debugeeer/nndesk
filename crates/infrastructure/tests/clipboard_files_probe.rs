@@ -9,8 +9,30 @@ use nndesk_infrastructure::platform::clipboard_files::{
     HRESULT_DV_E_DVASPECT, HRESULT_DV_E_FORMATETC, HRESULT_DV_E_LINDEX, HRESULT_DV_E_TYMED,
     HRESULT_RPC_E_CHANGED_MODE, MAX_PROBE_RESPONSE_BYTES, OleGetDataDisposition, PROBE_PIPE_PREFIX,
     classify_ole_getdata_hresult, decide_clipboard_file_fallback, encode_probe_paths_bounded,
-    validate_probe_pipe_name,
+    is_ole_data_object_format_name_utf16, validate_probe_pipe_name,
 };
+
+#[test]
+fn ole_data_object_format_name_matches_ascii_case_insensitively() {
+    let to_utf16 = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+    assert!(is_ole_data_object_format_name_utf16(&to_utf16(
+        "DataObject"
+    )));
+    assert!(is_ole_data_object_format_name_utf16(&to_utf16(
+        "dataobject"
+    )));
+    assert!(is_ole_data_object_format_name_utf16(&to_utf16(
+        "DATAOBJECT"
+    )));
+    assert!(!is_ole_data_object_format_name_utf16(&to_utf16("")));
+    assert!(!is_ole_data_object_format_name_utf16(&to_utf16(
+        "DataObjectAttributes"
+    )));
+    assert!(!is_ole_data_object_format_name_utf16(&to_utf16(
+        "DataObjec"
+    )));
+    assert!(!is_ole_data_object_format_name_utf16(&[0x4E2D; 10]));
+}
 
 #[test]
 fn validate_probe_pipe_name_enforces_exact_prefix_and_32_hex_chars() {

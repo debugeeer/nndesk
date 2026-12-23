@@ -116,6 +116,19 @@ pub fn decide_clipboard_file_fallback(
     }
 }
 
+/// 零堆分配判断 UTF-16 剪贴板注册格式名是否为 `"DataObject"`（遵循 Windows 原子表 ASCII 大小写不敏感契约）。
+#[doc(hidden)]
+pub fn is_ole_data_object_format_name_utf16(units: &[u16]) -> bool {
+    const TARGET: &[u8] = b"DataObject";
+    if units.len() != TARGET.len() {
+        return false;
+    }
+    units
+        .iter()
+        .zip(TARGET.iter())
+        .all(|(&unit, &expected)| unit <= 0x7F && (unit as u8).eq_ignore_ascii_case(&expected))
+}
+
 /// 校验探针子进程接收的命名管道路径是否严格符合本机独占探针契约。
 ///
 /// 安全约束：仅允许 `\\.\pipe\nndesk-vclip-probe-<32 位 ASCII 十六进制字符>`（匹配 `Uuid::new_v4().simple()`），
