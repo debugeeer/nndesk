@@ -33,6 +33,9 @@ pub(crate) struct StandaloneClipboard {
     transport: Arc<dyn PeerTransport>,
     enabled: AtomicBool,
     features: Arc<AtomicU64>,
+    /// 当前会话最近一次成功向对端供给文件时的剪贴板序列号（`0` 表示无活跃文件供给序列）。
+    /// 用于拦截混合格式剪贴板（`CF_HDROP + CF_UNICODETEXT`）在粘贴前抢同步时重发同序列文本。
+    last_offered_file_seq: Arc<AtomicU64>,
     cancel: CancellationToken,
     active: Mutex<Option<ActiveClipboard>>,
     retired: Mutex<Vec<JoinHandle<()>>>,
@@ -52,6 +55,7 @@ impl StandaloneClipboard {
             transport,
             enabled: AtomicBool::new(false),
             features: Arc::new(AtomicU64::new(0)),
+            last_offered_file_seq: Arc::new(AtomicU64::new(0)),
             cancel,
             active: Mutex::new(None),
             retired: Mutex::new(Vec::new()),
@@ -132,6 +136,7 @@ impl StandaloneClipboard {
                 .unwrap_or_else(|poison| poison.into_inner())
                 .extend(tasks);
         }
+        self.last_offered_file_seq.store(0, Ordering::Release);
         self.mount.withdraw();
         if !enabled || self.cancel.is_cancelled() {
             return;
@@ -150,10 +155,11 @@ impl StandaloneClipboard {
         );
         let outbound = nndesk_infrastructure::ClipboardOutboundGuard::new();
         let poll = spawn_poll(
-            self.runtime.clone(),
+            self.runtime.clipboard.clone(),
             self.transport.clone(),
             shelf.clone(),
             self.features.clone(),
+            self.last_offered_file_seq.clone(),
             outbound.clone(),
             token.clone(),
         );
@@ -172,51 +178,19 @@ impl StandaloneClipboard {
     /// 无任何待写内容可等，于是必然粘贴旧内容。这里在串行写者（actor）内直接完成抢同步，
     /// 保证两条消息在同一条控制流上严格先后。
     pub(crate) async fn paste_sync(&self, cancel: &CancellationToken) {
-        use nndesk_infrastructure::platform::clipboard_privacy::PRE_PASTE_SYNC_BUDGET;
-
         if !self.enabled.load(Ordering::Acquire)
             || self.cancel.is_cancelled()
             || cancel.is_cancelled()
         {
             return;
         }
-        let deadline = tokio::time::Instant::now() + PRE_PASTE_SYNC_BUDGET;
-        // 不传历史游标：本会话可能因非剪贴板归属被宿主丢弃，粘贴时必须重新读取并重发。
-        let read = self
-            .runtime
-            .clipboard
-            .sync_before_paste(None, PRE_PASTE_SYNC_BUDGET);
-        let payload = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return,
-            result = read => result.ok().flatten(),
-        };
-        let Some(payload) = payload else {
-            return;
-        };
-        if !nndesk_infrastructure::clipboard_payload_fits_control_frame(&payload) {
-            tracing::warn!(
-                bytes = nndesk_application::clipboard_payload_len(&payload),
-                "单应用粘贴前剪贴板载荷超过单帧预算，本轮不同步"
-            );
-            return;
-        }
-        let message = ControlMessage::ClipboardUpdate(payload);
-        let sent = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return,
-            result = tokio::time::timeout_at(
-                deadline,
-                super::send_control(&self.transport, &message),
-            ) => result,
-        };
-        match sent {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "单应用粘贴前剪贴板同步发送失败，本轮按键继续转发");
-            }
-            Err(_) => tracing::warn!("单应用粘贴前剪贴板同步超时，本轮按键继续转发"),
-        }
+        paste_sync_with_clipboard(
+            &self.runtime.clipboard,
+            &self.transport,
+            &self.last_offered_file_seq,
+            cancel,
+        )
+        .await;
     }
 
     /// 先撤销权限和系统挂载，再在统一期限内回收任务，避免末窗关闭被单个任务拖住。
@@ -248,36 +222,101 @@ impl Drop for StandaloneClipboard {
         self.set_enabled(false);
     }
 }
+/// 执行单应用粘贴前抢同步：若当前序列号命中已成功供给文件的批次则直接跳过，避免同序列混合文本撤回对端挂载。
+async fn paste_sync_with_clipboard(
+    clipboard: &Arc<nndesk_infrastructure::SystemClipboardPort>,
+    transport: &Arc<dyn PeerTransport>,
+    last_offered_file_seq: &AtomicU64,
+    cancel: &CancellationToken,
+) {
+    use nndesk_infrastructure::platform::clipboard_privacy::PRE_PASTE_SYNC_BUDGET;
+
+    let current_seq = clipboard.change_sequence();
+    let offered_file_seq = last_offered_file_seq.load(Ordering::Acquire);
+    if crate::host_net_diag::should_skip_pre_paste_for_offered_files(current_seq, offered_file_seq)
+    {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + PRE_PASTE_SYNC_BUDGET;
+    // 不传历史游标：本会话可能因非剪贴板归属被宿主丢弃，粘贴时必须重新读取并重发。
+    let read = clipboard.sync_before_paste(None, PRE_PASTE_SYNC_BUDGET);
+    let payload = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        result = read => result.ok().flatten(),
+    };
+    let Some(payload) = payload else {
+        return;
+    };
+    if !nndesk_infrastructure::clipboard_payload_fits_control_frame(&payload) {
+        tracing::warn!(
+            bytes = nndesk_application::clipboard_payload_len(&payload),
+            "单应用粘贴前剪贴板载荷超过单帧预算，本轮不同步"
+        );
+        return;
+    }
+    let message = ControlMessage::ClipboardUpdate(payload);
+    let sent = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        result = tokio::time::timeout_at(
+            deadline,
+            super::send_control(transport, &message),
+        ) => result,
+    };
+    match sent {
+        Ok(Ok(())) => {
+            if let Some(seq) = current_seq
+                && offered_file_seq != 0
+                && offered_file_seq != seq
+            {
+                let _ = last_offered_file_seq.compare_exchange(
+                    offered_file_seq,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "单应用粘贴前剪贴板同步发送失败，本轮按键继续转发");
+        }
+        Err(_) => tracing::warn!("单应用粘贴前剪贴板同步超时，本轮按键继续转发"),
+    }
+}
+
 /// 文件读取或发送失败只停用本轮剪贴板同步，绝不取消共享 RemoteApp 会话；用户切回可重建启用周期。
 fn spawn_poll(
-    runtime: Arc<DesktopRuntime>,
+    clipboard: Arc<nndesk_infrastructure::SystemClipboardPort>,
     transport: Arc<dyn PeerTransport>,
     shelf: Arc<VirtualClipboardShelf>,
     features: Arc<AtomicU64>,
+    last_offered_file_seq: Arc<AtomicU64>,
     outbound: nndesk_infrastructure::ClipboardOutboundGuard,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(250));
-        // 文件游标按会话独立：Desktop 与 RemoteApp 共享同一剪贴板端口时不得互相吞掉 Explorer 复制。
+        // 文件游标与轮询序列号按会话独立：防止共享端口互相吞文件，并阻断混合格式同序列文本覆写货架。
         let mut files_cursor: Option<u64> = None;
+        let mut last_polled_seq: Option<u64> = None;
         let mut last_sent: Option<(u64, blake3::Hash)> = None;
         loop {
             tokio::select! { biased; _ = cancel.cancelled() => break, _ = interval.tick() => {} }
             if features.load(Ordering::Acquire) & FEAT_BIDIR_VIRTUAL_FILE_TREE != 0 {
-                let clipboard = runtime.clipboard.clone();
+                let clipboard_bg = clipboard.clone();
                 let shelf_bg = shelf.clone();
                 let cancelled = cancel.clone();
                 let features_bg = features.clone();
                 let bits = features.load(Ordering::Acquire);
-                let seq_before = runtime.clipboard.change_sequence();
+                let seq_before = clipboard.change_sequence();
                 let prev_cursor = files_cursor;
                 let result = tokio::task::spawn_blocking(move || {
                     use crate::host_net_diag::{
                         ClipboardPostReadGate, evaluate_clipboard_slow_read_gate,
                     };
                     let mut cursor = prev_cursor;
-                    let paths = match clipboard.poll_changed_files_since(&mut cursor) {
+                    let paths = match clipboard_bg.poll_changed_files_since(&mut cursor) {
                         Ok(paths) => paths,
                         Err(error) => {
                             tracing::warn!(%error, "读取单应用剪贴板文件失败，等待下一拍重试");
@@ -291,7 +330,7 @@ fn spawn_poll(
                         return if evaluate_clipboard_slow_read_gate(
                             live_ok,
                             seq_before,
-                            clipboard.change_sequence(),
+                            clipboard_bg.change_sequence(),
                         ) == ClipboardPostReadGate::Proceed
                         {
                             (cursor, None, false)
@@ -306,47 +345,58 @@ fn spawn_poll(
                     if evaluate_clipboard_slow_read_gate(
                         live_ok,
                         seq_before,
-                        clipboard.change_sequence(),
+                        clipboard_bg.change_sequence(),
                     ) != ClipboardPostReadGate::Proceed
                     {
                         return (prev_cursor, None, true);
                     }
                     let snapshot = shelf_bg.commit_prepared_offer(prepared);
-                    (
-                        cursor,
-                        snapshot.to_control_message_for_peer(
-                            &PeerCapabilitiesExtInfo {
-                                feature_bits: bits,
-                                ..Default::default()
-                            },
-                            false,
-                        ),
+                    let offer_id = snapshot.offer_id;
+                    let message = snapshot.to_control_message_for_peer(
+                        &PeerCapabilitiesExtInfo {
+                            feature_bits: bits,
+                            ..Default::default()
+                        },
                         false,
-                    )
+                    );
+                    if message.is_none() {
+                        shelf_bg.revoke_offer(offer_id);
+                    }
+                    (cursor, message.map(|msg| (offer_id, msg)), false)
                 })
                 .await;
                 match result {
                     Ok((_, _, true)) => continue,
-                    Ok((cursor, Some(message), false)) => {
+                    Ok((cursor, Some((offer_id, message)), false)) => {
                         if cancel.is_cancelled()
                             || features.load(Ordering::Acquire) & FEAT_BIDIR_VIRTUAL_FILE_TREE == 0
-                            || runtime.clipboard.change_sequence() != seq_before
                         {
                             shelf.clear_and_withdraw();
+                            last_offered_file_seq.store(0, Ordering::Release);
                             continue;
                         }
-                        // 仅在真正发送成功后才提交文件游标并重置旧文本/图像去重缓存，发送失败保留旧游标自动重试。
+                        if clipboard.change_sequence() != seq_before {
+                            shelf.revoke_offer(offer_id);
+                            continue;
+                        }
+                        // 仅在真正发送成功后才提交文件游标、同序列防重放游标并重置旧文本/图像去重缓存。
                         if !send_clipboard_control(&transport, &message, &cancel).await {
+                            shelf.revoke_offer(offer_id);
                             continue;
                         }
                         files_cursor = cursor;
+                        last_polled_seq = seq_before;
+                        last_offered_file_seq.store(
+                            seq_before.filter(|&seq| seq != 0).unwrap_or(0),
+                            Ordering::Release,
+                        );
                         last_sent = None;
                         continue;
                     }
                     Ok((cursor, None, false)) => {
                         if cancel.is_cancelled()
                             || features.load(Ordering::Acquire) & FEAT_BIDIR_VIRTUAL_FILE_TREE == 0
-                            || runtime.clipboard.change_sequence() != seq_before
+                            || clipboard.change_sequence() != seq_before
                         {
                             continue;
                         }
@@ -358,24 +408,33 @@ fn spawn_poll(
                     }
                 }
             }
-            let text_seq_before = runtime.clipboard.change_sequence();
-            match runtime.clipboard.poll_changed().await {
+            let text_seq_before = clipboard.change_sequence();
+            if crate::host_net_diag::should_skip_poll_for_same_seq(text_seq_before, last_polled_seq)
+            {
+                continue;
+            }
+            match clipboard.poll_changed().await {
                 Ok(Some(payload)) => {
-                    if cancel.is_cancelled()
-                        || runtime.clipboard.change_sequence() != text_seq_before
-                    {
+                    if cancel.is_cancelled() || clipboard.change_sequence() != text_seq_before {
                         continue;
                     }
                     shelf.clear_and_withdraw();
+                    last_offered_file_seq.store(0, Ordering::Release);
                     if !nndesk_infrastructure::clipboard_payload_fits_control_frame(&payload) {
                         tracing::warn!(
                             bytes = nndesk_application::clipboard_payload_len(&payload),
                             "单应用剪贴板载荷超过单帧预算，本轮跳过同步"
                         );
+                        if text_seq_before.is_some_and(|seq| seq != 0) {
+                            last_polled_seq = text_seq_before;
+                        }
                         continue;
                     }
                     let digest = fast_payload_hash(&payload);
                     if outbound.is_duplicate(last_sent, digest) {
+                        if text_seq_before.is_some_and(|seq| seq != 0) {
+                            last_polled_seq = text_seq_before;
+                        }
                         continue;
                     }
                     if !send_clipboard_control(
@@ -388,8 +447,27 @@ fn spawn_poll(
                         continue;
                     }
                     last_sent = Some((outbound.generation(), digest));
+                    if text_seq_before.is_some_and(|seq| seq != 0) {
+                        last_polled_seq = text_seq_before;
+                    }
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    if cancel.is_cancelled() || clipboard.change_sequence() != text_seq_before {
+                        continue;
+                    }
+                    if let Some(seq) = text_seq_before.filter(|&seq| seq != 0) {
+                        last_polled_seq = Some(seq);
+                        let offered = last_offered_file_seq.load(Ordering::Acquire);
+                        if offered != 0 && offered != seq {
+                            let _ = last_offered_file_seq.compare_exchange(
+                                offered,
+                                0,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            );
+                        }
+                    }
+                }
                 Err(error) => tracing::warn!(%error, "读取单应用剪贴板失败"),
             }
         }

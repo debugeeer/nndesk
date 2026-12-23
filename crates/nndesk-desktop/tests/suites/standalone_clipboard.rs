@@ -261,3 +261,157 @@ fn paste_key_classification_matches_desktop_hook() {
     assert!(!is_paste_input(&plain_v));
     assert!(!is_paste_input(&ctrl_v_released));
 }
+
+/// 同时含 `CF_HDROP` 与 `CF_UNICODETEXT` 的模拟后端，用于验证单应用混合格式防重放与粘贴前抢同步跳过。
+struct MixedFormatClipboardBackend {
+    seq: AtomicU64,
+    text: std::sync::Mutex<Option<ClipboardPayload>>,
+    files: std::sync::Mutex<Vec<std::path::PathBuf>>,
+    text_reads: AtomicUsize,
+}
+
+impl MixedFormatClipboardBackend {
+    fn new(seq: u64, text: ClipboardPayload, files: Vec<std::path::PathBuf>) -> Self {
+        Self {
+            seq: AtomicU64::new(seq),
+            text: std::sync::Mutex::new(Some(text)),
+            files: std::sync::Mutex::new(files),
+            text_reads: AtomicUsize::new(0),
+        }
+    }
+
+    fn set_text_copy(&self, seq: u64, text: ClipboardPayload) {
+        *self.text.lock().unwrap_or_else(|p| p.into_inner()) = Some(text);
+        self.files.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        self.seq.store(seq, Ordering::SeqCst);
+    }
+
+    fn set_files_copy(&self, seq: u64, files: Vec<std::path::PathBuf>, text: ClipboardPayload) {
+        *self.text.lock().unwrap_or_else(|p| p.into_inner()) = Some(text);
+        *self.files.lock().unwrap_or_else(|p| p.into_inner()) = files;
+        self.seq.store(seq, Ordering::SeqCst);
+    }
+}
+
+impl nndesk_infrastructure::ClipboardBackend for MixedFormatClipboardBackend {
+    fn read_raw(&self) -> Result<Option<ClipboardPayload>, nndesk_infrastructure::InfraError> {
+        self.text_reads.fetch_add(1, Ordering::SeqCst);
+        Ok(self.text.lock().unwrap_or_else(|p| p.into_inner()).clone())
+    }
+
+    fn write_raw(
+        &self,
+        payload: &ClipboardPayload,
+    ) -> Result<(), nndesk_infrastructure::InfraError> {
+        *self.text.lock().unwrap_or_else(|p| p.into_inner()) = Some(payload.clone());
+        self.seq.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn change_sequence(&self) -> Option<u64> {
+        Some(self.seq.load(Ordering::SeqCst))
+    }
+
+    fn read_files_raw(&self) -> Result<Vec<std::path::PathBuf>, nndesk_infrastructure::InfraError> {
+        Ok(self.files.lock().unwrap_or_else(|p| p.into_inner()).clone())
+    }
+}
+
+/// 验证单应用混合格式剪贴板连续多轮轮询只发送文件 Offer、不落入文本分支且不清空货架；
+/// 同序列号粘贴前抢同步跳过文本重发，而新文本序列号仍正常抢同步并清零 `last_offered_file_seq`。
+#[tokio::test]
+async fn standalone_mixed_format_poll_and_prepaste_preserve_file_offer() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let file_a = temp.path().join("alpha.txt");
+    let file_b = temp.path().join("bravo.txt");
+    std::fs::write(&file_a, b"alpha").expect("write alpha");
+    std::fs::write(&file_b, b"bravo").expect("write bravo");
+
+    let backend = Arc::new(MixedFormatClipboardBackend::new(
+        10,
+        ClipboardPayload::Text(file_a.to_string_lossy().into_owned()),
+        vec![file_a.clone()],
+    ));
+    let clipboard = Arc::new(nndesk_infrastructure::SystemClipboardPort::with_backend(
+        backend.clone(),
+    ));
+    let peer = Arc::new(RecordingPeer::new(0));
+    let transport: Arc<dyn PeerTransport> = peer.clone();
+    let shelf = Arc::new(VirtualClipboardShelf::new());
+    let features = Arc::new(AtomicU64::new(FEAT_BIDIR_VIRTUAL_FILE_TREE));
+    let last_offered_file_seq = Arc::new(AtomicU64::new(0));
+    let outbound = nndesk_infrastructure::ClipboardOutboundGuard::new();
+    let cancel = CancellationToken::new();
+
+    let poll = spawn_poll(
+        clipboard.clone(),
+        transport.clone(),
+        shelf.clone(),
+        features.clone(),
+        last_offered_file_seq.clone(),
+        outbound,
+        cancel.clone(),
+    );
+
+    // 连续等待至少 3 个轮询周期（> 600ms）：第 1 轮发文件 Offer，第 2/3 轮绝不落入文本分支。
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    assert_eq!(last_offered_file_seq.load(Ordering::Acquire), 10);
+    assert_eq!(backend.text_reads.load(Ordering::SeqCst), 0);
+    assert!(
+        shelf
+            .authorize_stream_source(&file_a.to_string_lossy())
+            .is_ok()
+    );
+    let sent_after_poll = peer.sent();
+    assert_eq!(sent_after_poll.len(), 1);
+    assert!(matches!(
+        sent_after_poll[0],
+        ControlMessage::ClipboardVirtualFilesOffer {
+            withdrawn: false,
+            ..
+        }
+    ));
+
+    // 同序列号 10 触发粘贴前抢同步：必须直接跳过，不发出 ClipboardUpdate。
+    paste_sync_with_clipboard(&clipboard, &transport, &last_offered_file_seq, &cancel).await;
+    assert_eq!(backend.text_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(peer.sent().len(), 1);
+
+    // 制造发送失败的候选 B：仅撤销 B，不清空历史有效 A。
+    peer.fail_first.store(usize::MAX, Ordering::SeqCst);
+    backend.set_files_copy(
+        11,
+        vec![file_b.clone()],
+        ClipboardPayload::Text(file_b.to_string_lossy().into_owned()),
+    );
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(
+        shelf
+            .authorize_stream_source(&file_b.to_string_lossy())
+            .is_err()
+    );
+    assert!(
+        shelf
+            .authorize_stream_source(&file_a.to_string_lossy())
+            .is_ok()
+    );
+
+    // 恢复传输并切换到新文本序列号 12：粘贴前抢同步必须正常发送文本并清零 last_offered_file_seq。
+    peer.fail_first.store(0, Ordering::SeqCst);
+    backend.set_text_copy(
+        12,
+        ClipboardPayload::Text("fresh-standalone-text".to_owned()),
+    );
+    paste_sync_with_clipboard(&clipboard, &transport, &last_offered_file_seq, &cancel).await;
+    assert_eq!(last_offered_file_seq.load(Ordering::Acquire), 0);
+    assert!(peer.sent().iter().any(|msg| {
+        matches!(
+            msg,
+            ControlMessage::ClipboardUpdate(ClipboardPayload::Text(text))
+                if text == "fresh-standalone-text"
+        )
+    }));
+
+    cancel.cancel();
+    let _ = poll.await;
+}

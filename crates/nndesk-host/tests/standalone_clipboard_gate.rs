@@ -249,3 +249,78 @@ fn slow_prepare_does_not_block_disable_and_stale_epoch_commit_is_rejected() {
             .is_ok()
     );
 }
+
+/// 验证修订号绑定的白名单回滚：候选 B 漂移/发送失败时恢复 A，但禁用清空后的晚到回滚绝不复活 A。
+#[test]
+fn whitelist_rollback_preserves_offer_a_and_never_resurrects_after_clear() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let file_a = temp.path().join("a.txt");
+    let file_b = temp.path().join("b.txt");
+    std::fs::write(&file_a, b"alpha").expect("write a");
+    std::fs::write(&file_b, b"bravo").expect("write b");
+
+    let guard = HostFileAccessGuard::with_policy(HostFileAccessPolicy {
+        forbidden_roots: Vec::new(),
+        allowed_roots: None,
+        session_trust: FileSessionTrust::AssistPin,
+        allow_assist_file_transfer: false,
+    });
+    let shelf = VirtualClipboardShelf::new();
+
+    let paths_a = guard.prepare_clipboard_offered_files(std::slice::from_ref(&file_a));
+    let canonical_a = paths_a[0].clone();
+    let _rb_a = guard
+        .commit_clipboard_offered_files_with_rollback(&paths_a)
+        .expect("rollback token for A");
+    let snap_a = shelf.offer_paths(&paths_a);
+
+    // 连续 6 次提交候选 B 后漂移/发送失败并回滚：B 不可读，A 在货架与白名单中始终有效。
+    let paths_b = guard.prepare_clipboard_offered_files(std::slice::from_ref(&file_b));
+    let canonical_b = paths_b[0].clone();
+    for _ in 0..6 {
+        let rb_b = guard
+            .commit_clipboard_offered_files_with_rollback(&paths_b)
+            .expect("rollback token for B");
+        let snap_b = shelf.offer_paths(&paths_b);
+        assert_ne!(snap_a.offer_id, snap_b.offer_id);
+        assert!(shelf.revoke_offer(snap_b.offer_id));
+        assert!(guard.rollback_clipboard_offered_files(rb_b));
+        assert!(
+            guard
+                .authorize(&file_a, FileAccessOperation::ReadDownload)
+                .is_ok()
+        );
+        assert!(
+            guard
+                .authorize(&file_b, FileAccessOperation::ReadDownload)
+                .is_err()
+        );
+        assert!(
+            shelf
+                .authorize_stream_source(&canonical_a.to_string_lossy())
+                .is_ok()
+        );
+        assert!(
+            shelf
+                .authorize_stream_source(&canonical_b.to_string_lossy())
+                .is_err()
+        );
+    }
+
+    // 若候选 B 提交后会话被关闭/清空，晚到回滚必须失败且不得复活 A。
+    let rb_stale = guard
+        .commit_clipboard_offered_files_with_rollback(&paths_b)
+        .expect("rollback token before clear");
+    guard.clear_clipboard_offered_files();
+    assert!(!guard.rollback_clipboard_offered_files(rb_stale));
+    assert!(
+        guard
+            .authorize(&file_a, FileAccessOperation::ReadDownload)
+            .is_err()
+    );
+    assert!(
+        guard
+            .authorize(&file_b, FileAccessOperation::ReadDownload)
+            .is_err()
+    );
+}

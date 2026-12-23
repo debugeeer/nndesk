@@ -266,10 +266,39 @@ pub(crate) struct ClipboardTxArgs {
 
 /// 两阶段剪贴板文件准备与短提交后的单步结果。
 enum HostFileOfferStep {
-    Offer(ControlMessage),
-    Legacy(Vec<nndesk_protocol::OfferedRemoteFile>),
+    Offer {
+        offer_id: u64,
+        message: ControlMessage,
+        rollback: Option<nndesk_infrastructure::ClipboardOfferRollback>,
+    },
+    Legacy {
+        files: Vec<nndesk_protocol::OfferedRemoteFile>,
+        rollback: Option<nndesk_infrastructure::ClipboardOfferRollback>,
+    },
     Empty,
     Skip,
+}
+
+/// 在当前启用代次内按修订号回滚失败/漂移候选的白名单提交；若代次已取消则放弃回滚，绝不复活旧授权。
+fn rollback_file_guard_if_live(
+    file_guard: &nndesk_infrastructure::HostFileAccessGuard,
+    gate: Option<&Arc<crate::host_pumps::clip_bulk::ClipGate>>,
+    epoch: Option<&CancellationToken>,
+    rollback: Option<nndesk_infrastructure::ClipboardOfferRollback>,
+) {
+    let Some(rollback) = rollback else {
+        return;
+    };
+    match (gate, epoch) {
+        (Some(gate), Some(token)) => {
+            let _ = gate.with_epoch(token, || {
+                file_guard.rollback_clipboard_offered_files(rollback)
+            });
+        }
+        _ => {
+            let _ = file_guard.rollback_clipboard_offered_files(rollback);
+        }
+    }
 }
 
 /// 复核桌面内嵌被控端当前剪贴板同步实时状态；文件供给分支额外要求 `allow_file_transfer` 仍开启。
@@ -391,14 +420,31 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                         fg.commit_clipboard_offered_files(&[]);
                                         return HostFileOfferStep::Empty;
                                     }
-                                    fg.commit_clipboard_offered_files(&prepared_paths);
-                                    match prepared_offer
-                                        .and_then(|prep| {
-                                            sh.commit_prepared_offer(prep)
-                                                .to_control_message_for_peer(&ext, true)
-                                        }) {
-                                        Some(msg) => HostFileOfferStep::Offer(msg),
-                                        None => HostFileOfferStep::Empty,
+                                    let rollback = fg
+                                        .commit_clipboard_offered_files_with_rollback(
+                                            &prepared_paths,
+                                        );
+                                    let Some(prep) = prepared_offer else {
+                                        if let Some(rollback) = rollback {
+                                            fg.rollback_clipboard_offered_files(rollback);
+                                        }
+                                        return HostFileOfferStep::Empty;
+                                    };
+                                    let snapshot = sh.commit_prepared_offer(prep);
+                                    let offer_id = snapshot.offer_id;
+                                    match snapshot.to_control_message_for_peer(&ext, true) {
+                                        Some(message) => HostFileOfferStep::Offer {
+                                            offer_id,
+                                            message,
+                                            rollback,
+                                        },
+                                        None => {
+                                            sh.revoke_offer(offer_id);
+                                            if let Some(rollback) = rollback {
+                                                fg.rollback_clipboard_offered_files(rollback);
+                                            }
+                                            HostFileOfferStep::Empty
+                                        }
                                     }
                                 };
                                 match (&gate, &offer_epoch) {
@@ -419,13 +465,27 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                             };
                             match step {
                                 HostFileOfferStep::Skip => continue,
-                                HostFileOfferStep::Offer(msg) => {
-                                    if !desktop_host_clipboard_live(&args, epoch.as_ref(), true)
-                                        || args.clipboard.change_sequence() != seq_before
-                                        || sys_clip.change_sequence() != sys_seq_before
-                                    {
+                                HostFileOfferStep::Offer {
+                                    offer_id,
+                                    message: msg,
+                                    rollback,
+                                } => {
+                                    if !desktop_host_clipboard_live(&args, epoch.as_ref(), true) {
                                         args.local_clip_shelf.clear_and_withdraw();
                                         args.file_guard.clear_clipboard_offered_files();
+                                        continue;
+                                    }
+                                    if args.clipboard.change_sequence() != seq_before
+                                        || sys_clip.change_sequence() != sys_seq_before
+                                    {
+                                        // 仅候选失效：精确撤销本批候选快照并回滚白名单，保留历史有效 A。
+                                        args.local_clip_shelf.revoke_offer(offer_id);
+                                        rollback_file_guard_if_live(
+                                            &args.file_guard,
+                                            args.clip_gate.as_ref(),
+                                            epoch.as_ref(),
+                                            rollback,
+                                        );
                                         continue;
                                     }
                                     if args
@@ -434,8 +494,15 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                         .await
                                         .is_err()
                                     {
-                                        // 瞬时拥塞不得让剪贴板同步永久停摆，保留两级游标等下一拍重试。
-                                        tracing::warn!("发送剪贴板文件供给失败，保留轮询等待下一拍重试");
+                                        // 发送失败撤销本批候选，避免重试占位挤出 4 槽货架中的历史有效快照。
+                                        args.local_clip_shelf.revoke_offer(offer_id);
+                                        rollback_file_guard_if_live(
+                                            &args.file_guard,
+                                            args.clip_gate.as_ref(),
+                                            epoch.as_ref(),
+                                            rollback,
+                                        );
+                                        tracing::warn!("发送剪贴板文件供给失败，已撤销候选快照并保留轮询等待下一拍重试");
                                         continue;
                                     }
                                     // 已向对端发送文件供给，提交文件游标并作废旧文本/图像出站去重缓存。
@@ -457,7 +524,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                     }
                                     last_files_seq = cursor;
                                 }
-                                HostFileOfferStep::Legacy(_) => {}
+                                HostFileOfferStep::Legacy { .. } => {}
                             }
                         } else if peer_ext.supports(nndesk_protocol::FEAT_REMOTE_FILE_OFFER) {
                             let sc = Arc::clone(sys_clip);
@@ -508,8 +575,12 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                             return (files_cursor, HostFileOfferStep::Skip);
                                         }
                                         let commit_op = || {
-                                            prep.commit_whitelist(Some(&fg));
-                                            HostFileOfferStep::Legacy(prep.into_files())
+                                            let rollback =
+                                                prep.commit_whitelist_with_rollback(Some(&fg));
+                                            HostFileOfferStep::Legacy {
+                                                files: prep.into_files(),
+                                                rollback,
+                                            }
                                         };
                                         match (&gate, &offer_epoch) {
                                             (Some(gate), Some(token)) => {
@@ -554,12 +625,20 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                             };
                             match step {
                                 HostFileOfferStep::Skip => continue,
-                                HostFileOfferStep::Legacy(files) => {
-                                    if !desktop_host_clipboard_live(&args, epoch.as_ref(), true)
-                                        || args.clipboard.change_sequence() != seq_before
+                                HostFileOfferStep::Legacy { files, rollback } => {
+                                    if !desktop_host_clipboard_live(&args, epoch.as_ref(), true) {
+                                        args.file_guard.clear_clipboard_offered_files();
+                                        continue;
+                                    }
+                                    if args.clipboard.change_sequence() != seq_before
                                         || sys_clip.change_sequence() != sys_seq_before
                                     {
-                                        args.file_guard.clear_clipboard_offered_files();
+                                        rollback_file_guard_if_live(
+                                            &args.file_guard,
+                                            args.clip_gate.as_ref(),
+                                            epoch.as_ref(),
+                                            rollback,
+                                        );
                                         continue;
                                     }
                                     let offer_id = next_offer_id;
@@ -573,7 +652,13 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                         .await
                                         .is_err()
                                     {
-                                        tracing::warn!("发送普通文件供给失败，保留轮询等待下一拍重试");
+                                        rollback_file_guard_if_live(
+                                            &args.file_guard,
+                                            args.clip_gate.as_ref(),
+                                            epoch.as_ref(),
+                                            rollback,
+                                        );
+                                        tracing::warn!("发送普通文件供给失败，已回滚候选白名单并保留轮询等待下一拍重试");
                                         continue;
                                     }
                                     crate::host_net_diag::commit_file_offer_sent(
@@ -594,7 +679,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                     }
                                     last_files_seq = cursor;
                                 }
-                                HostFileOfferStep::Offer(_) => {}
+                                HostFileOfferStep::Offer { .. } => {}
                             }
                         }
                     }

@@ -36,10 +36,10 @@ pub use security::file_access_guard::{
     normalize_display_path, resolve_authorized_root_directory,
 };
 pub use security::{
-    Argon2Params, EncryptedSecretVault, FileAccessOperation, FileSessionTrust, HostFileAccessGuard,
-    HostFileAccessPolicy, HybridMasterKeyProvider, LocalSealedKeyFileProvider,
-    MAX_OFFERED_CLIPBOARD_FILES, MasterKeyProvider, MemoryMasterKeyProvider,
-    NODE_IDENTITY_SEED_KEY, NodeIdentityStore, PassphraseKeyFileProvider,
+    Argon2Params, ClipboardOfferRollback, EncryptedSecretVault, FileAccessOperation,
+    FileSessionTrust, HostFileAccessGuard, HostFileAccessPolicy, HybridMasterKeyProvider,
+    LocalSealedKeyFileProvider, MAX_OFFERED_CLIPBOARD_FILES, MasterKeyProvider,
+    MemoryMasterKeyProvider, NODE_IDENTITY_SEED_KEY, NodeIdentityStore, PassphraseKeyFileProvider,
     UNATTENDED_PASSWORD_HASH_KEY, UnattendedPasswordStore, VAULT_SCHEMA_VERSION,
     collect_default_forbidden_roots, hash_password_argon2id, is_path_within_root, seed_fingerprint,
     verify_password_argon2id,

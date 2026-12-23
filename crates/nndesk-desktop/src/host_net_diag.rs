@@ -325,6 +325,22 @@ pub fn commit_file_offer_sent(
     *last_sent = None;
 }
 
+/// 判断当前轮询序列号是否已被同会话消费（如已成功供给文件），避免混合格式剪贴板重放同序列文本。
+pub fn should_skip_poll_for_same_seq(
+    seq_before: Option<u64>,
+    last_polled_seq: Option<u64>,
+) -> bool {
+    matches!(seq_before, Some(seq) if seq != 0 && last_polled_seq == Some(seq))
+}
+
+/// 判断当前剪贴板序列号是否命中已成功供给文件的批次；命中时跳过粘贴前抢同步，避免同序列混合文本撤回对端挂载。
+pub fn should_skip_pre_paste_for_offered_files(
+    current_seq: Option<u64>,
+    last_offered_file_seq: u64,
+) -> bool {
+    matches!(current_seq, Some(seq) if seq != 0 && last_offered_file_seq == seq)
+}
+
 /// 旧版 `FEAT_REMOTE_FILE_OFFER` 剪贴板文件采集三态结果。
 #[derive(Debug, PartialEq, Eq)]
 pub enum LegacyClipboardFilesOutcome {
@@ -361,9 +377,17 @@ impl PreparedLegacyClipboardFiles {
 
     /// 仅在状态复核通过后执行纯内存白名单原子提交。
     pub fn commit_whitelist(&self, file_guard: Option<&HostFileAccessGuard>) {
-        if let Some(guard) = file_guard {
-            guard.commit_clipboard_offered_files(&self.prepared_paths);
-        }
+        let _ = self.commit_whitelist_with_rollback(file_guard);
+    }
+
+    /// 执行纯内存白名单提交并返回修订号绑定的回滚令牌，供发送前漂移或发送失败时精确撤销候选。
+    pub fn commit_whitelist_with_rollback(
+        &self,
+        file_guard: Option<&HostFileAccessGuard>,
+    ) -> Option<nndesk_infrastructure::ClipboardOfferRollback> {
+        file_guard.and_then(|guard| {
+            guard.commit_clipboard_offered_files_with_rollback(&self.prepared_paths)
+        })
     }
 }
 

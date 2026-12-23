@@ -32,6 +32,7 @@ use nndesk_desktop::{
         ClipboardPostReadGate, LegacyClipboardFilesOutcome, PreparedLegacyClipboardFilesOutcome,
         collect_offered_clipboard_files_since, commit_file_offer_sent,
         evaluate_clipboard_slow_read_gate, prepare_offered_clipboard_files_since,
+        should_skip_poll_for_same_seq, should_skip_pre_paste_for_offered_files,
     },
     host_service::{HostRuntimeDeps, HostRuntimeService},
     session_bridge::DesktopSessionBridge,
@@ -957,6 +958,211 @@ async fn viewer_pump_skips_spawn_blocking_join_error_and_recovers_next_tick() ->
     assert!(
         delivered,
         "spawn_blocking 发生 JoinError 后未跳过本轮并在下一拍恢复同步"
+    );
+    Ok(())
+}
+
+/// 仅记录主控端下发剪贴板写入的宿主后端（`read_raw` 恒为空，避免宿主回声覆盖测试序列号）。
+#[derive(Default)]
+struct RecordingHostClipboardBackend {
+    writes: Mutex<Vec<ClipboardPayload>>,
+}
+
+impl ClipboardBackend for RecordingHostClipboardBackend {
+    fn read_raw(&self) -> Result<Option<ClipboardPayload>, InfraError> {
+        Ok(None)
+    }
+
+    fn write_raw(&self, payload: &ClipboardPayload) -> Result<(), InfraError> {
+        self.writes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(payload.clone());
+        Ok(())
+    }
+
+    fn change_sequence(&self) -> Option<u64> {
+        Some(1)
+    }
+}
+
+/// 混合格式（`CF_HDROP + CF_UNICODETEXT`）桌面会话回归：
+/// 已供给文件序列号上按下粘贴前抢同步不得重发同序列文本，而新文本序列号仍须正常送达被控端。
+#[tokio::test]
+async fn desktop_prepaste_skips_offered_file_seq_and_syncs_new_text_seq() -> TestResult {
+    assert!(should_skip_poll_for_same_seq(Some(10), Some(10)));
+    assert!(!should_skip_poll_for_same_seq(Some(0), Some(0)));
+    assert!(!should_skip_poll_for_same_seq(Some(11), Some(10)));
+    assert!(!should_skip_poll_for_same_seq(None, Some(10)));
+
+    assert!(should_skip_pre_paste_for_offered_files(Some(10), 10));
+    assert!(!should_skip_pre_paste_for_offered_files(Some(0), 0));
+    assert!(!should_skip_pre_paste_for_offered_files(Some(11), 10));
+    assert!(!should_skip_pre_paste_for_offered_files(None, 10));
+
+    let temp = TempDir::new()?;
+    let shared_file = temp.path().join("bundle.txt");
+    std::fs::write(&shared_file, b"bundle")?;
+
+    let host_backend = Arc::new(RecordingHostClipboardBackend::default());
+    let host_clip: Arc<dyn ClipboardPort> =
+        Arc::new(SystemClipboardPort::with_backend(host_backend.clone()));
+    let viewer_backend = Arc::new(FaultInjectingFilesBackend::new(1));
+    let mixed_text = ClipboardPayload::Text(shared_file.to_string_lossy().into_owned());
+    let viewer_sys = Arc::new(SystemClipboardPort::with_backend(viewer_backend.clone()));
+    let harness = ClipboardHarness::connect(
+        host_clip,
+        Arc::clone(&viewer_sys) as Arc<dyn ClipboardPort>,
+        Some(Arc::clone(&viewer_sys)),
+        Arc::new(|_| {
+            Ok(Box::new(OrderedInjector {
+                log: Arc::new(Mutex::new(Vec::new())),
+            }))
+        }),
+    )
+    .await?;
+
+    // 等待对端扩展能力握手到位，避免首拍在 `remote_capabilities_ext` 尚未抵达前落入纯文本分支。
+    let caps_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < caps_deadline {
+        if harness
+            .viewer
+            .remote_capabilities_ext()
+            .is_some_and(|ext| ext.supports(nndesk_protocol::FEAT_BIDIR_VIRTUAL_FILE_TREE))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 模拟用户在剪贴板写入混合格式（`CF_HDROP + CF_UNICODETEXT`，序列号 10）：
+    // 先确认真实发出文件供给并置位 `last_offered_file_seq == 10`，随后再跨多轮轮询与抢同步验证不重发同序列文本。
+    *viewer_backend
+        .text_slot
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(mixed_text.clone());
+    viewer_backend.copy_files(10, vec![shared_file]);
+    let offer_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < offer_deadline {
+        if harness.viewer.last_offered_file_seq() == 10 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let observed_file_seq = harness.viewer.last_offered_file_seq();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    harness.bridge.pre_paste_clipboard_sync();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let writes_during_file_seq = host_backend
+        .writes
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+
+    // 切到真实新文本序列号 11 后，抢同步与常规轮询必须正常送达新文本并清零 last_offered_file_seq。
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let fresh_text = ClipboardPayload::Text("fresh-text-seq-11".to_owned());
+    *viewer_backend
+        .text_slot
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(fresh_text.clone());
+    viewer_backend.copy_files(11, Vec::new());
+    harness.bridge.pre_paste_clipboard_sync();
+    let mut delivered_fresh = false;
+    while Instant::now() < deadline {
+        if host_backend
+            .writes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&fresh_text)
+            && harness.viewer.last_offered_file_seq() == 0
+        {
+            delivered_fresh = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    harness.shutdown().await;
+
+    assert_eq!(
+        observed_file_seq, 10,
+        "混合格式首拍必须真实发出文件供给并记录序列号 10"
+    );
+    assert!(
+        !writes_during_file_seq.contains(&mixed_text),
+        "已供给文件序列号 10 上的轮询与粘贴前抢同步不得重发同序列混合文本，收到：{writes_during_file_seq:?}"
+    );
+    assert!(
+        delivered_fresh,
+        "新文本序列号 11 必须正常抢同步/轮询送达被控端并清零 last_offered_file_seq"
+    );
+    Ok(())
+}
+
+/// 验证旧版 `commit_whitelist_with_rollback` 在候选 B 漂移/发送失败时精确保留 A，并在清空后拒绝复活。
+#[test]
+fn legacy_whitelist_rollback_preserves_a_and_ignores_post_clear_rollback() -> TestResult {
+    let temp = TempDir::new()?;
+    let file_a = temp.path().join("a.txt");
+    let file_b = temp.path().join("b.txt");
+    std::fs::write(&file_a, b"alpha")?;
+    std::fs::write(&file_b, b"bravo")?;
+
+    let file_guard = HostFileAccessGuard::with_policy(HostFileAccessPolicy {
+        forbidden_roots: Vec::new(),
+        allowed_roots: None,
+        session_trust: FileSessionTrust::AssistPin,
+        allow_assist_file_transfer: false,
+    });
+    let backend = Arc::new(FaultInjectingFilesBackend::new(30));
+    backend.copy_files(30, vec![file_a.clone()]);
+    let clipboard = SystemClipboardPort::with_backend(backend.clone());
+
+    let mut cursor = None;
+    let prep_a =
+        match prepare_offered_clipboard_files_since(&clipboard, &mut cursor, Some(&file_guard)) {
+            PreparedLegacyClipboardFilesOutcome::Prepared(prep) => prep,
+            other => panic!("期望 A 返回 Prepared，收到 {other:?}"),
+        };
+    let _rb_a = prep_a
+        .commit_whitelist_with_rollback(Some(&file_guard))
+        .expect("rollback A");
+
+    backend.copy_files(31, vec![file_b.clone()]);
+    let mut candidate_cursor = cursor;
+    let prep_b = match prepare_offered_clipboard_files_since(
+        &clipboard,
+        &mut candidate_cursor,
+        Some(&file_guard),
+    ) {
+        PreparedLegacyClipboardFilesOutcome::Prepared(prep) => prep,
+        other => panic!("期望 B 返回 Prepared，收到 {other:?}"),
+    };
+    let rb_b = prep_b
+        .commit_whitelist_with_rollback(Some(&file_guard))
+        .expect("rollback B");
+    assert!(file_guard.rollback_clipboard_offered_files(rb_b));
+    assert!(
+        file_guard
+            .authorize(&file_a, FileAccessOperation::ReadDownload)
+            .is_ok()
+    );
+    assert!(
+        file_guard
+            .authorize(&file_b, FileAccessOperation::ReadDownload)
+            .is_err()
+    );
+
+    // 清空后晚到回滚不得复活 A。
+    let rb_b2 = prep_b
+        .commit_whitelist_with_rollback(Some(&file_guard))
+        .expect("rollback B2");
+    file_guard.clear_clipboard_offered_files();
+    assert!(!file_guard.rollback_clipboard_offered_files(rb_b2));
+    assert!(
+        file_guard
+            .authorize(&file_a, FileAccessOperation::ReadDownload)
+            .is_err()
     );
     Ok(())
 }
