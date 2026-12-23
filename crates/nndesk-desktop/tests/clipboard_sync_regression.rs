@@ -1010,13 +1010,15 @@ async fn desktop_prepaste_skips_offered_file_seq_and_syncs_new_text_seq() -> Tes
     let viewer_backend = Arc::new(FaultInjectingFilesBackend::new(1));
     let mixed_text = ClipboardPayload::Text(shared_file.to_string_lossy().into_owned());
     let viewer_sys = Arc::new(SystemClipboardPort::with_backend(viewer_backend.clone()));
+    let injected_keys = Arc::new(Mutex::new(Vec::new()));
+    let injector_log = Arc::clone(&injected_keys);
     let harness = ClipboardHarness::connect(
         host_clip,
         Arc::clone(&viewer_sys) as Arc<dyn ClipboardPort>,
         Some(Arc::clone(&viewer_sys)),
-        Arc::new(|_| {
+        Arc::new(move |_| {
             Ok(Box::new(OrderedInjector {
-                log: Arc::new(Mutex::new(Vec::new())),
+                log: Arc::clone(&injector_log),
             }))
         }),
     )
@@ -1036,7 +1038,8 @@ async fn desktop_prepaste_skips_offered_file_seq_and_syncs_new_text_seq() -> Tes
     }
 
     // 模拟用户在剪贴板写入混合格式（`CF_HDROP + CF_UNICODETEXT`，序列号 10）：
-    // 先确认真实发出文件供给并置位 `last_offered_file_seq == 10`，随后再跨多轮轮询与抢同步验证不重发同序列文本。
+    // 先确认真实发出文件供给并置位 `last_offered_file_seq == 10`，随后通过真实可靠按键输入消费
+    // `pending_pre_paste` 并触发 FIFO 泵执行 `paste_sync_now`，验证不重发同序列文本。
     *viewer_backend
         .text_slot
         .lock()
@@ -1052,14 +1055,34 @@ async fn desktop_prepaste_skips_offered_file_seq_and_syncs_new_text_seq() -> Tes
     let observed_file_seq = harness.viewer.last_offered_file_seq();
     tokio::time::sleep(Duration::from_millis(350)).await;
     harness.bridge.pre_paste_clipboard_sync();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    harness
+        .bridge
+        .send_reliable_input(ReliableInputEvent::Key {
+            scancode: 0x2f,
+            hid_usage: Some(0x19),
+            state: KeyState::Pressed,
+            modifiers: ModifierFlags(ModifierFlags::CTRL),
+        })?;
+    let key1_deadline = Instant::now() + Duration::from_secs(2);
+    while injected_keys
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_empty()
+    {
+        assert!(
+            Instant::now() < key1_deadline,
+            "seq 10 粘贴按键未抵达被控端（未能确认 paste_sync_now 已执行）"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
     let writes_during_file_seq = host_backend
         .writes
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clone();
 
-    // 切到真实新文本序列号 11 后，抢同步与常规轮询必须正常送达新文本并清零 last_offered_file_seq。
+    // 切到真实新文本序列号 11 后，同样发送真实可靠按键触发 `paste_sync_now`，必须正常送达并清零。
     let deadline = Instant::now() + Duration::from_secs(2);
     let fresh_text = ClipboardPayload::Text("fresh-text-seq-11".to_owned());
     *viewer_backend
@@ -1068,13 +1091,26 @@ async fn desktop_prepaste_skips_offered_file_seq_and_syncs_new_text_seq() -> Tes
         .unwrap_or_else(|p| p.into_inner()) = Some(fresh_text.clone());
     viewer_backend.copy_files(11, Vec::new());
     harness.bridge.pre_paste_clipboard_sync();
+    harness
+        .bridge
+        .send_reliable_input(ReliableInputEvent::Key {
+            scancode: 0x2f,
+            hid_usage: Some(0x19),
+            state: KeyState::Pressed,
+            modifiers: ModifierFlags(ModifierFlags::CTRL),
+        })?;
     let mut delivered_fresh = false;
     while Instant::now() < deadline {
-        if host_backend
-            .writes
+        let key_count = injected_keys
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .contains(&fresh_text)
+            .len();
+        if key_count >= 2
+            && host_backend
+                .writes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&fresh_text)
             && harness.viewer.last_offered_file_seq() == 0
         {
             delivered_fresh = true;
@@ -1095,6 +1131,273 @@ async fn desktop_prepaste_skips_offered_file_seq_and_syncs_new_text_seq() -> Tes
     assert!(
         delivered_fresh,
         "新文本序列号 11 必须正常抢同步/轮询送达被控端并清零 last_offered_file_seq"
+    );
+    Ok(())
+}
+
+/// 一次性同步门闩，用于在阻塞剪贴板后端线程内精确编排 T1–T6 抢同步/文件供给竞态。
+struct OneShotBarrier {
+    armed: AtomicBool,
+    entered: Mutex<bool>,
+    entered_cv: std::sync::Condvar,
+    released: Mutex<bool>,
+    released_cv: std::sync::Condvar,
+}
+
+impl OneShotBarrier {
+    fn disarmed() -> Self {
+        Self {
+            armed: AtomicBool::new(false),
+            entered: Mutex::new(false),
+            entered_cv: std::sync::Condvar::new(),
+            released: Mutex::new(false),
+            released_cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn arm(&self) {
+        *self.entered.lock().unwrap_or_else(|p| p.into_inner()) = false;
+        *self.released.lock().unwrap_or_else(|p| p.into_inner()) = false;
+        self.armed.store(true, Ordering::Release);
+    }
+
+    fn is_armed(&self) -> bool {
+        self.armed.load(Ordering::Acquire)
+    }
+
+    fn pause_once(&self) {
+        if !self.armed.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        *self.entered.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.entered_cv.notify_all();
+        let mut released = self.released.lock().unwrap_or_else(|p| p.into_inner());
+        while !*released {
+            let (guard, timeout) = self
+                .released_cv
+                .wait_timeout(released, Duration::from_secs(3))
+                .unwrap_or_else(|p| p.into_inner());
+            released = guard;
+            if timeout.timed_out() {
+                break;
+            }
+        }
+    }
+
+    fn wait_entered(&self) {
+        let mut entered = self.entered.lock().unwrap_or_else(|p| p.into_inner());
+        while !*entered {
+            let (guard, timeout) = self
+                .entered_cv
+                .wait_timeout(entered, Duration::from_secs(3))
+                .unwrap_or_else(|p| p.into_inner());
+            entered = guard;
+            assert!(!timeout.timed_out(), "等待进入测试屏障超时");
+        }
+    }
+
+    fn release(&self) {
+        *self.released.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.released_cv.notify_all();
+    }
+}
+
+/// 面向桌面 T1–T6 确定性竞态验证的可控屏障混合剪贴板后端。
+///
+/// 关键设计：文件轮询屏障不在 `read_files_raw()` 内阻塞（否则仍持有 `SystemClipboardPort::guard` 会挡住
+/// 抢同步进入 `read_raw()`），而是等 `poll_changed_files_since` 释放 `guard` 后，在 `evaluate_clipboard_slow_read_gate`
+/// 的 `change_sequence()` 复核点精确拦住文件供给线程。
+struct BarrierMixedDesktopBackend {
+    seq: AtomicU64,
+    text_slot: Mutex<Option<ClipboardPayload>>,
+    files_slot: Mutex<Vec<std::path::PathBuf>>,
+    poll_thread: Mutex<Option<std::thread::ThreadId>>,
+    skip_poll_seq_calls: AtomicU64,
+    file_barrier: Arc<OneShotBarrier>,
+    prepaste_barrier: Arc<OneShotBarrier>,
+}
+
+impl ClipboardBackend for BarrierMixedDesktopBackend {
+    fn read_raw(&self) -> Result<Option<ClipboardPayload>, InfraError> {
+        self.prepaste_barrier.pause_once();
+        Ok(self
+            .text_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone())
+    }
+
+    fn write_raw(&self, payload: &ClipboardPayload) -> Result<(), InfraError> {
+        *self.text_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(payload.clone());
+        self.seq.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn change_sequence(&self) -> Option<u64> {
+        let should_pause = {
+            let mut slot = self.poll_thread.lock().unwrap_or_else(|p| p.into_inner());
+            if *slot == Some(std::thread::current().id()) {
+                if self.skip_poll_seq_calls.load(Ordering::Acquire) > 0 {
+                    self.skip_poll_seq_calls.fetch_sub(1, Ordering::AcqRel);
+                    false
+                } else {
+                    *slot = None;
+                    true
+                }
+            } else {
+                false
+            }
+        };
+        if should_pause {
+            self.file_barrier.pause_once();
+        }
+        Some(self.seq.load(Ordering::SeqCst))
+    }
+
+    fn read_files_raw(&self) -> Result<Vec<std::path::PathBuf>, InfraError> {
+        let files = self
+            .files_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if !files.is_empty() && self.file_barrier.is_armed() {
+            // 跳过 `poll_changed_files_since` 内部持锁复核的那一次 `change_sequence()`，
+            // 精确拦在锁外 `evaluate_clipboard_slow_read_gate` 复核点。
+            self.skip_poll_seq_calls.store(1, Ordering::Release);
+            *self.poll_thread.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(std::thread::current().id());
+        }
+        Ok(files)
+    }
+}
+
+/// 确定性 T1–T6 屏障回归（桌面会话 `paste_sync_now`）：
+/// 抢同步在 `last_offered_file_seq == 0` 时启动并卡在读取屏障，期间文件供给完成 seq 10 下发并写入
+/// `last_offered_file_seq = 10`；释放抢同步屏障后，会话仲裁锁必须拦截 `ClipboardUpdate`，绝不撤销挂载。
+#[tokio::test]
+async fn desktop_prepaste_arbiter_blocks_stale_text_after_concurrent_file_offer() -> TestResult {
+    use nndesk_infrastructure::platform::clipboard_privacy::PRE_PASTE_SYNC_BUDGET;
+
+    let temp = TempDir::new()?;
+    let shared_file = temp.path().join("desktop_raced.txt");
+    std::fs::write(&shared_file, b"desktop-raced")?;
+
+    let host_backend = Arc::new(RecordingHostClipboardBackend::default());
+    let host_clip: Arc<dyn ClipboardPort> =
+        Arc::new(SystemClipboardPort::with_backend(host_backend.clone()));
+    let file_barrier = Arc::new(OneShotBarrier::disarmed());
+    let prepaste_barrier = Arc::new(OneShotBarrier::disarmed());
+    let viewer_backend = Arc::new(BarrierMixedDesktopBackend {
+        seq: AtomicU64::new(1),
+        text_slot: Mutex::new(None),
+        files_slot: Mutex::new(Vec::new()),
+        poll_thread: Mutex::new(None),
+        skip_poll_seq_calls: AtomicU64::new(0),
+        file_barrier: Arc::clone(&file_barrier),
+        prepaste_barrier: Arc::clone(&prepaste_barrier),
+    });
+    let viewer_sys = Arc::new(SystemClipboardPort::with_backend(viewer_backend.clone()));
+    let injected_keys = Arc::new(Mutex::new(Vec::new()));
+    let injector_log = Arc::clone(&injected_keys);
+    let harness = ClipboardHarness::connect(
+        host_clip,
+        Arc::clone(&viewer_sys) as Arc<dyn ClipboardPort>,
+        Some(Arc::clone(&viewer_sys)),
+        Arc::new(move |_| {
+            Ok(Box::new(OrderedInjector {
+                log: Arc::clone(&injector_log),
+            }))
+        }),
+    )
+    .await?;
+
+    let caps_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < caps_deadline {
+        if harness
+            .viewer
+            .remote_capabilities_ext()
+            .is_some_and(|ext| ext.supports(nndesk_protocol::FEAT_BIDIR_VIRTUAL_FILE_TREE))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // T1: 装载 seq 10 混合剪贴板并拦住轮询的文件读取，保证此时 last_offered_file_seq == 0。
+    let mixed_text = ClipboardPayload::Text(shared_file.to_string_lossy().into_owned());
+    file_barrier.arm();
+    prepaste_barrier.arm();
+    *viewer_backend
+        .text_slot
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(mixed_text.clone());
+    *viewer_backend
+        .files_slot
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = vec![shared_file];
+    viewer_backend.seq.store(10, Ordering::SeqCst);
+
+    let fb = Arc::clone(&file_barrier);
+    tokio::task::spawn_blocking(move || fb.wait_entered()).await?;
+    assert_eq!(harness.viewer.last_offered_file_seq(), 0);
+
+    // T2: 经真实可靠按键消费 pending_pre_paste，让 paste_sync_now 通过前置判断并停在读取屏障。
+    harness.bridge.pre_paste_clipboard_sync();
+    harness
+        .bridge
+        .send_reliable_input(ReliableInputEvent::Key {
+            scancode: 0x2f,
+            hid_usage: Some(0x19),
+            state: KeyState::Pressed,
+            modifiers: ModifierFlags(ModifierFlags::CTRL),
+        })?;
+    let pb = Arc::clone(&prepaste_barrier);
+    tokio::task::spawn_blocking(move || pb.wait_entered()).await?;
+    let prepaste_blocked_at = Instant::now();
+
+    // T3–T4: 放行文件轮询赢得仲裁锁并完成 seq 10 下发。
+    file_barrier.release();
+    let offer_deadline = Instant::now() + Duration::from_secs(2);
+    while harness.viewer.last_offered_file_seq() != 10 {
+        assert!(
+            Instant::now() < offer_deadline,
+            "桌面文件供给未完成 seq 10 下发"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    // T5: 在 80ms 抢同步预算内放行读取屏障，确保 paste_sync_now 确实取得载荷并走仲裁锁复核。
+    let blocked_elapsed = prepaste_blocked_at.elapsed();
+    prepaste_barrier.release();
+    assert!(
+        blocked_elapsed < PRE_PASTE_SYNC_BUDGET,
+        "桌面抢同步屏障释放耗时 {blocked_elapsed:?} 超过预算，无法排除超时早退"
+    );
+
+    // T6: 等待按键被注入（证明 paste_sync_now 已跑完）并断言宿主未收到同序列混合文本。
+    let key_deadline = Instant::now() + Duration::from_secs(2);
+    while injected_keys
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_empty()
+    {
+        assert!(
+            Instant::now() < key_deadline,
+            "粘贴按键未在抢同步完成后转发"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let writes = host_backend
+        .writes
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    harness.shutdown().await;
+
+    assert!(
+        !writes.contains(&mixed_text),
+        "仲裁锁必须阻止同序列抢同步向被控端发送 ClipboardUpdate，收到：{writes:?}"
     );
     Ok(())
 }

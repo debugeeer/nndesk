@@ -36,6 +36,8 @@ pub(crate) struct StandaloneClipboard {
     /// 当前会话最近一次成功向对端供给文件时的剪贴板序列号（`0` 表示无活跃文件供给序列）。
     /// 用于拦截混合格式剪贴板（`CF_HDROP + CF_UNICODETEXT`）在粘贴前抢同步时重发同序列文本。
     last_offered_file_seq: Arc<AtomicU64>,
+    /// 粘贴前抢同步与剪贴板文件供给发送的会话级异步仲裁锁，防止读取期间并发发出的文件挂载被误撤销。
+    clipboard_send_arbiter: Arc<tokio::sync::Mutex<()>>,
     cancel: CancellationToken,
     active: Mutex<Option<ActiveClipboard>>,
     retired: Mutex<Vec<JoinHandle<()>>>,
@@ -56,6 +58,7 @@ impl StandaloneClipboard {
             enabled: AtomicBool::new(false),
             features: Arc::new(AtomicU64::new(0)),
             last_offered_file_seq: Arc::new(AtomicU64::new(0)),
+            clipboard_send_arbiter: Arc::new(tokio::sync::Mutex::new(())),
             cancel,
             active: Mutex::new(None),
             retired: Mutex::new(Vec::new()),
@@ -160,6 +163,7 @@ impl StandaloneClipboard {
             shelf.clone(),
             self.features.clone(),
             self.last_offered_file_seq.clone(),
+            self.clipboard_send_arbiter.clone(),
             outbound.clone(),
             token.clone(),
         );
@@ -188,6 +192,7 @@ impl StandaloneClipboard {
             &self.runtime.clipboard,
             &self.transport,
             &self.last_offered_file_seq,
+            &self.clipboard_send_arbiter,
             cancel,
         )
         .await;
@@ -222,19 +227,23 @@ impl Drop for StandaloneClipboard {
         self.set_enabled(false);
     }
 }
-/// 执行单应用粘贴前抢同步：若当前序列号命中已成功供给文件的批次则直接跳过，避免同序列混合文本撤回对端挂载。
+/// 执行单应用粘贴前抢同步：异步读取后持发送仲裁锁复核序列号与 `last_offered_file_seq`，
+/// 避免读取期间并发完成的文件供给被同序列混合文本撤回对端挂载。
 async fn paste_sync_with_clipboard(
     clipboard: &Arc<nndesk_infrastructure::SystemClipboardPort>,
     transport: &Arc<dyn PeerTransport>,
     last_offered_file_seq: &AtomicU64,
+    clipboard_send_arbiter: &tokio::sync::Mutex<()>,
     cancel: &CancellationToken,
 ) {
     use nndesk_infrastructure::platform::clipboard_privacy::PRE_PASTE_SYNC_BUDGET;
 
-    let current_seq = clipboard.change_sequence();
+    let seq_before_read = clipboard.change_sequence();
     let offered_file_seq = last_offered_file_seq.load(Ordering::Acquire);
-    if crate::host_net_diag::should_skip_pre_paste_for_offered_files(current_seq, offered_file_seq)
-    {
+    if crate::host_net_diag::should_skip_pre_paste_for_offered_files(
+        seq_before_read,
+        offered_file_seq,
+    ) {
         return;
     }
     let deadline = tokio::time::Instant::now() + PRE_PASTE_SYNC_BUDGET;
@@ -255,6 +264,27 @@ async fn paste_sync_with_clipboard(
         );
         return;
     }
+    let _send_guard = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        result = tokio::time::timeout_at(deadline, clipboard_send_arbiter.lock()) => match result {
+            Ok(guard) => guard,
+            Err(_) => {
+                tracing::warn!("单应用粘贴前剪贴板同步等待发送仲裁超时，本轮按键继续转发");
+                return;
+            }
+        },
+    };
+    let current_seq = clipboard.change_sequence();
+    let current_offered_file_seq = last_offered_file_seq.load(Ordering::Acquire);
+    if current_seq != seq_before_read
+        || crate::host_net_diag::should_skip_pre_paste_for_offered_files(
+            current_seq,
+            current_offered_file_seq,
+        )
+    {
+        return;
+    }
     let message = ControlMessage::ClipboardUpdate(payload);
     let sent = tokio::select! {
         biased;
@@ -267,11 +297,11 @@ async fn paste_sync_with_clipboard(
     match sent {
         Ok(Ok(())) => {
             if let Some(seq) = current_seq
-                && offered_file_seq != 0
-                && offered_file_seq != seq
+                && current_offered_file_seq != 0
+                && current_offered_file_seq != seq
             {
                 let _ = last_offered_file_seq.compare_exchange(
-                    offered_file_seq,
+                    current_offered_file_seq,
                     0,
                     Ordering::AcqRel,
                     Ordering::Acquire,
@@ -286,12 +316,14 @@ async fn paste_sync_with_clipboard(
 }
 
 /// 文件读取或发送失败只停用本轮剪贴板同步，绝不取消共享 RemoteApp 会话；用户切回可重建启用周期。
+#[allow(clippy::too_many_arguments)]
 fn spawn_poll(
     clipboard: Arc<nndesk_infrastructure::SystemClipboardPort>,
     transport: Arc<dyn PeerTransport>,
     shelf: Arc<VirtualClipboardShelf>,
     features: Arc<AtomicU64>,
     last_offered_file_seq: Arc<AtomicU64>,
+    clipboard_send_arbiter: Arc<tokio::sync::Mutex<()>>,
     outbound: nndesk_infrastructure::ClipboardOutboundGuard,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
@@ -368,22 +400,33 @@ fn spawn_poll(
                 match result {
                     Ok((_, _, true)) => continue,
                     Ok((cursor, Some((offer_id, message)), false)) => {
+                        let offer_guard = shelf.guard_pending_offer(offer_id);
+                        let _send_guard = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
+                                offer_guard.revoke();
+                                break;
+                            }
+                            guard = clipboard_send_arbiter.lock() => guard,
+                        };
                         if cancel.is_cancelled()
                             || features.load(Ordering::Acquire) & FEAT_BIDIR_VIRTUAL_FILE_TREE == 0
                         {
+                            offer_guard.disarm();
                             shelf.clear_and_withdraw();
                             last_offered_file_seq.store(0, Ordering::Release);
                             continue;
                         }
                         if clipboard.change_sequence() != seq_before {
-                            shelf.revoke_offer(offer_id);
+                            offer_guard.revoke();
                             continue;
                         }
-                        // 仅在真正发送成功后才提交文件游标、同序列防重放游标并重置旧文本/图像去重缓存。
+                        // 仅在真正发送成功后才确认货架快照、提交文件游标、同序列防重放游标并重置旧文本/图像去重缓存。
                         if !send_clipboard_control(&transport, &message, &cancel).await {
-                            shelf.revoke_offer(offer_id);
+                            offer_guard.revoke();
                             continue;
                         }
+                        let _ = offer_guard.confirm();
                         files_cursor = cursor;
                         last_polled_seq = seq_before;
                         last_offered_file_seq.store(
