@@ -110,7 +110,7 @@ pub fn resolve_upload_target_path(
             "上传目标路径包含非法相对回溯组件：{trimmed}"
         )));
     }
-    if candidate.is_dir() {
+    if candidate.is_absolute() && candidate.is_dir() {
         let dest_dir = candidate.to_path_buf();
         let dest_path = dest_dir.join(safe_name);
         if dest_path.parent() != Some(dest_dir.as_path()) {
@@ -299,6 +299,26 @@ pub(crate) async fn receive_file_from_offer(
         }
         _ => download_dir.to_path_buf(),
     };
+    // 鉴权前置：对非内部标记的显式绝对路径或 UNC/双斜杠路径，先经 `HostFileAccessGuard` 校验边界，再进入 `resolve_upload_target_path` 探测 `is_dir()`。
+    let trimmed_remote = offer.remote_path.trim();
+    if let Some(guard) = file_guard
+        && !trimmed_remote.is_empty()
+        && !trimmed_remote.starts_with("/incoming/")
+        && !trimmed_remote.starts_with("\\incoming\\")
+        && trimmed_remote != "/incoming"
+        && !trimmed_remote.starts_with("/@drop/")
+    {
+        let raw_candidate = Path::new(trimmed_remote);
+        if (raw_candidate.is_absolute()
+            || trimmed_remote.starts_with(r"\\")
+            || trimmed_remote.starts_with("//"))
+            && let Err(err) = guard.authorize(raw_candidate, FileAccessOperation::WriteUpload)
+        {
+            let app_err = AppError::from(err);
+            send_file_reject(stream, transfer_id, app_err.to_string()).await;
+            return Err(app_err);
+        }
+    }
     let (mut dest_dir, mut dest_path) =
         match resolve_upload_target_path(&offer.remote_path, &safe_name, &effective_download_dir) {
             Ok(resolved) => resolved,

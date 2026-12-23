@@ -409,7 +409,8 @@ impl DesktopRuntime {
                 .send_control(&ControlMessage::PeerCapabilitiesExt {
                     feature_bits: nndesk_application::FEAT_APPS_CATALOG_V2
                         | nndesk_protocol::FEAT_APP_ICONS
-                        | nndesk_protocol::FEAT_STANDALONE_APP_CATALOG,
+                        | nndesk_protocol::FEAT_STANDALONE_APP_CATALOG
+                        | nndesk_protocol::FEAT_TRANSFER_RESOLVED_PATH,
                     hw_encode: false,
                     capture_backend: String::new(),
                 })

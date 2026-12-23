@@ -275,20 +275,20 @@ fn spawn_poll(
                     let paths = match clipboard.poll_changed_files_since(&mut cursor) {
                         Ok(paths) => paths,
                         Err(error) => {
-                            tracing::warn!(%error, "读取单应用剪贴板文件失败");
-                            return (cursor, None);
+                            tracing::warn!(%error, "读取单应用剪贴板文件失败，等待下一拍重试");
+                            return (cursor, None, true);
                         }
                     };
                     if cancelled.is_cancelled() {
-                        return (cursor, None);
+                        return (cursor, None, true);
                     }
                     let Some(paths) = paths.filter(|paths| !paths.is_empty()) else {
-                        return (cursor, None);
+                        return (cursor, None, false);
                     };
                     let snapshot = shelf.offer_paths(&paths);
                     if cancelled.is_cancelled() {
                         shelf.clear_and_withdraw();
-                        return (cursor, None);
+                        return (cursor, None, true);
                     }
                     (
                         cursor,
@@ -299,18 +299,22 @@ fn spawn_poll(
                             },
                             false,
                         ),
+                        false,
                     )
                 })
                 .await;
                 match result {
-                    Ok((cursor, Some(message))) => {
-                        files_cursor = cursor;
-                        // 瞬时失败只记告警并保留轮询：单次超时不得永久断送出站同步。
+                    Ok((_, _, true)) => continue,
+                    Ok((cursor, Some(message), false)) => {
+                        // 仅在真正发送成功后才提交文件游标并重置旧文本/图像去重缓存，发送失败保留旧游标自动重试。
                         if !send_clipboard_control(&transport, &message, &cancel).await {
                             continue;
                         }
+                        files_cursor = cursor;
+                        last_sent = None;
+                        continue;
                     }
-                    Ok((cursor, None)) => files_cursor = cursor,
+                    Ok((cursor, None, false)) => files_cursor = cursor,
                     Err(error) => tracing::warn!(%error, "单应用剪贴板文件读取任务异常退出"),
                 }
             }
