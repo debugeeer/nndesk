@@ -1,10 +1,11 @@
 //! 本机被远控桌面置顶安全胶囊窗生命周期编排（`windowing` 子模块）：
-//! - 当存在入站远控会话时，按 `388 × 44` 打开无标题栏置顶胶囊窗：
-//!   Windows 隐藏创建并在首帧后按主屏工作区底部居中无焦点显示（WDA_NONE 主控可见、本地输入保护 subclass）；
-//!   macOS 创建/重建时停靠主屏 `visibleFrame` 底部居中并启用 `NSWindowSharingReadOnly` 让远端主控可见（暂未接入本地输入隔离）；
-//!   Linux 保持顶部原位置与采集行为；
+//! - 统一从 `nndesk_ui` 读取标准态（`388 × 44 DIP`）与紧凑态（`204 × 32 DIP`）逻辑尺寸常量；
+//! - Windows 隐藏创建并在首帧后按 `controlled_banner_prefs.json` 的收起态与锚点（缺失回退主屏 `rcWork` 底部居中 `16 DIP`）
+//!   无焦点显示（`WDA_NONE` 主控可见、同线程本地输入保护 subclass 与会话内安全自动避让）；
+//! - macOS 创建/重建时停靠主屏 `visibleFrame` 底部居中并启用 `NSWindowSharingReadOnly` 让远端可见（暂未接入本地输入隔离，不持久化拖动锚点）；
+//! - Linux 保持顶部原位置与采集行为（暂未接入本地输入隔离，不持久化拖动锚点）；
 //! - 后续 `1000ms` 读秒刷新仅幂等维护窗口属性与视图内容，不重置本地拖动后的位置；
-//! - 当全部入站远控会话结束或被主动踢出时，立即销毁关闭悬浮胶囊窗并刷新主控制台返回原导航页。
+//! - 当全部入站远控会话结束或被主动踢出时，立即清空临时避让状态、销毁胶囊窗并刷新主控制台返回原导航页。
 //!
 //! @author kongweiguang
 
@@ -15,7 +16,10 @@ use gpui_kit::{
     WindowBounds, WindowDecorations, WindowKind, WindowOptions, px, size,
 };
 use nndesk_ui::controlled_banner::HostBannerLocalActionGuard;
-use nndesk_ui::{ActiveThemePreferences, HostControlledBannerView};
+use nndesk_ui::{
+    ActiveThemePreferences, BANNER_COMPACT_HEIGHT_DIP, BANNER_COMPACT_WIDTH_DIP,
+    BANNER_EDGE_MARGIN_DIP, HostControlledBannerView, banner_logical_size_dip,
+};
 use tracing::warn;
 
 use super::WindowRegistry;
@@ -23,7 +27,10 @@ use super::WindowRegistry;
 use crate::win_window_ops::position_host_controlled_banner_window_initial;
 #[cfg(windows)]
 use crate::win_window_ops::{
-    active_host_controlled_banner_local_press_generation, controlled_banner_window_hwnd,
+    active_host_controlled_banner_local_press_generation,
+    apply_host_controlled_banner_window_layout, controlled_banner_window_hwnd,
+    reset_host_controlled_banner_window_avoidance,
+    set_host_controlled_banner_window_anchor_callback,
     show_host_controlled_banner_window_no_activate,
     take_host_controlled_banner_action_authorization_for_generation,
 };
@@ -32,15 +39,12 @@ use crate::{
     win_window_ops::configure_host_controlled_banner_window,
 };
 
-const BANNER_WIDTH: f32 = 388.0;
-const BANNER_HEIGHT: f32 = 44.0;
 // macOS 顶部菜单栏 + 刘海安全高度约 37pt，设 48pt 彻底避免悬浮被控胶囊条与系统顶栏重叠遮挡。
 #[cfg(target_os = "macos")]
 const BANNER_TOP_MARGIN: f32 = 48.0;
 #[cfg(not(target_os = "macos"))]
 const BANNER_TOP_MARGIN: f32 = 18.0;
 const BANNER_RIGHT_BIAS: f32 = 120.0;
-const BANNER_EDGE_MARGIN: f32 = 16.0;
 
 /// 将本地胶囊按钮的手势授权请求转发到对应 HWND；句柄提取失败时所有动作均失败关闭。
 #[cfg(windows)]
@@ -155,7 +159,53 @@ pub(super) fn sync_existing_banner_slot<S: ControlledBannerSlot>(
     }
 }
 
-/// 同步入站被控状态至主控制台视图与桌面置顶悬浮胶囊窗：非空时打开/刷新胶囊窗，变空时立即关闭。
+/// 在宿主层单点提交胶囊收起/展开尺寸与偏好保存：
+/// Windows 由原生 `SetWindowPos` 作为唯一矩形写入者并同步 GPUI 视口，失败时回滚视图态；
+/// 非 Windows 安全调用 `window.resize` 更新逻辑尺寸且不持久化锚点。
+pub(super) fn set_controlled_banner_collapsed(
+    desktop_runtime: Arc<DesktopRuntime>,
+    registry: &Rc<RefCell<WindowRegistry>>,
+    collapsed: bool,
+    cx: &mut App,
+) {
+    let existing = registry.borrow().controlled_banner.clone();
+    let Some((handle, weak_banner)) = existing else {
+        desktop_runtime.save_controlled_banner_collapsed_async(collapsed);
+        return;
+    };
+    #[cfg(windows)]
+    let anchor = desktop_runtime.banner_prefs.snapshot().anchor;
+    let applied = handle
+        .update(cx, |_, window, cx| {
+            #[cfg(windows)]
+            let ok = {
+                let ok = apply_host_controlled_banner_window_layout(window, collapsed, anchor);
+                if ok {
+                    window.bounds_changed(cx);
+                }
+                ok
+            };
+            #[cfg(not(windows))]
+            let ok = {
+                let (w, h) = banner_logical_size_dip(collapsed);
+                window.resize(size(px(w as f32), px(h as f32)));
+                true
+            };
+            let _ = weak_banner.update(cx, |view, cx| {
+                let target = if ok { collapsed } else { !collapsed };
+                view.set_collapsed(target, cx);
+            });
+            ok
+        })
+        .unwrap_or(false);
+    if applied {
+        desktop_runtime.save_controlled_banner_collapsed_async(collapsed);
+    } else {
+        warn!("应用被控胶囊收起/展开窗口布局失败，已回滚视图状态");
+    }
+}
+
+/// 同步入站被控状态至主控制台视图与桌面置顶悬浮胶囊窗：非空时打开/刷新胶囊窗，变空时清空避让态并关闭。
 pub(super) fn sync_incoming_host_banner(
     desktop_runtime: Arc<DesktopRuntime>,
     registry: &Rc<RefCell<WindowRegistry>>,
@@ -171,7 +221,11 @@ pub(super) fn sync_incoming_host_banner(
     if controllers.is_empty() {
         let existing = registry.borrow_mut().controlled_banner.take();
         if let Some((handle, _)) = existing {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            let _ = handle.update(cx, |_, window, _| {
+                #[cfg(windows)]
+                reset_host_controlled_banner_window_avoidance(window);
+                window.remove_window();
+            });
         }
         return;
     }
@@ -197,7 +251,11 @@ pub(super) fn sync_incoming_host_banner(
         return;
     }
 
-    let bounds = compute_banner_bounds(cx);
+    let banner_prefs = desktop_runtime.banner_prefs.snapshot();
+    let initial_collapsed = banner_prefs.collapsed;
+    #[cfg(any(windows, target_os = "macos"))]
+    let initial_anchor = banner_prefs.anchor;
+    let bounds = compute_banner_bounds(cx, initial_collapsed);
     let settings = desktop_runtime.cached_settings();
     let theme_prefs = ActiveThemePreferences {
         preference: settings.theme,
@@ -208,6 +266,10 @@ pub(super) fn sync_incoming_host_banner(
     let on_expand_tx = expand_tx.clone();
     let on_expand: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         let _ = on_expand_tx.send(WindowCommand::OpenBeingControlledConsole);
+    });
+    let toggle_tx = expand_tx.clone();
+    let on_toggle_collapse: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(move |collapsed| {
+        let _ = toggle_tx.send(WindowCommand::SetControlledBannerCollapsed { collapsed });
     });
     let failure_tx = expand_tx.clone();
 
@@ -237,7 +299,11 @@ pub(super) fn sync_incoming_host_banner(
         is_movable: true,
         is_resizable: false,
         is_minimizable: false,
-        window_min_size: Some(size(px(BANNER_WIDTH), px(BANNER_HEIGHT))),
+        // 必须放宽到紧凑态尺寸，否则系统会把紧凑窗口重新拉回标准态 `388×44`。
+        window_min_size: Some(size(
+            px(BANNER_COMPACT_WIDTH_DIP as f32),
+            px(BANNER_COMPACT_HEIGHT_DIP as f32),
+        )),
         window_decorations: Some(WindowDecorations::Client),
         // macOS 上自绘胶囊拖动区由应用侧接管 `start_window_move`，需关闭 AppKit 原生标题栏拖动；
         // Windows/Linux 保持默认值，继续依赖 `WindowControlArea::Drag` 原生命中行为。
@@ -246,6 +312,8 @@ pub(super) fn sync_incoming_host_banner(
     };
 
     let rt_tick = Arc::clone(&desktop_runtime);
+    #[cfg(windows)]
+    let rt_anchor = Arc::clone(&desktop_runtime);
     let reg_tick = Rc::clone(registry);
     let reg_release = Rc::clone(registry);
 
@@ -253,13 +321,25 @@ pub(super) fn sync_incoming_host_banner(
         let target_handle = window.window_handle();
         let configured = configure_host_controlled_banner_window(window);
         #[cfg(any(windows, target_os = "macos"))]
-        let positioned = configured && position_host_controlled_banner_window_initial(window);
+        let positioned = configured
+            && position_host_controlled_banner_window_initial(
+                window,
+                initial_collapsed,
+                initial_anchor,
+            );
         #[cfg(not(any(windows, target_os = "macos")))]
         let positioned = true;
         let ready = configured && positioned;
         #[cfg(windows)]
         if ready {
             window.bounds_changed(cx);
+            // 仅在 Windows 经 `InputOrigin::Untagged` 证明本地拖动提交后才持久化归一化锚点。
+            set_host_controlled_banner_window_anchor_callback(
+                window,
+                Some(Arc::new(move |anchor| {
+                    rt_anchor.save_controlled_banner_anchor_async(anchor);
+                })),
+            );
         }
         #[cfg(windows)]
         let local_action_guard: Option<Arc<dyn HostBannerLocalActionGuard>> =
@@ -273,6 +353,8 @@ pub(super) fn sync_incoming_host_banner(
             HostControlledBannerView::new(
                 bridge,
                 on_expand,
+                on_toggle_collapse,
+                initial_collapsed,
                 theme_prefs,
                 local_action_guard,
                 window,
@@ -351,14 +433,18 @@ pub(super) fn sync_incoming_host_banner(
     }
 }
 
-fn compute_banner_bounds(cx: &App) -> Bounds<Pixels> {
-    let mut bounds = Bounds::centered(None, size(px(BANNER_WIDTH), px(BANNER_HEIGHT)), cx);
+/// 按统一逻辑尺寸常量计算初始 GPUI 窗口矩形（Windows 首帧前还会按物理 `rcWork` + 锚点精确定位）。
+fn compute_banner_bounds(cx: &App, collapsed: bool) -> Bounds<Pixels> {
+    let (width_dip, height_dip) = banner_logical_size_dip(collapsed);
+    let width = width_dip as f32;
+    let height = height_dip as f32;
+    let edge = BANNER_EDGE_MARGIN_DIP as f32;
+    let mut bounds = Bounds::centered(None, size(px(width), px(height)), cx);
     if let Some(display) = cx.primary_display() {
         let db = display.bounds();
         bounds.origin.y = db.origin.y + px(BANNER_TOP_MARGIN);
-        let min_x = db.origin.x + px(BANNER_EDGE_MARGIN);
-        let max_x =
-            (db.origin.x + db.size.width - px(BANNER_WIDTH + BANNER_EDGE_MARGIN)).max(min_x);
+        let min_x = db.origin.x + px(edge);
+        let max_x = (db.origin.x + db.size.width - px(width + edge)).max(min_x);
         bounds.origin.x = (bounds.origin.x + px(BANNER_RIGHT_BIAS)).clamp(min_x, max_x);
     } else {
         bounds.origin.y = px(BANNER_TOP_MARGIN);

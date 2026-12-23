@@ -869,7 +869,7 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String>
 }
 
 /// 以同目录临时文件原子替换目标路径，保证写入或替换失败时原文件保持完整。
-fn write_raw_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_raw_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| format!("创建偏好存储目录失败：{err}"))?;
     }

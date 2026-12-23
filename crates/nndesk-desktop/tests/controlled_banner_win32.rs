@@ -16,10 +16,11 @@ use std::{
 
 use nndesk_application::ports::media::NNDESK_INJECTED_EXTRA_INFO;
 use nndesk_desktop::win_window_ops::{
-    configure_host_controlled_banner_native_window, host_controlled_banner_tagged_consumed_count,
+    apply_host_controlled_banner_layout, configure_host_controlled_banner_native_window,
+    host_controlled_banner_tagged_consumed_count,
     host_controlled_banner_tagged_consumption_snapshot, is_host_controlled_banner_input_installed,
-    position_host_controlled_banner_initial, show_host_controlled_banner_no_activate,
-    take_host_controlled_banner_action_authorization,
+    position_host_controlled_banner_initial, reset_host_controlled_banner_avoidance,
+    show_host_controlled_banner_no_activate, take_host_controlled_banner_action_authorization,
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},

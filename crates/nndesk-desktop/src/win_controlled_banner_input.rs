@@ -8,6 +8,9 @@
 
 use nndesk_application::ports::media::NNDESK_INJECTED_EXTRA_INFO;
 
+use super::controlled_banner_avoidance::AvoidanceTracker;
+use super::controlled_banner_geometry::BannerScreenRect;
+
 /// Win32 `HTCAPTION` 命中码，供纯状态机与消息解码共用。
 pub(crate) const HT_CAPTION: u32 = 2;
 /// `WM_MOUSEACTIVATE` 本地输入返回码：不激活但允许后续鼠标消息。
@@ -151,13 +154,15 @@ impl TaggedConsumptionSnapshot {
     }
 }
 
-/// 纯输入上下文：拖动坐标使用物理屏幕像素，并携带当前左键与 HWND 捕获状态。
+/// 纯输入上下文：拖动坐标使用物理屏幕像素，并携带当前左键、HWND 捕获状态、窗口物理矩形与单调时间。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct BannerInputContext {
     pub cursor_screen: (i32, i32),
     pub window_origin: (i32, i32),
+    pub window_rect: Option<BannerScreenRect>,
     pub left_button_down: bool,
     pub has_capture: bool,
+    pub now_ms: u64,
 }
 
 /// 纯状态机输出：包装层在释放锁后按这些效果调用 Win32 API，杜绝跨可重入 API 持锁。
@@ -168,6 +173,10 @@ pub(crate) struct BannerOutcome {
     pub set_capture: bool,
     pub release_capture: bool,
     pub move_window_to: Option<(i32, i32)>,
+    /// 仅在本地 `HTCAPTION` 拖动发生有效位移并正常抬起结束时产出目标左上角。
+    pub drag_committed: Option<(i32, i32)>,
+    /// 仅由远程注入移动命中且无任何本地手势时置位，交由包装层在锁外延迟安全避让。
+    pub request_avoidance: bool,
     pub clear_up_dispatch_state_after_forward: bool,
 }
 
@@ -185,11 +194,14 @@ struct LocalActionGrant {
     gesture_gen: u64,
 }
 
-/// 本地捕获拖动会话：仅记录抓取偏移，每次移动由当时屏幕坐标计算目标左上角。
+/// 本地捕获拖动会话：记录抓取偏移、起点与是否发生有效位移，防止未位移单击误存避让位置。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct BannerDragSession {
     grab_offset_x: i32,
     grab_offset_y: i32,
+    start_origin: (i32, i32),
+    last_origin: (i32, i32),
+    moved: bool,
 }
 
 /// 单个被控胶囊窗口的输入保护状态机（每 HWND 独立实例，无全局最近来源）。
@@ -200,6 +212,8 @@ pub(crate) struct BannerInputState {
     active_press: Option<LocalPressCycle>,
     action_authorization: Option<LocalActionGrant>,
     drag: Option<BannerDragSession>,
+    /// 会话内临时自动避让状态（纯内存，断开/销毁即清空，绝不落盘）。
+    avoidance: AvoidanceTracker,
     /// 正向观测计数：按消息类别记录本窗口实际被 subclass 消费的 NndeskTagged 消息。
     tagged_consumption: TaggedConsumptionSnapshot,
     /// 正常抬起提交后在释放捕获/转发期间置位，吸收 ReleaseCapture 同步投递的 WM_CAPTURECHANGED。
@@ -207,7 +221,7 @@ pub(crate) struct BannerInputState {
 }
 
 impl BannerInputState {
-    /// 为指定窗口创建全新输入状态；新建/重建时所有候选、授权与拖动都必须为空。
+    /// 为指定窗口创建全新输入状态；新建/重建时所有候选、授权、拖动与避让状态都必须为空。
     pub(crate) fn new(window_id: isize) -> Self {
         Self {
             window_id,
@@ -215,9 +229,38 @@ impl BannerInputState {
             active_press: None,
             action_authorization: None,
             drag: None,
+            avoidance: AvoidanceTracker::default(),
             tagged_consumption: TaggedConsumptionSnapshot::default(),
             committed_capture_release_guard: false,
         }
+    }
+
+    /// 判定当前是否无任何本地交互状态，可供避让入口与执行前双重校验复用。
+    pub(crate) fn is_idle_for_avoidance(&self) -> bool {
+        self.active_press.is_none()
+            && self.drag.is_none()
+            && self.action_authorization.is_none()
+            && !self.committed_capture_release_guard
+    }
+
+    /// 查询当前是否有一条延迟避让请求待执行。
+    pub(crate) fn has_pending_avoidance(&self) -> bool {
+        self.avoidance.has_pending_request()
+    }
+
+    /// 取消尚未执行的在途避让请求。
+    pub(crate) fn cancel_pending_avoidance(&mut self) {
+        self.avoidance.cancel_pending();
+    }
+
+    /// 标记一次延迟避让尝试完成（无论移动或因空间不足放弃），统一进入冷却与原地防振荡锁。
+    pub(crate) fn finish_avoidance_attempt(&mut self, now_ms: u64, from_rect: BannerScreenRect) {
+        self.avoidance.finish_attempt(now_ms, from_rect);
+    }
+
+    /// 清空全部临时避让状态（最后一个被控会话断开时调用）。
+    pub(crate) fn reset_avoidance(&mut self) {
+        self.avoidance.reset();
     }
 
     /// 读取本窗口已消费的 NndeskTagged 消息数（只读观测，供既有总计数断言）。
@@ -277,12 +320,25 @@ impl BannerInputState {
         self.action_authorization = None;
     }
 
-    /// 清理全部手势/拖动/授权状态；销毁或撤销路径必须调用，防止旧周期泄漏到新窗口。
+    /// 清理全部手势/拖动/授权状态并取消在途避让请求；销毁或撤销路径必须调用。
     pub(crate) fn clear_all(&mut self) {
         self.active_press = None;
         self.action_authorization = None;
         self.drag = None;
         self.committed_capture_release_guard = false;
+        self.avoidance.cancel_pending();
+    }
+
+    /// 结束本地左键拖动会话：仅当拖动确实发生有效位移时输出 `drag_committed` 并刷新避让位置状态。
+    fn commit_local_drag(&mut self, outcome: &mut BannerOutcome) {
+        if let Some(drag) = self.drag.take() {
+            outcome.consume = true;
+            outcome.release_capture = true;
+            if drag.moved {
+                outcome.drag_committed = Some(drag.last_origin);
+                self.avoidance.note_local_drag_committed();
+            }
+        }
     }
 
     /// 开始新的本地客户区按下候选：任何旧授权立即失效并递增代次，双击也作为独立新周期。
@@ -333,8 +389,9 @@ impl BannerInputState {
                     self.active_press = None;
                     self.action_authorization = None;
                 } else {
-                    // 新的本地按下代表旧拖动已经失配，先解除拖动状态再进入正常按压流程。
+                    // 新的本地按下代表旧拖动与在途避让均应让位于本地操作。
                     self.drag = None;
+                    self.avoidance.cancel_pending();
                     self.begin_local_press(button);
                 }
             }
@@ -346,9 +403,7 @@ impl BannerInputState {
                     self.action_authorization = None;
                 } else if self.drag.is_some() {
                     if button == BannerMouseButton::Left {
-                        self.drag = None;
-                        outcome.consume = true;
-                        outcome.release_capture = true;
+                        self.commit_local_drag(&mut outcome);
                     }
                 } else if button == BannerMouseButton::Left
                     && let Some(press) = self.active_press.take()
@@ -368,16 +423,28 @@ impl BannerInputState {
             BannerInputEvent::ClientMove | BannerInputEvent::NonClientMove => {
                 if tagged {
                     outcome.consume = true;
+                    if self.is_idle_for_avoidance() && !ctx.has_capture {
+                        outcome.request_avoidance = self.avoidance.evaluate_tagged_move(
+                            ctx.cursor_screen,
+                            ctx.window_rect,
+                            ctx.now_ms,
+                        );
+                    }
                 } else if self.drag.is_some() && (!ctx.left_button_down || !ctx.has_capture) {
-                    // 非激活窗口可能丢失 LeftUp；按钮态或捕获一旦失配就终止拖动并放行移动。
+                    // 非激活窗口可能丢失 LeftUp；按钮态或捕获一旦失配就终止拖动并放行移动（绝不提交锚点）。
                     self.drag = None;
                     outcome.release_capture = ctx.has_capture;
-                } else if let Some(drag) = self.drag {
-                    outcome.consume = true;
-                    outcome.move_window_to = Some((
+                } else if let Some(drag) = self.drag.as_mut() {
+                    let target = (
                         ctx.cursor_screen.0 - drag.grab_offset_x,
                         ctx.cursor_screen.1 - drag.grab_offset_y,
-                    ));
+                    );
+                    drag.last_origin = target;
+                    if target != drag.start_origin {
+                        drag.moved = true;
+                    }
+                    outcome.consume = true;
+                    outcome.move_window_to = Some(target);
                 }
             }
             BannerInputEvent::ClientWheelVertical | BannerInputEvent::ClientWheelHorizontal => {
@@ -391,8 +458,9 @@ impl BannerInputState {
                     self.active_press = None;
                     self.action_authorization = None;
                 } else {
-                    // 新本地非客户区按下使旧拖动失效；HTCAPTION 随后建立全新的抓取偏移。
+                    // 新本地非客户区按下使旧拖动与在途避让失效；HTCAPTION 随后建立全新的抓取偏移。
                     self.drag = None;
+                    self.avoidance.cancel_pending();
                     if button == BannerMouseButton::Left && hit_test == HT_CAPTION {
                         // 本地标题区按下由 subclass 接管，直接 SetCapture 自定义拖动，不进入原生模态移动循环。
                         self.action_authorization = None;
@@ -401,6 +469,9 @@ impl BannerInputState {
                         self.drag = Some(BannerDragSession {
                             grab_offset_x: ctx.cursor_screen.0 - ctx.window_origin.0,
                             grab_offset_y: ctx.cursor_screen.1 - ctx.window_origin.1,
+                            start_origin: ctx.window_origin,
+                            last_origin: ctx.window_origin,
+                            moved: false,
                         });
                         outcome.consume = true;
                         outcome.set_capture = true;
@@ -414,9 +485,7 @@ impl BannerInputState {
                     self.active_press = None;
                     self.action_authorization = None;
                 } else if self.drag.is_some() && button == BannerMouseButton::Left {
-                    self.drag = None;
-                    outcome.consume = true;
-                    outcome.release_capture = true;
+                    self.commit_local_drag(&mut outcome);
                 }
             }
             BannerInputEvent::CancelMode | BannerInputEvent::KillFocus => {

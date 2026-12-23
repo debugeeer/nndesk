@@ -7,6 +7,12 @@
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 #[cfg(windows)]
+#[path = "win_controlled_banner_avoidance.rs"]
+mod controlled_banner_avoidance;
+#[cfg(windows)]
+#[path = "win_controlled_banner_geometry.rs"]
+mod controlled_banner_geometry;
+#[cfg(windows)]
 #[path = "win_controlled_banner_input.rs"]
 mod controlled_banner_input;
 #[cfg(windows)]
@@ -17,11 +23,15 @@ mod controlled_banner_subclass;
 mod layout;
 
 #[cfg(windows)]
+pub(crate) use layout::{BannerAnchorCallback, set_host_controlled_banner_anchor_callback};
+#[cfg(windows)]
 pub use layout::{
     TaggedConsumptionSnapshot, active_host_controlled_banner_local_press_generation,
-    configure_host_controlled_banner_native_window, host_controlled_banner_tagged_consumed_count,
+    apply_host_controlled_banner_layout, configure_host_controlled_banner_native_window,
+    host_controlled_banner_tagged_consumed_count,
     host_controlled_banner_tagged_consumption_snapshot, is_host_controlled_banner_input_installed,
-    position_host_controlled_banner_initial, show_host_controlled_banner_no_activate,
+    position_host_controlled_banner_initial, position_host_controlled_banner_initial_with_prefs,
+    reset_host_controlled_banner_avoidance, show_host_controlled_banner_no_activate,
     take_host_controlled_banner_action_authorization,
     take_host_controlled_banner_action_authorization_for_generation,
 };
@@ -202,17 +212,56 @@ pub(crate) fn compute_mac_banner_bottom_center_origin(
     (x, y)
 }
 
-/// 对 GPUI 被控胶囊窗口执行首次主屏工作区底部居中定位。
+/// 对 GPUI 被控胶囊窗口执行首次主屏工作区定位（携带收起态与定点归一化锚点）。
 #[cfg(windows)]
-pub(crate) fn position_host_controlled_banner_window_initial(window: &gpui_kit::Window) -> bool {
-    resolve_verified_gpui_hwnd(window)
-        .is_some_and(|hwnd| position_host_controlled_banner_initial(hwnd as isize))
+pub(crate) fn position_host_controlled_banner_window_initial(
+    window: &gpui_kit::Window,
+    collapsed: bool,
+    anchor: Option<crate::controlled_banner_prefs::ControlledBannerAnchor>,
+) -> bool {
+    resolve_verified_gpui_hwnd(window).is_some_and(|hwnd| {
+        position_host_controlled_banner_initial_with_prefs(hwnd as isize, collapsed, anchor)
+    })
 }
 
 /// 对 macOS GPUI 被控胶囊窗口执行首次主屏 `visibleFrame` 底部居中定位（不重排刷新后的拖动位置）。
 #[cfg(target_os = "macos")]
-pub(crate) fn position_host_controlled_banner_window_initial(window: &gpui_kit::Window) -> bool {
+pub(crate) fn position_host_controlled_banner_window_initial(
+    window: &gpui_kit::Window,
+    _collapsed: bool,
+    _anchor: Option<crate::controlled_banner_prefs::ControlledBannerAnchor>,
+) -> bool {
     crate::mac_window_ops::position_controlled_banner_initial(window)
+}
+
+/// 在 Windows 上按当前显示器 `rcWork` 与已保存锚点单点提交收起/展开后的最终物理矩形。
+#[cfg(windows)]
+pub(crate) fn apply_host_controlled_banner_window_layout(
+    window: &gpui_kit::Window,
+    collapsed: bool,
+    anchor: Option<crate::controlled_banner_prefs::ControlledBannerAnchor>,
+) -> bool {
+    resolve_verified_gpui_hwnd(window)
+        .is_some_and(|hwnd| apply_host_controlled_banner_layout(hwnd as isize, collapsed, anchor))
+}
+
+/// 为 Windows 被控胶囊绑定或清理本地拖动锚点提交回调。
+#[cfg(windows)]
+pub(crate) fn set_host_controlled_banner_window_anchor_callback(
+    window: &gpui_kit::Window,
+    callback: Option<BannerAnchorCallback>,
+) {
+    if let Some(hwnd) = resolve_verified_gpui_hwnd(window) {
+        set_host_controlled_banner_anchor_callback(hwnd as isize, callback);
+    }
+}
+
+/// 清空 Windows 被控胶囊的临时会话自动避让状态。
+#[cfg(windows)]
+pub(crate) fn reset_host_controlled_banner_window_avoidance(window: &gpui_kit::Window) {
+    if let Some(hwnd) = resolve_verified_gpui_hwnd(window) {
+        reset_host_controlled_banner_avoidance(hwnd as isize);
+    }
 }
 
 /// 对 GPUI 被控胶囊窗口执行无焦点延迟显示。

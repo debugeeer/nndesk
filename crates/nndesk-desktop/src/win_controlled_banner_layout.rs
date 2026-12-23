@@ -1,106 +1,45 @@
-//! Windows 被控悬浮胶囊的主屏工作区定位、生命周期表与原生窗口配置辅助：
-//! 负责 `rcWork` 底部居中物理像素计算、重复配置幂等、HWND 复用代次隔离，
-//! 以及置顶/`WDA_NONE`/subclass 安装/无焦点显示等原生窗口操作。
+//! Windows 被控悬浮胶囊的工作区定位、生命周期表与原生窗口配置辅助：
+//! 负责多屏 `rcWork` 物理像素定位/锚点恢复、重复配置幂等、HWND 复用代次隔离、
+//! 会话内安全自动避让执行，以及置顶/`WDA_NONE`/subclass 安装/无焦点显示等原生窗口操作。
 //!
 //! @author kongweiguang
 
 use std::{
     collections::HashMap,
-    sync::{Mutex, MutexGuard, OnceLock},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT},
-    Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint},
+    Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+        MonitorFromPoint, MonitorFromWindow,
+    },
     UI::{
         HiDpi::{GetDpiForSystem, GetDpiForWindow},
+        Input::KeyboardAndMouse::GetCapture,
         WindowsAndMessaging::{
-            GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, IsWindowVisible, SPI_GETWORKAREA,
-            SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-            SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-            SystemParametersInfoW, WDA_NONE, WS_EX_NOACTIVATE,
+            GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST,
+            IsWindowVisible, SPI_GETWORKAREA, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SWP_NOZORDER, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+            ShowWindow, SystemParametersInfoW, WDA_NONE, WS_EX_NOACTIVATE,
         },
     },
 };
 
+use crate::controlled_banner_prefs::ControlledBannerAnchor;
+
+pub(crate) use super::controlled_banner_geometry::{
+    BannerScreenRect, STANDARD_DPI, WorkAreaRect, compute_anchor_from_rect, compute_avoidance_rect,
+    compute_banner_rect_for_anchor, compute_banner_rect_for_observed_dpi, point_in_rect,
+};
 pub use super::controlled_banner_input::TaggedConsumptionSnapshot;
 use super::controlled_banner_input::{
     BannerInputContext, BannerInputEvent, BannerInputState, BannerOutcome, InputOrigin,
 };
 
-/// 物理像素屏幕矩形：`x/y` 为左上角，`width/height` 为宽高。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct BannerScreenRect {
-    pub x: i32,
-    pub y: i32,
-    pub width: i32,
-    pub height: i32,
-}
-
-/// 主屏工作区矩形（`rcWork`，物理像素）。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct WorkAreaRect {
-    pub left: i32,
-    pub top: i32,
-    pub right: i32,
-    pub bottom: i32,
-}
-
-/// 悬浮胶囊逻辑尺寸与底部安全边距（DIP，96 DPI 基准）。
-pub(crate) const BANNER_WIDTH_DIP: i32 = 388;
-pub(crate) const BANNER_HEIGHT_DIP: i32 = 44;
-pub(crate) const BANNER_BOTTOM_MARGIN_DIP: i32 = 16;
-const STANDARD_DPI: f64 = 96.0;
-
-/// 纯定位函数：按当前窗口 DPI 将 388×44 DIP 与底部 16 DIP 边距统一换算物理像素，
-/// 在主屏 rcWork 底部居中并夹紧进工作区，绝不混算物理 rcWork 与 GPUI 逻辑 DIP。
-pub(crate) fn compute_banner_rect_in_work_area(
-    work: WorkAreaRect,
-    dpi: u32,
-    width_dip: i32,
-    height_dip: i32,
-    margin_dip: i32,
-) -> BannerScreenRect {
-    let effective_dpi = if dpi == 0 { STANDARD_DPI as u32 } else { dpi };
-    let scale = f64::from(effective_dpi) / STANDARD_DPI;
-    let scale_dip = |dip: i32| ((f64::from(dip) * scale).round() as i64).max(0);
-    let desired_width = scale_dip(width_dip).max(1);
-    let desired_height = scale_dip(height_dip).max(1);
-    let margin = scale_dip(margin_dip);
-    let work_width = (i64::from(work.right) - i64::from(work.left)).max(1);
-    let work_height = (i64::from(work.bottom) - i64::from(work.top)).max(1);
-    let width = desired_width.min(work_width);
-    let height = desired_height.min(work_height);
-    let x = i64::from(work.left) + ((work_width - width) / 2).max(0);
-    let y = (i64::from(work.bottom) - margin - height).max(i64::from(work.top));
-    BannerScreenRect {
-        x: x as i32,
-        y: y as i32,
-        width: width as i32,
-        height: height as i32,
-    }
-}
-
-/// 混合 DPI 两段收敛的第二段纯计算：首次移动后重新读取窗口 DPI，
-/// 若观察值有效则按新 DPI 重算矩形，否则回退初始 DPI，避免跨屏混合 DPI 下尺寸错位。
-pub(crate) fn compute_banner_rect_for_observed_dpi(
-    work: WorkAreaRect,
-    initial_dpi: u32,
-    observed_dpi: u32,
-) -> BannerScreenRect {
-    let effective_dpi = if observed_dpi == 0 {
-        initial_dpi
-    } else {
-        observed_dpi
-    };
-    compute_banner_rect_in_work_area(
-        work,
-        effective_dpi,
-        BANNER_WIDTH_DIP,
-        BANNER_HEIGHT_DIP,
-        BANNER_BOTTOM_MARGIN_DIP,
-    )
-}
+/// 锚点持久化回调：仅在释放所有状态锁且经 Windows 本地拖动证明后调用，严禁同步写盘。
+pub(crate) type BannerAnchorCallback = Arc<dyn Fn(ControlledBannerAnchor) + Send + Sync>;
 
 /// 配置/定位计划：重复配置沿用同一代次与 subclass，仅首次需要真正安装 subclass。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -109,13 +48,13 @@ pub(crate) struct ConfigurePlan {
     pub install_subclass: bool,
 }
 
-/// 生命周期表条目：绑定 HWND 代次、subclass 安装态、首次定位态与独立输入状态机。
-#[derive(Debug)]
+/// 生命周期表条目：绑定 HWND 代次、subclass 安装态、首次定位态、独立输入状态机与锚点回调。
 pub(crate) struct BannerWindowEntry {
     pub generation: usize,
     pub subclass_installed: bool,
     pub positioned: bool,
     pub input: BannerInputState,
+    pub on_anchor_committed: Option<BannerAnchorCallback>,
 }
 
 /// 纯生命周期表：集中管理重复配置幂等、销毁清理与 HWND 复用代次隔离。
@@ -143,6 +82,7 @@ impl BannerLifecycleTable {
                 subclass_installed: false,
                 positioned: false,
                 input: BannerInputState::new(hwnd),
+                on_anchor_committed: None,
             },
         );
         ConfigurePlan {
@@ -179,6 +119,30 @@ impl BannerLifecycleTable {
     /// 按 HWND 移除任意代次条目，供配置失败回滚与 HWND 复用清理使用。
     pub(crate) fn remove_window_any(&mut self, hwnd: isize) -> bool {
         self.entries.remove(&hwnd).is_some()
+    }
+
+    /// 绑定或清除该窗口的本地拖动锚点持久化回调。
+    pub(crate) fn set_anchor_callback(
+        &mut self,
+        hwnd: isize,
+        callback: Option<BannerAnchorCallback>,
+    ) {
+        if let Some(entry) = self.entries.get_mut(&hwnd) {
+            entry.on_anchor_committed = callback;
+        }
+    }
+
+    /// 仅在代次匹配时克隆锚点回调，供锁外调用。
+    pub(crate) fn clone_anchor_callback(
+        &self,
+        hwnd: isize,
+        generation: usize,
+    ) -> Option<BannerAnchorCallback> {
+        let entry = self.entries.get(&hwnd)?;
+        if entry.generation != generation {
+            return None;
+        }
+        entry.on_anchor_committed.clone()
     }
 
     /// 读取指定窗口已消费的 NndeskTagged 消息数（只读观测）。
@@ -231,6 +195,52 @@ impl BannerLifecycleTable {
         }
     }
 
+    /// 校验在途避让请求仍匹配窗口代次且当前无任何本地交互态。
+    pub(crate) fn can_execute_pending_avoidance(&mut self, hwnd: isize, generation: usize) -> bool {
+        let Some(entry) = self.entries.get_mut(&hwnd) else {
+            return false;
+        };
+        if entry.generation != generation || !entry.input.has_pending_avoidance() {
+            return false;
+        }
+        if !entry.input.is_idle_for_avoidance() {
+            entry.input.cancel_pending_avoidance();
+            return false;
+        }
+        true
+    }
+
+    /// 记录延迟避让执行完成（含放弃），统一进入冷却并锁定原地防振荡。
+    pub(crate) fn finish_avoidance_attempt(
+        &mut self,
+        hwnd: isize,
+        generation: usize,
+        now_ms: u64,
+        from_rect: BannerScreenRect,
+    ) {
+        if let Some(entry) = self.entries.get_mut(&hwnd)
+            && entry.generation == generation
+        {
+            entry.input.finish_avoidance_attempt(now_ms, from_rect);
+        }
+    }
+
+    /// 取消匹配代次的在途避让请求（如执行前发现捕获态或指针已离开）。
+    pub(crate) fn cancel_pending_avoidance(&mut self, hwnd: isize, generation: usize) {
+        if let Some(entry) = self.entries.get_mut(&hwnd)
+            && entry.generation == generation
+        {
+            entry.input.cancel_pending_avoidance();
+        }
+    }
+
+    /// 清空指定窗口的全部临时避让状态（最后一个被控会话断开时调用）。
+    pub(crate) fn reset_avoidance(&mut self, hwnd: isize) {
+        if let Some(entry) = self.entries.get_mut(&hwnd) {
+            entry.input.reset_avoidance();
+        }
+    }
+
     /// 查询窗口当前本地按下代次；窗口或生命周期表项缺失时失败关闭。
     pub(crate) fn active_local_press_generation(&self, hwnd: isize) -> Option<u64> {
         self.entries
@@ -265,7 +275,7 @@ impl BannerLifecycleTable {
             .is_some_and(|entry| !entry.positioned)
     }
 
-    /// 记录窗口已完成初次底部居中定位。
+    /// 记录窗口已完成初次定位。
     pub(crate) fn mark_positioned(&mut self, hwnd: isize) {
         if let Some(entry) = self.entries.get_mut(&hwnd) {
             entry.positioned = true;
@@ -280,7 +290,7 @@ impl BannerLifecycleTable {
     }
 }
 
-/// 全进程生命周表；只在纯状态计算期间持锁，绝不跨 Win32 可重入 API 持锁。
+/// 全进程生命周期表；只在纯状态计算期间持锁，绝不跨 Win32 可重入 API 持锁。
 fn banner_states() -> &'static Mutex<BannerLifecycleTable> {
     static STATES: OnceLock<Mutex<BannerLifecycleTable>> = OnceLock::new();
     STATES.get_or_init(|| Mutex::new(BannerLifecycleTable::default()))
@@ -323,6 +333,42 @@ fn query_primary_work_area() -> Option<WorkAreaRect> {
     None
 }
 
+/// 查询窗口当前所在显示器的工作区物理像素 rcWork；失败时回退主屏工作区。
+fn query_window_work_area(hwnd: HWND) -> Option<WorkAreaRect> {
+    // SAFETY: 只读多屏信息查询；MONITORINFO.cbSize 按规范初始化。
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if !monitor.is_null() {
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(monitor, &mut info) != 0 {
+                return Some(WorkAreaRect {
+                    left: info.rcWork.left,
+                    top: info.rcWork.top,
+                    right: info.rcWork.right,
+                    bottom: info.rcWork.bottom,
+                });
+            }
+        }
+    }
+    query_primary_work_area()
+}
+
+/// 读取窗口当前物理外框矩形；查询失败返回 None。
+pub(super) fn query_window_rect(hwnd: HWND) -> Option<BannerScreenRect> {
+    let mut rect: RECT = unsafe { std::mem::zeroed() };
+    // SAFETY: hwnd 有效，GetWindowRect 只读写入栈上矩形。
+    if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+        return None;
+    }
+    Some(BannerScreenRect {
+        x: rect.left,
+        y: rect.top,
+        width: rect.right - rect.left,
+        height: rect.bottom - rect.top,
+    })
+}
+
 /// 读取窗口当前 DPI；查询失败时回退系统 DPI，最后回退 96，保证纯计算仍有确定输入。
 fn window_dpi(hwnd: HWND) -> u32 {
     // SAFETY: 只读 DPI 查询。
@@ -354,6 +400,67 @@ fn set_banner_window_rect(hwnd: HWND, rect: BannerScreenRect) -> bool {
             SWP_NOZORDER | SWP_NOACTIVATE,
         ) != 0
     }
+}
+
+/// 锁外响应本地拖动提交：读取最终落定矩形与当前显示器 rcWork，计算定点锚点后回调异步落盘。
+pub(super) fn notify_drag_committed(hwnd: HWND, generation: usize, fallback_origin: (i32, i32)) {
+    let callback = lock_states().clone_anchor_callback(hwnd as isize, generation);
+    let Some(callback) = callback else {
+        return;
+    };
+    let Some(work) = query_window_work_area(hwnd) else {
+        return;
+    };
+    let rect = query_window_rect(hwnd).unwrap_or(BannerScreenRect {
+        x: fallback_origin.0,
+        y: fallback_origin.1,
+        width: 0,
+        height: 0,
+    });
+    if rect.width <= 0 || rect.height <= 0 {
+        return;
+    }
+    let anchor = compute_anchor_from_rect(work, rect);
+    callback(anchor);
+}
+
+/// 锁外执行延迟安全避让：重新校验代次、空闲态、捕获态、指针命中与目标安全位，绝不落盘。
+pub(super) fn execute_pending_avoidance(hwnd: HWND, generation: usize, now_ms: u64) {
+    let raw_hwnd = hwnd as isize;
+    if !lock_states().can_execute_pending_avoidance(raw_hwnd, generation) {
+        return;
+    }
+    // 若本地窗口捕获已激活，放弃避让。
+    // SAFETY: 只读查询当前线程捕获句柄。
+    if !unsafe { GetCapture() }.is_null() {
+        lock_states().cancel_pending_avoidance(raw_hwnd, generation);
+        return;
+    }
+    let Some(current_rect) = query_window_rect(hwnd) else {
+        lock_states().cancel_pending_avoidance(raw_hwnd, generation);
+        return;
+    };
+    let mut cursor: POINT = unsafe { std::mem::zeroed() };
+    // SAFETY: 只读查询当前物理屏幕光标位置。
+    if unsafe { GetCursorPos(&mut cursor) } == 0 {
+        lock_states().cancel_pending_avoidance(raw_hwnd, generation);
+        return;
+    }
+    let cursor_pt = (cursor.x, cursor.y);
+    if !point_in_rect(cursor_pt, current_rect) {
+        lock_states().cancel_pending_avoidance(raw_hwnd, generation);
+        return;
+    }
+    let Some(work) = query_window_work_area(hwnd) else {
+        lock_states().finish_avoidance_attempt(raw_hwnd, generation, now_ms, current_rect);
+        return;
+    };
+    let dpi = window_dpi(hwnd);
+    if let Some(target_rect) = compute_avoidance_rect(work, current_rect, cursor_pt, dpi) {
+        let _ = set_banner_window_rect(hwnd, target_rect);
+    }
+    // 无论实际移动还是因空间不足放弃，统一进入冷却并锁定旧停靠区防止高频振荡。
+    lock_states().finish_avoidance_attempt(raw_hwnd, generation, now_ms, current_rect);
 }
 
 /// 配置失败回滚：卸载 subclass 并清空状态表，保证失败窗口不会残留可交互保护状态。
@@ -406,9 +513,18 @@ pub fn configure_host_controlled_banner_native_window(raw_hwnd: isize) -> bool {
     false
 }
 
-/// 仅首次创建时按主屏工作区底部居中定位；混合 DPI 下先移动到主屏，再读取新 DPI 二次收敛。
-/// 重复会话刷新绝不再调用以保留本地拖动后的位置。
+/// 仅首次创建时按默认标准态与底部居中定位（保留给既有调用与 Win32 回归测试）。
 pub fn position_host_controlled_banner_initial(raw_hwnd: isize) -> bool {
+    position_host_controlled_banner_initial_with_prefs(raw_hwnd, false, None)
+}
+
+/// 仅首次创建时按当前偏好（收起态 + 可选锚点）在主屏 rcWork 定位；混合 DPI 最多二次收敛一次。
+/// 重复会话刷新绝不再调用以保留本地拖动后的位置。
+pub fn position_host_controlled_banner_initial_with_prefs(
+    raw_hwnd: isize,
+    collapsed: bool,
+    anchor: Option<ControlledBannerAnchor>,
+) -> bool {
     let Some(hwnd) = super::resolve_verified_own_raw_hwnd(raw_hwnd) else {
         return false;
     };
@@ -420,25 +536,53 @@ pub fn position_host_controlled_banner_initial(raw_hwnd: isize) -> bool {
         return false;
     };
     let initial_dpi = window_dpi(hwnd);
-    let first = compute_banner_rect_in_work_area(
-        work,
-        initial_dpi,
-        BANNER_WIDTH_DIP,
-        BANNER_HEIGHT_DIP,
-        BANNER_BOTTOM_MARGIN_DIP,
-    );
-    if !set_banner_window_rect(hwnd, first) {
+    let first = compute_banner_rect_for_anchor(work, initial_dpi, collapsed, anchor);
+    if query_window_rect(hwnd) != Some(first) && !set_banner_window_rect(hwnd, first) {
         tracing::warn!("首次定位被控悬浮胶囊窗失败（SetWindowPos 返回 0）");
         return false;
     }
-    // 跨屏混合 DPI：首次 SetWindowPos 已把窗口移到主屏，此时重新读取 DPI 并按新值收敛。
+    // 跨屏混合 DPI：首次 SetWindowPos 已把窗口移到目标屏，最多执行一次观察 DPI 二次收敛。
     let observed_dpi = window_dpi(hwnd);
-    let final_rect = compute_banner_rect_for_observed_dpi(work, initial_dpi, observed_dpi);
+    let final_rect =
+        compute_banner_rect_for_observed_dpi(work, initial_dpi, observed_dpi, collapsed, anchor);
     if final_rect != first && !set_banner_window_rect(hwnd, final_rect) {
         tracing::warn!("混合 DPI 二次收敛定位失败（SetWindowPos 返回 0）");
         return false;
     }
     lock_states().mark_positioned(raw_hwnd);
+    true
+}
+
+/// 在收起/展开切换时按当前显示器 rcWork 与已保存锚点单点提交最终物理矩形。
+/// 若目标矩形与当前一致则跳过 SetWindowPos 避免闪烁与重入；混合 DPI 最多二次收敛一次。
+pub fn apply_host_controlled_banner_layout(
+    raw_hwnd: isize,
+    collapsed: bool,
+    anchor: Option<ControlledBannerAnchor>,
+) -> bool {
+    let Some(hwnd) = super::resolve_verified_own_raw_hwnd(raw_hwnd) else {
+        return false;
+    };
+    let Some(work) = query_window_work_area(hwnd) else {
+        tracing::warn!("读取当前显示器工作区失败，无法更新被控悬浮胶囊尺寸");
+        return false;
+    };
+    let initial_dpi = window_dpi(hwnd);
+    let first = compute_banner_rect_for_anchor(work, initial_dpi, collapsed, anchor);
+    if query_window_rect(hwnd) == Some(first) {
+        return true;
+    }
+    if !set_banner_window_rect(hwnd, first) {
+        tracing::warn!("切换被控悬浮胶囊收起/展开布局失败（SetWindowPos 返回 0）");
+        return false;
+    }
+    let observed_dpi = window_dpi(hwnd);
+    let final_rect =
+        compute_banner_rect_for_observed_dpi(work, initial_dpi, observed_dpi, collapsed, anchor);
+    if final_rect != first && !set_banner_window_rect(hwnd, final_rect) {
+        tracing::warn!("切换胶囊布局后混合 DPI 二次收敛失败（SetWindowPos 返回 0）");
+        return false;
+    }
     true
 }
 
@@ -452,6 +596,19 @@ pub fn show_host_controlled_banner_no_activate(raw_hwnd: isize) -> bool {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         IsWindowVisible(hwnd) != 0
     }
+}
+
+/// 注册或清除被控胶囊本地拖动锚点提交回调（仅在 Windows 本地证明拖动结束后触发）。
+pub(crate) fn set_host_controlled_banner_anchor_callback(
+    raw_hwnd: isize,
+    callback: Option<BannerAnchorCallback>,
+) {
+    lock_states().set_anchor_callback(raw_hwnd, callback);
+}
+
+/// 清空指定胶囊窗口的临时会话避让状态（最后一个被控会话断开时调用）。
+pub fn reset_host_controlled_banner_avoidance(raw_hwnd: isize) {
+    lock_states().reset_avoidance(raw_hwnd);
 }
 
 /// 查询胶囊窗口当前本地左键按下手势代次，状态缺失时返回 None。

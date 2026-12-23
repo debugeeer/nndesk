@@ -48,7 +48,10 @@ pub use console::{
     settings_view::SettingsTab,
     update_panel::UpdatePanelUiState,
 };
-pub use controlled_banner::{HostControlledBannerView, format_duration_hms};
+pub use controlled_banner::{
+    BANNER_COMPACT_HEIGHT_DIP, BANNER_COMPACT_WIDTH_DIP, BANNER_EDGE_MARGIN_DIP, BANNER_HEIGHT_DIP,
+    BANNER_WIDTH_DIP, HostControlledBannerView, banner_logical_size_dip, format_duration_hms,
+};
 pub use file_transfer::FileTransferView;
 pub use session::{
     HostAudioSwitchGate, RemoteSessionView,

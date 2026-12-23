@@ -163,6 +163,10 @@ pub enum WindowCommand {
     SyncSystemCursorVisibility,
     /// 入站远控会话数变化时同步桌面置顶「本机被控中」胶囊窗与主控制台被控视图。
     SyncIncomingHostState,
+    /// 从桌面被控置顶胶囊点击「收起/展开」后在宿主层单点更新窗口布局与偏好。
+    SetControlledBannerCollapsed {
+        collapsed: bool,
+    },
     /// 从桌面被控置顶胶囊点击「详情」唤醒主控制台并展开「本机被控中」面板。
     OpenBeingControlledConsole,
     /// Windows 低级键盘钩子捕获本地保留快捷键后，在 GPUI 主线程派发给对应会话窗口执行。

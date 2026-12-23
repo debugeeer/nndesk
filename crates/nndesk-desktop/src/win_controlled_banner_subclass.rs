@@ -10,8 +10,10 @@ use super::controlled_banner_input::{
 };
 
 mod win32 {
+    use std::{sync::OnceLock, time::Instant};
+
     use windows_sys::Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
         Graphics::Gdi::ClientToScreen,
         UI::{
             Input::KeyboardAndMouse::{
@@ -19,17 +21,17 @@ mod win32 {
             },
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
-                GetMessageExtraInfo, GetWindowRect, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-                SetWindowPos, WA_INACTIVE, WM_ACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR,
-                WM_DEADCHAR, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-                WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
-                WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCLBUTTONDBLCLK,
-                WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMBUTTONDBLCLK, WM_NCMBUTTONDOWN,
-                WM_NCMBUTTONUP, WM_NCMOUSEMOVE, WM_NCRBUTTONDBLCLK, WM_NCRBUTTONDOWN,
-                WM_NCRBUTTONUP, WM_NCXBUTTONDBLCLK, WM_NCXBUTTONDOWN, WM_NCXBUTTONUP,
-                WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSDEADCHAR,
-                WM_SYSKEYDOWN, WM_SYSKEYUP, WM_UNICHAR, WM_XBUTTONDBLCLK, WM_XBUTTONDOWN,
-                WM_XBUTTONUP,
+                GetMessageExtraInfo, PostMessageW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+                SetWindowPos, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
+                WM_CHAR, WM_DEADCHAR, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
+                WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
+                WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
+                WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMBUTTONDBLCLK,
+                WM_NCMBUTTONDOWN, WM_NCMBUTTONUP, WM_NCMOUSEMOVE, WM_NCRBUTTONDBLCLK,
+                WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_NCXBUTTONDBLCLK, WM_NCXBUTTONDOWN,
+                WM_NCXBUTTONUP, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR,
+                WM_SYSDEADCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_UNICHAR, WM_XBUTTONDBLCLK,
+                WM_XBUTTONDOWN, WM_XBUTTONUP,
             },
         },
     };
@@ -41,6 +43,14 @@ mod win32 {
 
     const SUBCLASS_ID: usize = 1;
     const MK_LBUTTON: u32 = 0x0001;
+    /// 本窗口专用的延迟自动避让异步消息，携带生命周期代次绑定 `(hwnd, generation)`。
+    const WM_APP_BANNER_AVOIDANCE: u32 = WM_APP + 0x4E44;
+
+    /// 进程内单调毫秒时钟，供避让冷却与状态机纯逻辑判定复用。
+    fn monotonic_now_ms() -> u64 {
+        static START: OnceLock<Instant> = OnceLock::new();
+        START.get_or_init(Instant::now).elapsed().as_millis() as u64
+    }
 
     /// 同 UI 线程安装输入保护 subclass，并在失败时返回 `false` 供调用方回滚状态表。
     pub(crate) fn install_subclass(hwnd: HWND, generation: usize) -> bool {
@@ -180,8 +190,22 @@ mod win32 {
         (low, high)
     }
 
-    /// 为拖动开始/移动构造物理屏幕坐标与按钮/捕获状态上下文。
-    fn message_context(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> BannerInputContext {
+    /// 判断事件是否为移动消息（远程注入移动同样需要读取真实屏幕光标与窗口矩形做避让命中）。
+    fn is_move_event(event: BannerInputEvent) -> bool {
+        matches!(
+            event,
+            BannerInputEvent::ClientMove | BannerInputEvent::NonClientMove
+        )
+    }
+
+    /// 为拖动开始/移动及注入移动命中判定构造物理屏幕坐标、窗口矩形、按键/捕获状态与单调时间。
+    fn message_context(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        origin: InputOrigin,
+    ) -> BannerInputContext {
         let (x, y) = signed_coord(lparam);
         let is_nonclient = matches!(msg, WM_NCMOUSEMOVE | WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK);
         let cursor_screen = if is_nonclient {
@@ -194,39 +218,41 @@ mod win32 {
             }
             (point.x, point.y)
         };
+        let window_rect = super::super::layout::query_window_rect(hwnd);
         let window_origin = if matches!(msg, WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK) {
-            let mut rect: RECT = unsafe { std::mem::zeroed() };
-            // SAFETY: hwnd 有效，读取外框左上角计算抓取偏移。
-            unsafe {
-                if GetWindowRect(hwnd, &mut rect) != 0 {
-                    (rect.left, rect.top)
-                } else {
-                    (0, 0)
-                }
-            }
+            window_rect.map(|r| (r.x, r.y)).unwrap_or((0, 0))
         } else {
             (0, 0)
         };
-        let left_button_down = match msg {
-            WM_MOUSEMOVE => (wparam & (MK_LBUTTON as usize)) != 0,
-            WM_NCMOUSEMOVE => {
-                // GetKeyState follows the queue state of the received message, including background windows.
-                unsafe { GetKeyState(VK_LBUTTON as i32) < 0 }
+        let left_button_down = if origin == InputOrigin::Untagged {
+            match msg {
+                WM_MOUSEMOVE => (wparam & (MK_LBUTTON as usize)) != 0,
+                WM_NCMOUSEMOVE => {
+                    // GetKeyState follows the queue state of the received message, including background windows.
+                    unsafe { GetKeyState(VK_LBUTTON as i32) < 0 }
+                }
+                _ => false,
             }
-            _ => false,
+        } else {
+            false
         };
         // SAFETY: hwnd 是当前正在处理 subclass 消息的有效窗口。
         let has_capture = unsafe { GetCapture() == hwnd };
         BannerInputContext {
             cursor_screen,
             window_origin,
+            window_rect,
             left_button_down,
             has_capture,
+            now_ms: monotonic_now_ms(),
         }
     }
 
-    /// 判断事件是否需要几何上下文（仅本地拖动起点与移动需要）。
-    fn needs_geometry(event: BannerInputEvent) -> bool {
+    /// 判断事件是否需要几何上下文（本地拖动起点与移动，以及注入移动的避让命中判定）。
+    fn needs_geometry(origin: InputOrigin, event: BannerInputEvent) -> bool {
+        if origin == InputOrigin::NndeskTagged {
+            return is_move_event(event);
+        }
         matches!(
             event,
             BannerInputEvent::NonClientDown { .. }
@@ -236,7 +262,7 @@ mod win32 {
         )
     }
 
-    /// 在释放状态锁后执行状态机输出的 Win32 副作用，避免重入消息死锁。
+    /// 在释放状态锁后执行状态机输出的 Win32 副作用，避免重入消息死锁；绝不在此直接写磁盘。
     fn apply_side_effects(hwnd: HWND, generation: usize, outcome: BannerOutcome) {
         // SAFETY: hwnd 为当前被 subclass 的存活窗口，且此处不持有任何状态锁。
         unsafe {
@@ -261,10 +287,16 @@ mod win32 {
             if outcome.release_capture && GetCapture() == hwnd {
                 let _ = ReleaseCapture();
             }
+            if outcome.request_avoidance {
+                let _ = PostMessageW(hwnd, WM_APP_BANNER_AVOIDANCE, generation, 0);
+            }
+        }
+        if let Some(fallback_origin) = outcome.drag_committed {
+            super::super::layout::notify_drag_committed(hwnd, generation, fallback_origin);
         }
     }
 
-    /// 同线程 Win32 subclass 主入口：拦截注入输入、管理本地手势/拖动，并在 `WM_NCDESTROY` 安全卸载与清理。
+    /// 同线程 Win32 subclass 主入口：拦截注入输入、管理本地手势/拖动与延迟避让，并在 `WM_NCDESTROY` 安全卸载与清理。
     unsafe extern "system" fn controlled_banner_subclass_proc(
         hwnd: HWND,
         msg: u32,
@@ -276,6 +308,12 @@ mod win32 {
         if subclass_id != SUBCLASS_ID {
             // SAFETY: 转发给下层 subclass/WndProc，期间不持有状态锁。
             return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+        }
+        if msg == WM_APP_BANNER_AVOIDANCE {
+            if wparam == ref_data {
+                super::super::layout::execute_pending_avoidance(hwnd, ref_data, monotonic_now_ms());
+            }
+            return 0;
         }
         if msg == WM_NCDESTROY {
             let removed =
@@ -299,8 +337,8 @@ mod win32 {
         } else {
             InputOrigin::Untagged
         };
-        let ctx = if origin == InputOrigin::Untagged && needs_geometry(event) {
-            message_context(hwnd, msg, wparam, lparam)
+        let ctx = if needs_geometry(origin, event) {
+            message_context(hwnd, msg, wparam, lparam, origin)
         } else {
             BannerInputContext::default()
         };

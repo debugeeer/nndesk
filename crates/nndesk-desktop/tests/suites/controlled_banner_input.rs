@@ -22,8 +22,10 @@ fn drag_context(cursor: (i32, i32), origin: (i32, i32)) -> BannerInputContext {
     BannerInputContext {
         cursor_screen: cursor,
         window_origin: origin,
+        window_rect: None,
         left_button_down: true,
         has_capture: true,
+        now_ms: 0,
     }
 }
 

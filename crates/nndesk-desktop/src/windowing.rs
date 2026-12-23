@@ -39,7 +39,7 @@ use tracing::warn;
 use acceptance::{
     AcceptanceLoopbackHost, prepare_acceptance_fixture, resolve_isolated_acceptance_mode,
 };
-use controlled::sync_incoming_host_banner;
+use controlled::{set_controlled_banner_collapsed, sync_incoming_host_banner};
 use sessions::{
     open_or_focus_file_transfer_window, open_remote_session_window, refresh_all_transfer_windows,
 };
@@ -529,6 +529,9 @@ fn handle_window_command(
         }
         WindowCommand::SyncIncomingHostState => {
             sync_incoming_host_banner(desktop_runtime, registry, cx);
+        }
+        WindowCommand::SetControlledBannerCollapsed { collapsed } => {
+            set_controlled_banner_collapsed(desktop_runtime, registry, collapsed, cx);
         }
         WindowCommand::OpenBeingControlledConsole => {
             activate_console_and_run(

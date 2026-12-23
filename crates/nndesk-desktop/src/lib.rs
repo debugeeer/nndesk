@@ -6,6 +6,7 @@
 pub mod acceptance_capturer;
 pub mod account_sync;
 mod app_catalog;
+pub mod controlled_banner_prefs;
 pub mod desktop_prefs;
 pub mod device_hygiene;
 pub mod file_browser_client;

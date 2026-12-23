@@ -2,10 +2,13 @@
 //!
 //! @author kongweiguang
 
+use super::controlled_banner_avoidance::AVOIDANCE_COOLDOWN_MS;
+use super::controlled_banner_geometry::BannerScreenRect;
 use super::controlled_banner_input::{
     BannerInputContext, BannerInputEvent, BannerInputState, BannerMouseButton, HT_CAPTION,
     InputOrigin,
 };
+use super::layout::BannerLifecycleTable;
 
 const HWND: isize = 0x100;
 
@@ -19,8 +22,32 @@ fn drag_context(cursor: (i32, i32), origin: (i32, i32)) -> BannerInputContext {
     BannerInputContext {
         cursor_screen: cursor,
         window_origin: origin,
+        window_rect: Some(BannerScreenRect {
+            x: origin.0,
+            y: origin.1,
+            width: 388,
+            height: 44,
+        }),
         left_button_down: true,
         has_capture: true,
+        now_ms: 0,
+    }
+}
+
+/// 构造远程注入移动上下文，用于验证安全自动避让触发与防振荡约束。
+fn tagged_move_context(
+    cursor: (i32, i32),
+    rect: BannerScreenRect,
+    now_ms: u64,
+    has_capture: bool,
+) -> BannerInputContext {
+    BannerInputContext {
+        cursor_screen: cursor,
+        window_origin: (rect.x, rect.y),
+        window_rect: Some(rect),
+        left_button_down: false,
+        has_capture,
+        now_ms,
     }
 }
 
@@ -239,6 +266,7 @@ fn local_caption_drag_only_responds_to_untagged_moves_and_ends_cleanly() {
         context(),
     );
     assert!(local_up.consume && local_up.release_capture);
+    assert_eq!(local_up.drag_committed, Some((140, 160)));
     assert!(!state.take_action_authorization(HWND));
     let after_drag = state.process(
         InputOrigin::Untagged,
@@ -330,6 +358,10 @@ fn local_caption_drag_only_responds_to_untagged_moves_and_ends_cleanly() {
             end.release_capture, expect_release,
             "拖动结束释放标记：{cancel:?}"
         );
+        assert_eq!(
+            end.drag_committed, None,
+            "未位移或取消的拖动不得提交位置锚点：{cancel:?}"
+        );
         let moved = drag.process(
             InputOrigin::Untagged,
             BannerInputEvent::ClientMove,
@@ -363,8 +395,10 @@ fn lost_button_or_capture_ends_background_caption_drag_without_consuming_move() 
             BannerInputContext {
                 cursor_screen: (540, 360),
                 window_origin: (100, 100),
+                window_rect: None,
                 left_button_down,
                 has_capture,
+                now_ms: 0,
             },
         );
         assert!(!move_outcome.consume);
@@ -422,4 +456,270 @@ fn new_local_down_clears_stale_drag_before_normal_press() {
     );
     assert!(!up.consume && up.clear_up_dispatch_state_after_forward);
     assert!(state.take_action_authorization(HWND));
+}
+
+/// 验证只有有效位移且正常抬起结束的本地拖动才产出 `drag_committed`，取消/失焦/未位移均为 `None`。
+#[test]
+fn drag_committed_requires_effective_displacement_and_normal_release() {
+    // 无位移按下→抬起（含自动避让后的本地单击）：不得提交锚点。
+    let mut no_move = BannerInputState::new(HWND);
+    no_move.process(
+        InputOrigin::Untagged,
+        BannerInputEvent::NonClientDown {
+            button: BannerMouseButton::Left,
+            hit_test: HT_CAPTION,
+        },
+        drag_context((500, 300), (100, 100)),
+    );
+    no_move.process(
+        InputOrigin::Untagged,
+        BannerInputEvent::ClientMove,
+        drag_context((500, 300), (100, 100)),
+    );
+    let end_no_move = no_move.process(
+        InputOrigin::Untagged,
+        BannerInputEvent::NonClientUp {
+            button: BannerMouseButton::Left,
+        },
+        context(),
+    );
+    assert!(end_no_move.consume && end_no_move.release_capture);
+    assert_eq!(end_no_move.drag_committed, None);
+
+    // 发生有效位移后被取消/失焦：不得提交锚点。
+    for cancel in [
+        BannerInputEvent::CancelMode,
+        BannerInputEvent::KillFocus,
+        BannerInputEvent::CaptureChanged,
+        BannerInputEvent::Activate { active: false },
+    ] {
+        let mut state = BannerInputState::new(HWND);
+        state.process(
+            InputOrigin::Untagged,
+            BannerInputEvent::NonClientDown {
+                button: BannerMouseButton::Left,
+                hit_test: HT_CAPTION,
+            },
+            drag_context((500, 300), (100, 100)),
+        );
+        state.process(
+            InputOrigin::Untagged,
+            BannerInputEvent::ClientMove,
+            drag_context((560, 330), (100, 100)),
+        );
+        let outcome = state.process(InputOrigin::Untagged, cancel, context());
+        assert_eq!(
+            outcome.drag_committed, None,
+            "取消事件不得提交锚点：{cancel:?}"
+        );
+    }
+
+    // 发生有效位移并通过 NonClientUp 正常结束：输出新原点。
+    let mut committed = BannerInputState::new(HWND);
+    committed.process(
+        InputOrigin::Untagged,
+        BannerInputEvent::NonClientDown {
+            button: BannerMouseButton::Left,
+            hit_test: HT_CAPTION,
+        },
+        drag_context((500, 300), (100, 100)),
+    );
+    committed.process(
+        InputOrigin::Untagged,
+        BannerInputEvent::ClientMove,
+        drag_context((560, 340), (100, 100)),
+    );
+    let end = committed.process(
+        InputOrigin::Untagged,
+        BannerInputEvent::NonClientUp {
+            button: BannerMouseButton::Left,
+        },
+        context(),
+    );
+    assert_eq!(end.drag_committed, Some((160, 140)));
+}
+
+/// 验证会话内安全自动避让触发门禁、防高频重入、离场防振荡、冷却重置与代次隔离。
+#[test]
+fn tagged_move_auto_avoidance_gates_cooldown_oscillation_and_generation() {
+    let bottom_rect = BannerScreenRect {
+        x: 766,
+        y: 980,
+        width: 388,
+        height: 44,
+    };
+    let top_rect = BannerScreenRect {
+        x: 766,
+        y: 16,
+        width: 388,
+        height: 44,
+    };
+
+    let mut state = BannerInputState::new(HWND);
+    // 非移动事件、本地移动与未命中矩形的注入移动均不得触发避让。
+    for (origin, event, ctx) in [
+        (
+            InputOrigin::Untagged,
+            BannerInputEvent::ClientMove,
+            tagged_move_context((900, 1000), bottom_rect, 100, false),
+        ),
+        (
+            InputOrigin::NndeskTagged,
+            BannerInputEvent::ClientMove,
+            tagged_move_context((100, 100), bottom_rect, 100, false),
+        ),
+        (
+            InputOrigin::NndeskTagged,
+            BannerInputEvent::MouseActivate,
+            tagged_move_context((900, 1000), bottom_rect, 100, false),
+        ),
+        (
+            InputOrigin::NndeskTagged,
+            BannerInputEvent::ClientDown {
+                button: BannerMouseButton::Left,
+            },
+            tagged_move_context((900, 1000), bottom_rect, 100, false),
+        ),
+        (
+            InputOrigin::NndeskTagged,
+            BannerInputEvent::ClientUp {
+                button: BannerMouseButton::Left,
+            },
+            tagged_move_context((900, 1000), bottom_rect, 100, false),
+        ),
+        (
+            InputOrigin::NndeskTagged,
+            BannerInputEvent::Keyboard,
+            tagged_move_context((900, 1000), bottom_rect, 100, false),
+        ),
+        (
+            InputOrigin::NndeskTagged,
+            BannerInputEvent::ClientMove,
+            tagged_move_context((900, 1000), bottom_rect, 100, true),
+        ),
+    ] {
+        assert!(
+            !state.process(origin, event, ctx).request_avoidance,
+            "不得触发避让：{origin:?} {event:?}"
+        );
+    }
+
+    // 命中的 Tagged ClientMove 触发一次请求；在途高频移动不得重复派发。
+    let first = state.process(
+        InputOrigin::NndeskTagged,
+        BannerInputEvent::ClientMove,
+        tagged_move_context((900, 1000), bottom_rect, 100, false),
+    );
+    assert!(first.consume && first.request_avoidance);
+    let burst = state.process(
+        InputOrigin::NndeskTagged,
+        BannerInputEvent::NonClientMove,
+        tagged_move_context((902, 1001), bottom_rect, 120, false),
+    );
+    assert!(burst.consume && !burst.request_avoidance);
+
+    // 避让完成后，即使冷却期已过，指针停留在同一矩形内绝不上下振荡。
+    state.finish_avoidance_attempt(100, bottom_rect);
+    let stayed_after_cooldown = state.process(
+        InputOrigin::NndeskTagged,
+        BannerInputEvent::ClientMove,
+        tagged_move_context(
+            (900, 1000),
+            bottom_rect,
+            100 + AVOIDANCE_COOLDOWN_MS + 500,
+            false,
+        ),
+    );
+    assert!(!stayed_after_cooldown.request_avoidance);
+
+    // 窗口跳至对侧无重叠矩形且冷却未到：拒绝立即弹回。
+    let chased_too_soon = state.process(
+        InputOrigin::NndeskTagged,
+        BannerInputEvent::NonClientMove,
+        tagged_move_context((900, 30), top_rect, 100 + AVOIDANCE_COOLDOWN_MS - 1, false),
+    );
+    assert!(!chased_too_soon.request_avoidance);
+
+    // 冷却到期且处于新停靠位（已脱离旧位置）：允许再次安全避让。
+    let chased_after_cooldown = state.process(
+        InputOrigin::NndeskTagged,
+        BannerInputEvent::NonClientMove,
+        tagged_move_context((900, 30), top_rect, 100 + AVOIDANCE_COOLDOWN_MS, false),
+    );
+    assert!(chased_after_cooldown.request_avoidance);
+
+    // 避让后用户本地未位移点击抬起不得误存避让位置。
+    state.finish_avoidance_attempt(1_500, top_rect);
+    state.process(
+        InputOrigin::Untagged,
+        BannerInputEvent::NonClientDown {
+            button: BannerMouseButton::Left,
+            hit_test: HT_CAPTION,
+        },
+        drag_context((900, 30), (766, 16)),
+    );
+    let click_after_avoid = state.process(
+        InputOrigin::Untagged,
+        BannerInputEvent::NonClientUp {
+            button: BannerMouseButton::Left,
+        },
+        context(),
+    );
+    assert_eq!(click_after_avoid.drag_committed, None);
+
+    // 本地按下/拖动/授权期间 Tagged 移动不得触发避让。
+    state.reset_avoidance();
+    state.process(
+        InputOrigin::Untagged,
+        BannerInputEvent::ClientDown {
+            button: BannerMouseButton::Left,
+        },
+        context(),
+    );
+    assert!(
+        !state
+            .process(
+                InputOrigin::NndeskTagged,
+                BannerInputEvent::ClientMove,
+                tagged_move_context((900, 1000), bottom_rect, 2_000, false),
+            )
+            .request_avoidance
+    );
+    state.process(
+        InputOrigin::Untagged,
+        BannerInputEvent::ClientUp {
+            button: BannerMouseButton::Left,
+        },
+        context(),
+    );
+    assert!(
+        !state
+            .process(
+                InputOrigin::NndeskTagged,
+                BannerInputEvent::ClientMove,
+                tagged_move_context((900, 1000), bottom_rect, 2_000, false),
+            )
+            .request_avoidance,
+        "待消费一次性授权期间不得触发避让"
+    );
+    state.finish_forwarded_mouse_up();
+
+    // HWND 销毁复用后旧代次避让请求失效。
+    let mut table = BannerLifecycleTable::default();
+    let gen1 = table.configure(HWND).generation;
+    let outcome = table
+        .process_message(
+            HWND,
+            gen1,
+            InputOrigin::NndeskTagged,
+            BannerInputEvent::ClientMove,
+            tagged_move_context((900, 1000), bottom_rect, 100, false),
+        )
+        .unwrap();
+    assert!(outcome.request_avoidance);
+    assert!(table.remove_window(HWND, gen1));
+    let gen2 = table.configure(HWND).generation;
+    assert_ne!(gen1, gen2);
+    assert!(!table.can_execute_pending_avoidance(HWND, gen1));
+    assert!(!table.can_execute_pending_avoidance(HWND, gen2));
 }
