@@ -5,7 +5,7 @@
 use std::{collections::BTreeMap, net::IpAddr, str::FromStr, time::Duration};
 
 use crate::{
-    net_env::{is_cloudflare_no_qad_relay, is_unusable_direct_ip},
+    net_env::{is_cloudflare_no_qad_relay, is_unusable_direct_ip, sanitize_direct_socket_addrs},
     stats::{IpAddressScope, classify_ip_address_scope},
 };
 use iroh::{Endpoint, RelayConfig, RelayUrl, Watcher as _};
@@ -402,9 +402,15 @@ pub fn diagnose_connect_failure(
         .unwrap_or_default();
 
     if matches!(policy, RelayPolicy::Disabled) {
-        return format!(
-            "{prefix}：当前已禁用公网中继（仅允许局域网直连），跨网连接请在「设置 → 网络」启用默认 N0 或自建中继{detail_suffix}"
-        );
+        return if has_usable_direct_candidate(target) {
+            format!(
+                "{prefix}：当前已禁用公网中继。请确认对端在线、连接票据仍然有效，并检查跨 VLAN 路由、网络 ACL 及双方防火墙是否允许 UDP 直连。也可在「设置 → 网络」启用默认 N0 或自建中继{detail_suffix}"
+            )
+        } else {
+            format!(
+                "{prefix}：当前已禁用公网中继，目标缺少可用直连地址。请让对端重新复制包含可达 IP 和 UDP 端口的 nnd1: 完整连接票据，或在「设置 → 网络」启用默认 N0 或自建中继{detail_suffix}"
+            )
+        };
     }
 
     if !local_relay.connected {
@@ -447,6 +453,19 @@ pub fn diagnose_connect_failure(
             )
         }
     }
+}
+
+/// 判断目标地址是否至少包含一个可用直连 `SocketAddr` 候选。
+///
+/// 设计原因：复用 `sanitize_direct_socket_addrs` 统一过滤空串、无效格式、零端口、
+/// 链路本地及 TUN Fake-IP，使禁用中继时的失败诊断与拨号清洗口径完全一致；
+/// 此处不对环回地址做自连接猜测，避免与本机自回环专用错误处理混杂。
+fn has_usable_direct_candidate(target: &PeerAddress) -> bool {
+    let parsed = target
+        .direct_addrs
+        .iter()
+        .filter_map(|raw| raw.trim().parse::<std::net::SocketAddr>().ok());
+    !sanitize_direct_socket_addrs(parsed).is_empty()
 }
 
 fn short_relay_host(url: &str) -> &str {

@@ -63,9 +63,10 @@
 | 场景 | 中继策略 | 发现方式 | 实际传输路径 |
 | --- | --- | --- | --- |
 | **同局域网** | `DefaultN0` 或 `Disabled` | mDNS 自动发现 / `nnd1:` 票据 | `DirectLan` 纯局域网直连（实测 RTT 约 1–4 ms，零公网流量） |
+| **跨 VLAN / 路由内网** | `Disabled`（或 `Custom`） | 含可达 IP 与 UDP 端口的 `nnd1:` 票据 | 仅直连可达地址；mDNS 默认仅同一链路自动发现，需双方路由与防火墙放行 UDP |
 | **跨公网（开箱即用）** | `DefaultN0`（默认） | n0 DNS / STUN / `nnd1:` 票据 | 优先并发 UDP 打洞切 `DirectWan` 直连；打不通自动加密中继兜底 |
 | **跨公网（自建私有）** | `Custom`（对接 `nnDesk Server`） | 自建账号设备簿 / `nnd1:` 票据 | QAD 证书固定 + 打洞直连优先，失败走私有加密中继，零公共外联 |
-| **纯内网 / 离线** | `Disabled` | mDNS / 直连 IP 票据 | 仅直连，不发起任何公网请求 |
+| **纯内网 / 离线** | `Disabled` | mDNS（同链路）/ 直连 IP 票据 | 仅直连可达地址；该策略仅约束传输端点中继与相关发现，账号同步/自建服务等独立功能仍可能产生网络请求 |
 
 > [!TIP]
 > 跨公网且双方均在普通 NAT 后时，需要保持默认 `DefaultN0` 或配置自建 [**nnDesk Server**](https://github.com/kongweiguang/nndesk-server) / `iroh-relay` 来协调打洞；中继层仅转发密文，无法解密任何画面、音频、键鼠或文件。

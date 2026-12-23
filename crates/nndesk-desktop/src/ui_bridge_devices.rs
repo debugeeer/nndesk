@@ -103,7 +103,7 @@ impl DesktopUiBridge {
             let (ready, path_summary, detail_tooltip) = match policy {
                 RelayPolicy::Disabled => (
                     true,
-                    "系统服务就绪 · 仅局域网直连".to_owned(),
+                    "系统服务就绪 · 仅直连".to_owned(),
                     format!(
                         "Windows 后台系统服务在线（支持息屏唤醒/锁屏解锁/UAC）\n已禁用公网中继\n本机 EndpointId：{}",
                         endpoint_id.as_str()
@@ -197,9 +197,9 @@ impl DesktopUiBridge {
         let (ready, path_summary, detail_tooltip) = match policy {
             RelayPolicy::Disabled => (
                 true,
-                "P2P 就绪 · 仅局域网直连".to_owned(),
+                "P2P 就绪 · 仅直连".to_owned(),
                 format!(
-                    "已禁用公网中继（仅局域网直连）\n本机 EndpointId：{}",
+                    "已禁用公网中继（仅可达地址直连）\n本机 EndpointId：{}",
                     endpoint_id.as_str()
                 ),
             ),
@@ -218,7 +218,7 @@ impl DesktopUiBridge {
                 } else if let Some(err) = relay.last_error {
                     (
                         false,
-                        "N0 中继未连通 · 仅局域网".to_owned(),
+                        "N0 中继未连通 · 可尝试直连".to_owned(),
                         format!(
                             "未能连接海外默认 N0 公共中继：{err}\n跨家庭网建议在「设置 → 网络」改用自建中继\n本机 EndpointId：{}",
                             endpoint_id.as_str()

@@ -349,7 +349,64 @@ fn diagnose_connect_failure_covers_all_wan_root_causes() -> Result<(), Box<dyn s
         true,
         None,
     );
-    assert!(disabled_msg.contains("禁用公网中继"));
+    assert!(disabled_msg.contains("当前已禁用公网中继"));
+    assert!(disabled_msg.contains("目标缺少可用直连地址"));
+    assert!(disabled_msg.contains("nnd1:"));
+
+    let mut disabled_relay_only = PeerAddress::from_endpoint(peer_id.clone());
+    disabled_relay_only.relay_url = Some("https://relay.example.com/".to_owned());
+    let disabled_relay_only_msg = diagnose_connect_failure(
+        &RelayPolicy::Disabled,
+        &disabled_relay_only,
+        &RelayConnectionSnapshot::default(),
+        false,
+        None,
+    );
+    assert!(disabled_relay_only_msg.contains("当前已禁用公网中继"));
+    assert!(disabled_relay_only_msg.contains("目标缺少可用直连地址"));
+
+    let mut disabled_unusable_addrs = PeerAddress::from_endpoint(peer_id.clone());
+    disabled_unusable_addrs.direct_addrs = vec![
+        "".to_owned(),
+        "   ".to_owned(),
+        "not-a-socket-addr".to_owned(),
+        "10.20.0.5:0".to_owned(),
+        "198.18.0.10:41641".to_owned(),
+        "[fdfe:dcba:9876::1]:41641".to_owned(),
+        "[::ffff:198.19.0.1]:41641".to_owned(),
+        "169.254.1.2:41641".to_owned(),
+    ];
+    let disabled_unusable_msg = diagnose_connect_failure(
+        &RelayPolicy::Disabled,
+        &disabled_unusable_addrs,
+        &RelayConnectionSnapshot::default(),
+        true,
+        None,
+    );
+    assert!(disabled_unusable_msg.contains("当前已禁用公网中继"));
+    assert!(
+        disabled_unusable_msg.contains("目标缺少可用直连地址"),
+        "空串、非法地址、零端口、Fake-IP 及链路本地地址不得被误判为有效直连候选：{disabled_unusable_msg}"
+    );
+
+    let mut disabled_cross_vlan = PeerAddress::from_endpoint(peer_id.clone());
+    disabled_cross_vlan.direct_addrs = vec!["10.20.30.40:41641".to_owned()];
+    let disabled_cross_vlan_msg = diagnose_connect_failure(
+        &RelayPolicy::Disabled,
+        &disabled_cross_vlan,
+        &RelayConnectionSnapshot::default(),
+        true,
+        Some("timed out"),
+    );
+    assert!(disabled_cross_vlan_msg.contains("当前已禁用公网中继"));
+    assert!(disabled_cross_vlan_msg.contains("跨 VLAN"));
+    assert!(disabled_cross_vlan_msg.contains("ACL"));
+    assert!(disabled_cross_vlan_msg.contains("防火墙"));
+    assert!(disabled_cross_vlan_msg.contains("UDP"));
+    assert!(disabled_cross_vlan_msg.contains("连接票据"));
+    assert!(disabled_cross_vlan_msg.contains("默认 N0 或自建中继"));
+    assert!(disabled_cross_vlan_msg.contains("timed out"));
+    assert!(!disabled_cross_vlan_msg.contains("目标缺少可用直连地址"));
 
     let offline_msg = diagnose_connect_failure(
         &RelayPolicy::DefaultN0,

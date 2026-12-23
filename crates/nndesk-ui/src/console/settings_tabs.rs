@@ -234,11 +234,18 @@ pub(crate) fn render_network_tab(
             }
         });
 
+    let is_disabled_selected = !is_custom_relay && matches!(relay_policy, RelayPolicy::Disabled);
+    let relay_policy_desc = if is_disabled_selected {
+        "mDNS 默认仅在同一链路内自动发现设备。跨 VLAN 或跨网段连接时，请使用包含对端可达 IP 和 UDP 端口的 nnd1: 完整连接票据，并确保双方路由及防火墙允许 UDP 通信。无法直连时，可启用默认 N0 或自建中继。"
+    } else {
+        "优先 UDP 打洞直连，仅穿透失败时自动走端到端加密中继"
+    };
+
     let relay_card = panel_card(theme)
         .child(section_header(theme, "P2P 传输与中继策略", None))
         .child(setting_row(
             "Iroh 中继策略",
-            "优先 UDP 打洞直连，仅穿透失败时自动走端到端加密中继",
+            relay_policy_desc,
             true,
             theme,
             div()
@@ -284,8 +291,8 @@ pub(crate) fn render_network_tab(
                 ))
                 .child(choice_button(
                     "settings-relay-off",
-                    "仅局域网直连",
-                    !is_custom_relay && matches!(relay_policy, RelayPolicy::Disabled),
+                    "仅直连（禁用中继）",
+                    is_disabled_selected,
                     theme,
                     cx.listener(|view, _, window, cx| {
                         view.editing_custom_relay = false;

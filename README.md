@@ -63,9 +63,10 @@ Every nnDesk node is identified by a persistent Ed25519 public key (`EndpointId`
 | Scenario | Relay Policy | Discovery | Transport Path |
 | --- | --- | --- | --- |
 | **Same LAN** | `DefaultN0` or `Disabled` | mDNS auto-discovery / `nnd1:` ticket | `DirectLan` pure LAN direct connect (~1–4 ms RTT, zero WAN traffic) |
+| **Cross-VLAN / Routed Intranet** | `Disabled` (or `Custom`) | `nnd1:` ticket with reachable IP and UDP port | Direct to reachable addresses only; mDNS stays link-local by default, and routing/firewalls must allow UDP |
 | **Across WAN (Out of the Box)** | `DefaultN0` (default) | n0 DNS / STUN / `nnd1:` ticket | Concurrent UDP hole-punching to `DirectWan`; encrypted relay fallback if blocked |
 | **Across WAN (Self-Hosted)** | `Custom` (`nnDesk Server`) | Self-hosted device book / `nnd1:` ticket | Pinned QAD cert + direct hole-punching first; private encrypted relay fallback, zero public external dependencies |
-| **Air-Gapped / Offline LAN** | `Disabled` | mDNS / direct IP ticket | Direct connections only; zero outbound internet requests |
+| **Air-Gapped / Offline LAN** | `Disabled` | mDNS (same link) / direct IP ticket | Direct to reachable addresses only; this policy only constrains transport endpoint relay and related discovery—independent features such as account sync or self-hosted server access may still make network requests |
 
 > [!TIP]
 > When both peers are behind standard NAT across the internet, keep the default `DefaultN0` or point nnDesk to a self-hosted [**nnDesk Server**](https://github.com/kongweiguang/nndesk-server) / `iroh-relay` to coordinate hole-punching. Relays only forward ciphertext and can never decrypt video, audio, input, or files.
