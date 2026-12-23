@@ -72,6 +72,20 @@ enum BannerActionKind {
     ToggleCollapse,
 }
 
+/// 构造 `HostControlledBannerView` 所需的回调、初始布局与平台安全边界配置。
+///
+/// 设计原因：将随功能演进增长的回调与可选配置收敛为具名结构体，
+/// 避免构造器参数膨胀并彻底消除 `clippy::too_many_arguments`。
+pub struct HostControlledBannerOptions {
+    pub on_expand_console: Arc<dyn Fn() + Send + Sync>,
+    /// 切换收起/展开态后通知桌面宿主层统一调整窗口尺寸与持久化偏好，UI 层不直接竞争 resize。
+    pub on_toggle_collapse: Arc<dyn Fn(bool) + Send + Sync>,
+    pub initial_collapsed: bool,
+    pub theme_prefs: ActiveThemePreferences,
+    /// 平台注入的本地安全动作守卫；非 Windows 为 `None` 并保留原有鼠标/键盘行为。
+    pub local_action_guard: Option<Arc<dyn HostBannerLocalActionGuard>>,
+}
+
 /// 桌面置顶「本机被控中」悬浮胶囊窗根视图。
 pub struct HostControlledBannerView {
     bridge: Arc<dyn UiAppBridge>,
@@ -90,20 +104,15 @@ pub struct HostControlledBannerView {
 
 impl HostControlledBannerView {
     /// 创建胶囊视图并绑定系统主题外观订阅，同时接收平台提供的手势授权边界与初始收起状态。
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         bridge: Arc<dyn UiAppBridge>,
-        on_expand_console: Arc<dyn Fn() + Send + Sync>,
-        on_toggle_collapse: Arc<dyn Fn(bool) + Send + Sync>,
-        initial_collapsed: bool,
-        theme_prefs: ActiveThemePreferences,
-        local_action_guard: Option<Arc<dyn HostBannerLocalActionGuard>>,
+        options: HostControlledBannerOptions,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         apply_theme_preference(
-            theme_prefs.preference,
-            theme_prefs.reduce_motion,
+            options.theme_prefs.preference,
+            options.theme_prefs.reduce_motion,
             window.appearance(),
             cx,
         );
@@ -121,13 +130,13 @@ impl HostControlledBannerView {
         });
         Self {
             bridge,
-            on_expand_console,
-            on_toggle_collapse,
-            local_action_guard,
+            on_expand_console: options.on_expand_console,
+            on_toggle_collapse: options.on_toggle_collapse,
+            local_action_guard: options.local_action_guard,
             armed_action: None,
-            collapsed: initial_collapsed,
+            collapsed: options.initial_collapsed,
             controllers,
-            theme_prefs,
+            theme_prefs: options.theme_prefs,
             _appearance_sub: appearance_sub,
         }
     }

@@ -51,10 +51,16 @@ pub(crate) struct Bridge {
     pub ticket: Option<Ticket>,
     pub continuity: Option<InputContinuity>,
     pub candidate_request: Option<u64>,
+    /// 窗口创建时固化的系统滚轮倍率快照（匹配 `gpui-pre-windows 0.3.14` 窗口级缓存生命周期）。
+    ///
+    /// 设计原因：锁定版 `gpui-pre-windows 0.3.14` 不响应 `SPI_SETWHEELSCROLLLINES/CHARS`，
+    /// 固化创建时快照保证 GPUI 事件生成端与反归一化端始终同源；新开窗口/重连创建新 bridge 时会重新采集最新系统设置。
+    pub wheel_system_scroll_scale: nndesk_ui::WheelSystemScrollScale,
 }
 
 impl Bridge {
     /// 回调只持有发送端，窗口关闭不会延长设备连接的生命周期。
+    /// 创建时一次性固化系统滚轮倍率快照，匹配锁定版 GPUI 窗口级缓存生命周期。
     pub fn new(
         shell_id: SessionId,
         ticket: Option<Ticket>,
@@ -62,12 +68,33 @@ impl Bridge {
         candidate_request: Option<u64>,
         sender: UnboundedSender<Intent>,
     ) -> Arc<Self> {
+        let wheel_system_scroll_scale =
+            crate::session_bridge::query_local_wheel_system_scroll_scale();
         Arc::new(Self {
             shell_id,
             ticket,
             continuity,
             candidate_request,
             sender,
+            wheel_system_scroll_scale,
+        })
+    }
+
+    /// 为同一存活窗口更新票据/连续性/候选请求，沿用窗口创建时固化的滚轮倍率快照，
+    /// 避免 `windowing_standalone` 复用原 GPUI 窗口句柄期间因重新查询系统设置而与窗口级缓存失配。
+    pub fn rebind(
+        &self,
+        ticket: Option<Ticket>,
+        continuity: Option<InputContinuity>,
+        candidate_request: Option<u64>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            shell_id: self.shell_id,
+            ticket,
+            continuity,
+            candidate_request,
+            sender: self.sender.clone(),
+            wheel_system_scroll_scale: self.wheel_system_scroll_scale,
         })
     }
 }
@@ -158,9 +185,12 @@ impl StandaloneAppWindowBridge for Bridge {
     fn detach_and_close(&self) {
         let _ = self.sender.send(Intent::Detach(self.shell_id));
     }
-    /// 返回当前平台用于反归一化 GPUI `ScrollDelta::Lines` 的实时系统滚轮倍率。
+    /// 返回桥接创建时固化的系统滚轮倍率快照。
+    ///
+    /// 设计原因：锁定版 `gpui-pre-windows 0.3.14` 不响应 `SPI_SETWHEELSCROLLLINES/CHARS`，
+    /// 固化创建时快照保证 GPUI 事件生成端与反归一化端始终同源；新开窗口/重连创建新 bridge 时会重新采集最新系统设置。
     fn wheel_system_scroll_scale(&self) -> nndesk_ui::WheelSystemScrollScale {
-        crate::session_bridge::query_local_wheel_system_scroll_scale()
+        self.wheel_system_scroll_scale
     }
 }
 

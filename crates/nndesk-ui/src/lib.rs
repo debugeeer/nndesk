@@ -50,7 +50,8 @@ pub use console::{
 };
 pub use controlled_banner::{
     BANNER_COMPACT_HEIGHT_DIP, BANNER_COMPACT_WIDTH_DIP, BANNER_EDGE_MARGIN_DIP, BANNER_HEIGHT_DIP,
-    BANNER_WIDTH_DIP, HostControlledBannerView, banner_logical_size_dip, format_duration_hms,
+    BANNER_WIDTH_DIP, HostControlledBannerOptions, HostControlledBannerView,
+    banner_logical_size_dip, format_duration_hms,
 };
 pub use file_transfer::FileTransferView;
 pub use session::{

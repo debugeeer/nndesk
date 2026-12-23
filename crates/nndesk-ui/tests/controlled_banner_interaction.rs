@@ -16,8 +16,8 @@ use nndesk_ui::controlled_banner::{
     HostBannerLocalActionGuard, banner_logical_size_dip, format_duration_hms,
 };
 use nndesk_ui::{
-    ActiveThemePreferences, HostControlledBannerView, InMemoryUiBridge, IncomingControllerSession,
-    UiAppBridge,
+    ActiveThemePreferences, HostControlledBannerOptions, HostControlledBannerView,
+    InMemoryUiBridge, IncomingControllerSession, UiAppBridge,
 };
 
 struct TestActionGuard {
@@ -113,11 +113,13 @@ fn install_banner_view_with_opts(
     let handle = cx.add_window(move |window, cx| {
         HostControlledBannerView::new(
             bridge_trait,
-            on_expand,
-            on_toggle,
-            initial_collapsed,
-            theme_prefs,
-            guard,
+            HostControlledBannerOptions {
+                on_expand_console: on_expand,
+                on_toggle_collapse: on_toggle,
+                initial_collapsed,
+                theme_prefs,
+                local_action_guard: guard,
+            },
             window,
             cx,
         )

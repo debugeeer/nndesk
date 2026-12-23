@@ -579,13 +579,10 @@ impl Actor {
             || state.bridge.continuity != state.continuity
             || state.bridge.candidate_request != state.candidate_request
         {
-            state.bridge = Bridge::new(
-                shell,
-                state.ticket,
-                state.continuity,
-                state.candidate_request,
-                self.sender.clone(),
-            );
+            state.bridge =
+                state
+                    .bridge
+                    .rebind(state.ticket, state.continuity, state.candidate_request);
         }
         let bridge = state.bridge.clone();
         let _ = self

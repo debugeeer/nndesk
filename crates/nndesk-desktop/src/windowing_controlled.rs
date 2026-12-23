@@ -18,7 +18,8 @@ use gpui_kit::{
 use nndesk_ui::controlled_banner::HostBannerLocalActionGuard;
 use nndesk_ui::{
     ActiveThemePreferences, BANNER_COMPACT_HEIGHT_DIP, BANNER_COMPACT_WIDTH_DIP,
-    BANNER_EDGE_MARGIN_DIP, HostControlledBannerView, banner_logical_size_dip,
+    BANNER_EDGE_MARGIN_DIP, HostControlledBannerOptions, HostControlledBannerView,
+    banner_logical_size_dip,
 };
 use tracing::warn;
 
@@ -352,11 +353,13 @@ pub(super) fn sync_incoming_host_banner(
         let entity = cx.new(|cx| {
             HostControlledBannerView::new(
                 bridge,
-                on_expand,
-                on_toggle_collapse,
-                initial_collapsed,
-                theme_prefs,
-                local_action_guard,
+                HostControlledBannerOptions {
+                    on_expand_console: on_expand,
+                    on_toggle_collapse,
+                    initial_collapsed,
+                    theme_prefs,
+                    local_action_guard,
+                },
                 window,
                 cx,
             )
