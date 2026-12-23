@@ -61,4 +61,8 @@ pub trait StandaloneAppWindowBridge: Send + Sync + 'static {
     fn cancel_launch(&self);
     /// 回收本地代理并解绑，禁止发送关闭远程应用的请求。
     fn detach_and_close(&self);
+    /// 返回当前平台用于反归一化 GPUI `ScrollDelta::Lines` 的系统滚轮倍率，默认单位倍率保持兼容。
+    fn wheel_system_scroll_scale(&self) -> crate::WheelSystemScrollScale {
+        crate::WheelSystemScrollScale::identity()
+    }
 }

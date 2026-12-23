@@ -10,9 +10,7 @@ use gpui_kit::{
 use nndesk_application::{KeyState, NormalizedCoord, ReliableInputEvent};
 
 use super::{AppWindowInputEvent, CanvasPressOutcome, StandaloneAppWindowView};
-use crate::{
-    ScaleMode, ThemeTokens, ViewportGeometry, map_mouse_button, map_scroll_delta_to_wheel,
-};
+use crate::{ScaleMode, ThemeTokens, ViewportGeometry, map_mouse_button};
 
 /// 绘制和命中使用解码帧的实际宽高比，避免远端尺寸快照领先视频时误点。
 fn geometry(bounds: Bounds<Pixels>, resolution: (u32, u32), scale: f32) -> ViewportGeometry {
@@ -145,19 +143,22 @@ pub(super) fn render(
             }
         }))
         .on_scroll(cx.listener(|view, event: &ScrollEvent, _, cx| {
-            if let Some(pos) = view.map(event.position)
-                && let Some(ReliableInputEvent::MouseWheel {
+            if let Some(pos) = view.map(event.position) {
+                let scale = view.interaction.bridge.wheel_system_scroll_scale();
+                if let Some(ReliableInputEvent::MouseWheel {
                     delta_x,
                     delta_y,
                     high_resolution,
-                }) = map_scroll_delta_to_wheel(event.delta)
-            {
-                view.interaction.send_input(AppWindowInputEvent::Wheel {
-                    pos,
-                    delta_x,
-                    delta_y,
-                    high_resolution,
-                });
+                }) = view.wheel_accumulator.push(event.delta, scale)
+                {
+                    view.interaction.send_input(AppWindowInputEvent::Wheel {
+                        pos,
+                        delta_x,
+                        delta_y,
+                        high_resolution,
+                    });
+                }
+                // 合法远控滚轮即使暂未跨过整数微步阈值也必须消费事件，避免联动本地滚动容器。
                 cx.stop_propagation();
             }
         }));

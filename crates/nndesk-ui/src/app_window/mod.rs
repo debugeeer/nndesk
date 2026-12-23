@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use nndesk_application::ports::media::DecodedFrame;
 
-use crate::{InputBridge, VideoFrameStore};
+use crate::{InputBridge, VideoFrameStore, WheelDeltaAccumulator};
 pub use bridge::{AppWindowInputEvent, StandaloneAppWindowBridge};
 pub use resize::ResizeSync;
 pub use state::*;
@@ -34,6 +34,7 @@ pub struct StandaloneAppWindowView {
     interaction: WindowInteraction,
     focus: FocusHandle,
     keyboard: InputBridge,
+    wheel_accumulator: WheelDeltaAccumulator,
     pressed: Vec<PressedMouse>,
     frames: VideoFrameStore,
     icon: Option<Arc<RenderImage>>,
@@ -124,6 +125,7 @@ impl StandaloneAppWindowView {
             interaction,
             focus,
             keyboard: InputBridge::new(),
+            wheel_accumulator: WheelDeltaAccumulator::new(),
             pressed: Vec::new(),
             frames: VideoFrameStore::default(),
             icon,
@@ -342,9 +344,10 @@ impl StandaloneAppWindowView {
         Ok(true)
     }
 
-    /// 在焦点交还本地前同时清除按键与鼠标配对记录。
+    /// 在焦点交还本地前同时清除按键、鼠标配对记录与滚轮余量。
     fn reset_input(&mut self) {
         self.keyboard = InputBridge::new();
+        self.wheel_accumulator.reset();
         self.pressed.clear();
     }
 

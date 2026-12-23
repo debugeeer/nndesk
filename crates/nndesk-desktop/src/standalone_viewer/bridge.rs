@@ -158,6 +158,10 @@ impl StandaloneAppWindowBridge for Bridge {
     fn detach_and_close(&self) {
         let _ = self.sender.send(Intent::Detach(self.shell_id));
     }
+    /// 返回当前平台用于反归一化 GPUI `ScrollDelta::Lines` 的实时系统滚轮倍率。
+    fn wheel_system_scroll_scale(&self) -> nndesk_ui::WheelSystemScrollScale {
+        crate::session_bridge::query_local_wheel_system_scroll_scale()
+    }
 }
 
 /// 判断单应用输入是否为粘贴组合键按下（`Ctrl+V` / `Cmd+V`），与桌面钩子保持同一识别口径。
