@@ -266,30 +266,52 @@ fn spawn_poll(
             tokio::select! { biased; _ = cancel.cancelled() => break, _ = interval.tick() => {} }
             if features.load(Ordering::Acquire) & FEAT_BIDIR_VIRTUAL_FILE_TREE != 0 {
                 let clipboard = runtime.clipboard.clone();
-                let shelf = shelf.clone();
+                let shelf_bg = shelf.clone();
                 let cancelled = cancel.clone();
+                let features_bg = features.clone();
                 let bits = features.load(Ordering::Acquire);
-                let cursor = files_cursor;
+                let seq_before = runtime.clipboard.change_sequence();
+                let prev_cursor = files_cursor;
                 let result = tokio::task::spawn_blocking(move || {
-                    let mut cursor = cursor;
+                    use crate::host_net_diag::{
+                        ClipboardPostReadGate, evaluate_clipboard_slow_read_gate,
+                    };
+                    let mut cursor = prev_cursor;
                     let paths = match clipboard.poll_changed_files_since(&mut cursor) {
                         Ok(paths) => paths,
                         Err(error) => {
                             tracing::warn!(%error, "读取单应用剪贴板文件失败，等待下一拍重试");
-                            return (cursor, None, true);
+                            return (prev_cursor, None, true);
                         }
                     };
-                    if cancelled.is_cancelled() {
-                        return (cursor, None, true);
-                    }
                     let Some(paths) = paths.filter(|paths| !paths.is_empty()) else {
-                        return (cursor, None, false);
+                        let live_ok = !cancelled.is_cancelled()
+                            && features_bg.load(Ordering::Acquire) & FEAT_BIDIR_VIRTUAL_FILE_TREE
+                                != 0;
+                        return if evaluate_clipboard_slow_read_gate(
+                            live_ok,
+                            seq_before,
+                            clipboard.change_sequence(),
+                        ) == ClipboardPostReadGate::Proceed
+                        {
+                            (cursor, None, false)
+                        } else {
+                            (prev_cursor, None, true)
+                        };
                     };
-                    let snapshot = shelf.offer_paths(&paths);
-                    if cancelled.is_cancelled() {
-                        shelf.clear_and_withdraw();
-                        return (cursor, None, true);
+                    // 锁外枚举目录树；复核取消令牌、对端能力位与序列号通过后再提交货架。
+                    let prepared = shelf_bg.prepare_offer_paths(&paths);
+                    let live_ok = !cancelled.is_cancelled()
+                        && features_bg.load(Ordering::Acquire) & FEAT_BIDIR_VIRTUAL_FILE_TREE != 0;
+                    if evaluate_clipboard_slow_read_gate(
+                        live_ok,
+                        seq_before,
+                        clipboard.change_sequence(),
+                    ) != ClipboardPostReadGate::Proceed
+                    {
+                        return (prev_cursor, None, true);
                     }
+                    let snapshot = shelf_bg.commit_prepared_offer(prepared);
                     (
                         cursor,
                         snapshot.to_control_message_for_peer(
@@ -306,6 +328,13 @@ fn spawn_poll(
                 match result {
                     Ok((_, _, true)) => continue,
                     Ok((cursor, Some(message), false)) => {
+                        if cancel.is_cancelled()
+                            || features.load(Ordering::Acquire) & FEAT_BIDIR_VIRTUAL_FILE_TREE == 0
+                            || runtime.clipboard.change_sequence() != seq_before
+                        {
+                            shelf.clear_and_withdraw();
+                            continue;
+                        }
                         // 仅在真正发送成功后才提交文件游标并重置旧文本/图像去重缓存，发送失败保留旧游标自动重试。
                         if !send_clipboard_control(&transport, &message, &cancel).await {
                             continue;
@@ -314,12 +343,29 @@ fn spawn_poll(
                         last_sent = None;
                         continue;
                     }
-                    Ok((cursor, None, false)) => files_cursor = cursor,
-                    Err(error) => tracing::warn!(%error, "单应用剪贴板文件读取任务异常退出"),
+                    Ok((cursor, None, false)) => {
+                        if cancel.is_cancelled()
+                            || features.load(Ordering::Acquire) & FEAT_BIDIR_VIRTUAL_FILE_TREE == 0
+                            || runtime.clipboard.change_sequence() != seq_before
+                        {
+                            continue;
+                        }
+                        files_cursor = cursor;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "单应用剪贴板文件读取任务异常退出，跳过本轮");
+                        continue;
+                    }
                 }
             }
+            let text_seq_before = runtime.clipboard.change_sequence();
             match runtime.clipboard.poll_changed().await {
                 Ok(Some(payload)) => {
+                    if cancel.is_cancelled()
+                        || runtime.clipboard.change_sequence() != text_seq_before
+                    {
+                        continue;
+                    }
                     shelf.clear_and_withdraw();
                     if !nndesk_infrastructure::clipboard_payload_fits_control_frame(&payload) {
                         tracing::warn!(

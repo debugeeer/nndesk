@@ -28,6 +28,11 @@ use nndesk_application::{
     },
 };
 use nndesk_desktop::{
+    host_net_diag::{
+        ClipboardPostReadGate, LegacyClipboardFilesOutcome, PreparedLegacyClipboardFilesOutcome,
+        collect_offered_clipboard_files_since, commit_file_offer_sent,
+        evaluate_clipboard_slow_read_gate, prepare_offered_clipboard_files_since,
+    },
     host_service::{HostRuntimeDeps, HostRuntimeService},
     session_bridge::DesktopSessionBridge,
     shared_peer::{current_device_os, now_unix_us},
@@ -35,8 +40,9 @@ use nndesk_desktop::{
 };
 use nndesk_domain::{AccessMode, AccessPolicy, SessionPhase, StreamProfile, VideoCodecKind};
 use nndesk_infrastructure::{
-    ClipboardBackend, InfraError, MemoryClipboardBackend, SystemClipboardPort,
-    SystemControlAdapter, SystemControlBackend,
+    ClipboardBackend, ClipboardOutboundGuard, FileAccessOperation, FileSessionTrust,
+    HostFileAccessGuard, HostFileAccessPolicy, InfraError, MemoryClipboardBackend,
+    SystemClipboardPort, SystemControlAdapter, SystemControlBackend,
 };
 use nndesk_protocol::CodecCapabilities;
 use nndesk_transport::{EndpointConfig, IrohTransportEndpoint};
@@ -559,5 +565,398 @@ async fn host_waits_for_pending_clipboard_write_before_injecting_paste_key() -> 
         "被控端必须先把剪贴板写入落盘再注入粘贴按键"
     );
     harness.shutdown().await;
+    Ok(())
+}
+
+/// 可模拟文件读取瞬时报错或 `poll_changed_files_since` 锁外单次 panic 的剪贴板后端。
+struct FaultInjectingFilesBackend {
+    seq: AtomicU64,
+    text_slot: Mutex<Option<ClipboardPayload>>,
+    files_slot: Mutex<Vec<std::path::PathBuf>>,
+    fail_files_once: AtomicBool,
+}
+
+impl FaultInjectingFilesBackend {
+    fn new(seq: u64) -> Self {
+        Self {
+            seq: AtomicU64::new(seq),
+            text_slot: Mutex::new(None),
+            files_slot: Mutex::new(Vec::new()),
+            fail_files_once: AtomicBool::new(false),
+        }
+    }
+
+    fn copy_files(&self, seq: u64, files: Vec<std::path::PathBuf>) {
+        *self.files_slot.lock().unwrap_or_else(|p| p.into_inner()) = files;
+        self.seq.store(seq, Ordering::SeqCst);
+    }
+}
+
+impl ClipboardBackend for FaultInjectingFilesBackend {
+    fn read_raw(&self) -> Result<Option<ClipboardPayload>, InfraError> {
+        Ok(self
+            .text_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone())
+    }
+
+    fn write_raw(&self, payload: &ClipboardPayload) -> Result<(), InfraError> {
+        *self.text_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(payload.clone());
+        self.seq.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn change_sequence(&self) -> Option<u64> {
+        Some(self.seq.load(Ordering::SeqCst))
+    }
+
+    fn read_files_raw(&self) -> Result<Vec<std::path::PathBuf>, InfraError> {
+        if self.fail_files_once.swap(false, Ordering::AcqRel) {
+            return Err(InfraError::Clipboard {
+                reason: "模拟剪贴板占用".to_owned(),
+            });
+        }
+        Ok(self
+            .files_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone())
+    }
+}
+
+/// 在 `SystemClipboardPort::guard` 加锁之前的 `change_sequence()` 中触发一次 `spawn_blocking` panic，
+/// 避免测试自身把防回环锁打中毒，同时严格验证发送泵遇到 `JoinError` 时跳过本轮且不落入文本分支。
+struct LockFreePanicSysBackend {
+    seq: Arc<AtomicU64>,
+    armed: AtomicBool,
+    awaiting_first_seq_on_tick: AtomicBool,
+    panicked_once: AtomicBool,
+    fell_through_before_recovery: AtomicBool,
+    recovered_after_panic: AtomicBool,
+}
+
+impl LockFreePanicSysBackend {
+    fn new(seq: Arc<AtomicU64>) -> Self {
+        Self {
+            seq,
+            armed: AtomicBool::new(false),
+            awaiting_first_seq_on_tick: AtomicBool::new(false),
+            panicked_once: AtomicBool::new(false),
+            fell_through_before_recovery: AtomicBool::new(false),
+            recovered_after_panic: AtomicBool::new(false),
+        }
+    }
+
+    fn arm_next_blocking_panic(&self) {
+        self.awaiting_first_seq_on_tick
+            .store(true, Ordering::SeqCst);
+        self.armed.store(true, Ordering::SeqCst);
+    }
+}
+
+impl ClipboardBackend for LockFreePanicSysBackend {
+    fn read_raw(&self) -> Result<Option<ClipboardPayload>, InfraError> {
+        Ok(None)
+    }
+
+    fn write_raw(&self, _payload: &ClipboardPayload) -> Result<(), InfraError> {
+        Ok(())
+    }
+
+    fn change_sequence(&self) -> Option<u64> {
+        let cur = self.seq.load(Ordering::SeqCst);
+        if self.armed.load(Ordering::SeqCst) {
+            if self
+                .awaiting_first_seq_on_tick
+                .swap(false, Ordering::SeqCst)
+            {
+                return Some(cur);
+            }
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.panicked_once.store(true, Ordering::SeqCst);
+                panic!("模拟剪贴板文件读取任务 panic，用于验证 JoinError 跳过分支");
+            }
+        }
+        Some(cur)
+    }
+
+    fn read_files_raw(&self) -> Result<Vec<std::path::PathBuf>, InfraError> {
+        if self.panicked_once.load(Ordering::SeqCst) {
+            self.recovered_after_panic.store(true, Ordering::SeqCst);
+        }
+        Ok(Vec::new())
+    }
+}
+
+/// 独立文本剪贴板后端，与 `LockFreePanicSysBackend` 共享序列号并观测是否发生 `JoinError` 落穿。
+struct ObservedTextBackend {
+    seq: Arc<AtomicU64>,
+    text_slot: Mutex<Option<ClipboardPayload>>,
+    sys: Arc<LockFreePanicSysBackend>,
+}
+
+impl ClipboardBackend for ObservedTextBackend {
+    fn read_raw(&self) -> Result<Option<ClipboardPayload>, InfraError> {
+        if self.sys.panicked_once.load(Ordering::SeqCst)
+            && !self.sys.recovered_after_panic.load(Ordering::SeqCst)
+        {
+            self.sys
+                .fell_through_before_recovery
+                .store(true, Ordering::SeqCst);
+        }
+        Ok(self
+            .text_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone())
+    }
+
+    fn write_raw(&self, payload: &ClipboardPayload) -> Result<(), InfraError> {
+        *self.text_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(payload.clone());
+        self.seq.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn change_sequence(&self) -> Option<u64> {
+        Some(self.seq.load(Ordering::SeqCst))
+    }
+}
+
+/// 验证旧版 `collect_offered_clipboard_files_since` 的读取失败不推游标、发送失败同序列号重试、
+/// `Empty` 清空敏感白名单以及成功发送后重置 `last_sent`（`文本 A → 文件 → 文本 A`）。
+#[test]
+fn legacy_collect_offered_files_since_retries_and_resets_text_dedup() -> TestResult {
+    let temp = TempDir::new()?;
+    let cfg_root = temp.path().join("cfg");
+    let work = temp.path().join("work");
+    std::fs::create_dir_all(&cfg_root)?;
+    std::fs::create_dir_all(&work)?;
+    let shared = work.join("report.txt");
+    let vault = cfg_root.join("vault.toml");
+    std::fs::write(&shared, b"report")?;
+    std::fs::write(&vault, b"secret")?;
+
+    let backend = Arc::new(FaultInjectingFilesBackend::new(10));
+    backend.copy_files(10, vec![shared.clone(), vault.clone()]);
+    let clipboard = SystemClipboardPort::with_backend(backend.clone());
+    let file_guard = HostFileAccessGuard::with_policy(HostFileAccessPolicy {
+        forbidden_roots: vec![cfg_root],
+        allowed_roots: None,
+        session_trust: FileSessionTrust::AssistPin,
+        allow_assist_file_transfer: false,
+    });
+
+    let mut last_files_seq = None;
+    let mut last_polled_seq = Some(9);
+    let outbound = ClipboardOutboundGuard::new();
+    let text_a = blake3::hash(b"T:alpha");
+    let mut last_sent = Some((outbound.generation(), text_a));
+
+    // 1. 读取失败返回 RetryLater，绝不推进游标，也不写入白名单。
+    backend.fail_files_once.store(true, Ordering::Release);
+    let mut candidate = last_files_seq;
+    assert_eq!(
+        collect_offered_clipboard_files_since(&clipboard, &mut candidate, Some(&file_guard)),
+        LegacyClipboardFilesOutcome::RetryLater
+    );
+    assert_eq!(candidate, None);
+    assert!(
+        file_guard
+            .authorize(&shared, FileAccessOperation::ReadDownload)
+            .is_err()
+    );
+
+    // 2. 模拟首次发送失败：未提交 `last_files_seq`/`last_polled_seq`，同序列号下一拍必须仍可重新采集。
+    let mut attempt1 = last_files_seq;
+    match collect_offered_clipboard_files_since(&clipboard, &mut attempt1, Some(&file_guard)) {
+        LegacyClipboardFilesOutcome::Offered(files) => {
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].file_name, "report.txt");
+        }
+        other => panic!("期望首次采集返回 Offered，收到 {other:?}"),
+    }
+    assert_eq!(attempt1, Some(10));
+    // 模拟发送失败：不更新 last_files_seq / last_polled_seq / last_sent。
+    assert_eq!(last_files_seq, None);
+    assert!(outbound.is_duplicate(last_sent, text_a));
+
+    let mut attempt2 = last_files_seq;
+    match collect_offered_clipboard_files_since(&clipboard, &mut attempt2, Some(&file_guard)) {
+        LegacyClipboardFilesOutcome::Offered(files) => {
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].file_name, "report.txt");
+        }
+        other => panic!("发送失败后同序列号必须可重新采集，收到 {other:?}"),
+    }
+    assert!(
+        file_guard
+            .authorize(&vault, FileAccessOperation::ReadDownload)
+            .is_err()
+    );
+
+    // 3. 发送成功后统一提交双游标并重置文本去重缓存。
+    commit_file_offer_sent(
+        &mut last_files_seq,
+        &mut last_polled_seq,
+        &mut last_sent,
+        attempt2,
+        Some(10),
+    );
+    assert_eq!(last_files_seq, Some(10));
+    assert_eq!(last_polled_seq, Some(10));
+    assert!(last_sent.is_none());
+    assert!(!outbound.is_duplicate(last_sent, text_a));
+
+    // 4. 全敏感文件批次返回 Empty、推进游标并清空旧白名单。
+    backend.copy_files(11, vec![vault]);
+    let mut filtered_cursor = last_files_seq;
+    assert_eq!(
+        collect_offered_clipboard_files_since(&clipboard, &mut filtered_cursor, Some(&file_guard)),
+        LegacyClipboardFilesOutcome::Empty
+    );
+    assert_eq!(filtered_cursor, Some(11));
+    assert!(
+        file_guard
+            .authorize(&shared, FileAccessOperation::ReadDownload)
+            .is_err()
+    );
+    Ok(())
+}
+
+/// 验证 `prepare_offered_clipboard_files_since` 与白名单提交彻底分离，且慢读后状态门禁拦截失配状态。
+#[test]
+fn prepare_commit_whitelist_separation_and_post_read_gate() -> TestResult {
+    let temp = TempDir::new()?;
+    let old_file = temp.path().join("old.txt");
+    let new_file = temp.path().join("new.txt");
+    std::fs::write(&old_file, b"old")?;
+    std::fs::write(&new_file, b"new")?;
+
+    let file_guard = HostFileAccessGuard::with_policy(HostFileAccessPolicy {
+        forbidden_roots: Vec::new(),
+        allowed_roots: None,
+        session_trust: FileSessionTrust::AssistPin,
+        allow_assist_file_transfer: false,
+    });
+    let accepted_old = file_guard.replace_clipboard_offered_files(std::slice::from_ref(&old_file));
+    assert_eq!(accepted_old.len(), 1);
+
+    let backend = Arc::new(FaultInjectingFilesBackend::new(20));
+    backend.copy_files(20, vec![new_file.clone()]);
+    let clipboard = SystemClipboardPort::with_backend(backend);
+
+    let mut cursor = None;
+    let prepared =
+        match prepare_offered_clipboard_files_since(&clipboard, &mut cursor, Some(&file_guard)) {
+            PreparedLegacyClipboardFilesOutcome::Prepared(prep) => prep,
+            other => panic!("期望返回 Prepared，收到 {other:?}"),
+        };
+    assert_eq!(prepared.files().len(), 1);
+    assert!(
+        file_guard
+            .authorize(&old_file, FileAccessOperation::ReadDownload)
+            .is_ok()
+    );
+    assert!(
+        file_guard
+            .authorize(&new_file, FileAccessOperation::ReadDownload)
+            .is_err(),
+        "prepare 阶段绝不得修改白名单"
+    );
+
+    assert_eq!(
+        evaluate_clipboard_slow_read_gate(false, Some(20), Some(20)),
+        ClipboardPostReadGate::Cancelled
+    );
+    assert_eq!(
+        evaluate_clipboard_slow_read_gate(true, Some(20), Some(21)),
+        ClipboardPostReadGate::RetryLater
+    );
+    assert_eq!(
+        evaluate_clipboard_slow_read_gate(true, Some(20), Some(20)),
+        ClipboardPostReadGate::Proceed
+    );
+
+    prepared.commit_whitelist(Some(&file_guard));
+    assert!(
+        file_guard
+            .authorize(&new_file, FileAccessOperation::ReadDownload)
+            .is_ok(),
+        "显式 commit_whitelist 后新文件必须获准下载"
+    );
+    assert!(
+        file_guard
+            .authorize(&old_file, FileAccessOperation::ReadDownload)
+            .is_err(),
+        "新白名单提交必须原子替换旧白名单"
+    );
+    Ok(())
+}
+
+/// 验证真实主控端发送泵在 `spawn_blocking` 返回 `JoinError`（panic）时跳过本轮、
+/// 绝不落入文本分支或推进游标，且下一拍恢复后仍能把最新剪贴板内容送达被控端。
+#[tokio::test]
+async fn viewer_pump_skips_spawn_blocking_join_error_and_recovers_next_tick() -> TestResult {
+    let host_backend = Arc::new(MemoryClipboardBackend::new());
+    let host_clip: Arc<dyn ClipboardPort> =
+        Arc::new(SystemClipboardPort::with_backend(host_backend.clone()));
+    let shared_seq = Arc::new(AtomicU64::new(1));
+    let sys_backend = Arc::new(LockFreePanicSysBackend::new(Arc::clone(&shared_seq)));
+    let text_backend = Arc::new(ObservedTextBackend {
+        seq: Arc::clone(&shared_seq),
+        text_slot: Mutex::new(None),
+        sys: Arc::clone(&sys_backend),
+    });
+    let viewer_clip: Arc<dyn ClipboardPort> =
+        Arc::new(SystemClipboardPort::with_backend(text_backend.clone()));
+    let viewer_sys = Arc::new(SystemClipboardPort::with_backend(sys_backend.clone()));
+    let harness = ClipboardHarness::connect(
+        host_clip,
+        viewer_clip,
+        Some(viewer_sys),
+        Arc::new(|_| {
+            Ok(Box::new(OrderedInjector {
+                log: Arc::new(Mutex::new(Vec::new())),
+            }))
+        }),
+    )
+    .await?;
+
+    // 等待建链首拍稳定后在锁外注入单次 panic，避免污染防回环锁并覆盖真实 JoinError 分支。
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let expected = ClipboardPayload::Text("after-join-error-recovery".to_owned());
+    *text_backend
+        .text_slot
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(expected.clone());
+    sys_backend.arm_next_blocking_panic();
+    shared_seq.store(2, Ordering::SeqCst);
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut delivered = false;
+    while Instant::now() < deadline {
+        if host_backend.read_raw().ok().flatten().as_ref() == Some(&expected) {
+            delivered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    harness.shutdown().await;
+
+    assert!(
+        sys_backend.panicked_once.load(Ordering::SeqCst),
+        "测试未触发 spawn_blocking panic"
+    );
+    assert!(
+        !sys_backend
+            .fell_through_before_recovery
+            .load(Ordering::SeqCst),
+        "spawn_blocking 发生 JoinError 后不得落入文本分支"
+    );
+    assert!(
+        delivered,
+        "spawn_blocking 发生 JoinError 后未跳过本轮并在下一拍恢复同步"
+    );
     Ok(())
 }

@@ -45,8 +45,15 @@ use nndesk_application::{
     AppError, FileTransferService, ports::transport::BulkStream, tools::VirtualClipboardShelf,
 };
 use nndesk_domain::TransferId;
+use nndesk_infrastructure::{
+    FileAccessOperation, FileSessionTrust, HostFileAccessGuard, HostFileAccessPolicy,
+};
 use nndesk_protocol::{BulkFrame, FileTransferFrame};
-use std::sync::{Arc, Mutex};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Barrier, Mutex},
+    time::{Duration, Instant},
+};
 use tokio_util::sync::CancellationToken;
 
 struct TestStream {
@@ -132,4 +139,113 @@ async fn disabling_interrupts_pending_stream() {
         .expect("cancelled stream exits")
         .unwrap();
     assert!(stream.sent.lock().unwrap().is_empty());
+}
+
+/// 验证两阶段准备期间调用 `set_enabled(false)` 不会被阻塞且能毫秒级返回，
+/// 随后旧代次通过 `with_epoch` 提交时被拦截，绝不污染 `HostFileAccessGuard` 白名单或 `VirtualClipboardShelf`。
+#[test]
+fn slow_prepare_does_not_block_disable_and_stale_epoch_commit_is_rejected() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let cfg_root = temp.path().join("cfg");
+    let old_file = temp.path().join("old.txt");
+    let new_file = temp.path().join("new.txt");
+    std::fs::create_dir_all(&cfg_root).expect("mkdir cfg");
+    std::fs::write(&old_file, b"old-data").expect("write old");
+    std::fs::write(&new_file, b"new-data").expect("write new");
+
+    let file_guard = Arc::new(HostFileAccessGuard::with_policy(HostFileAccessPolicy {
+        forbidden_roots: vec![cfg_root],
+        allowed_roots: None,
+        session_trust: FileSessionTrust::AssistPin,
+        allow_assist_file_transfer: false,
+    }));
+    let accepted_old = file_guard.replace_clipboard_offered_files(std::slice::from_ref(&old_file));
+    assert_eq!(accepted_old.len(), 1);
+    let canonical_old = accepted_old[0].clone();
+
+    let shelf = Arc::new(VirtualClipboardShelf::new());
+    let gate = Arc::new(ClipGate::new(true));
+    let old_epoch = gate.token().expect("active epoch");
+
+    let entered_prepare = Arc::new(Barrier::new(2));
+    let release_prepare = Arc::new(Barrier::new(2));
+
+    let fg_bg = Arc::clone(&file_guard);
+    let sh_bg = Arc::clone(&shelf);
+    let gate_bg = Arc::clone(&gate);
+    let entered_bg = Arc::clone(&entered_prepare);
+    let release_bg = Arc::clone(&release_prepare);
+    let new_file_bg = new_file.clone();
+    let old_epoch_bg = old_epoch.clone();
+    let worker = std::thread::spawn(move || {
+        // 完全在 `ClipGate` 锁外执行规范化与目录树准备。
+        let prepared_paths =
+            fg_bg.prepare_clipboard_offered_files(std::slice::from_ref(&new_file_bg));
+        let prepared_offer = sh_bg.prepare_offer_paths(&prepared_paths);
+        assert_eq!(prepared_paths.len(), 1);
+        assert!(!prepared_offer.is_empty());
+
+        entered_bg.wait();
+        release_bg.wait();
+
+        gate_bg.with_epoch(&old_epoch_bg, || {
+            fg_bg.commit_clipboard_offered_files(&prepared_paths);
+            sh_bg.commit_prepared_offer(prepared_offer)
+        })
+    });
+
+    entered_prepare.wait();
+    // 慢准备尚未释放，主线程必须能立即关闭同步并撤回货架，且绝不被阻塞。
+    let disable_started = Instant::now();
+    gate.set_enabled(false);
+    let withdraw_id = shelf.clear_and_withdraw();
+    assert!(
+        disable_started.elapsed() < Duration::from_millis(200),
+        "锁外慢准备不得阻塞 set_enabled(false)"
+    );
+    assert!(old_epoch.is_cancelled());
+
+    release_prepare.wait();
+    let committed = worker.join().expect("worker join");
+    assert!(committed.is_none(), "旧代次提交必须被 ClipGate 拦截");
+    assert!(
+        file_guard
+            .authorize(&new_file, FileAccessOperation::ReadDownload)
+            .is_err(),
+        "被拦截的旧代次不得把新文件写入白名单"
+    );
+    assert!(
+        file_guard
+            .authorize(&canonical_old, FileAccessOperation::ReadDownload)
+            .is_ok(),
+        "准备阶段与被拦截的旧代次不得擅自篡改原有白名单"
+    );
+    assert!(
+        shelf
+            .authorize_stream_source(&new_file.to_string_lossy())
+            .is_err(),
+        "被拦截的旧代次不得把新文件写入货架"
+    );
+
+    // 重新启用并提交新快照时，`offer_id` 必须严格大于此前撤回编号。
+    gate.set_enabled(true);
+    let new_epoch = gate.token().expect("new epoch");
+    let fresh_paths: Vec<PathBuf> =
+        file_guard.prepare_clipboard_offered_files(std::slice::from_ref(&new_file));
+    let fresh_offer = shelf.prepare_offer_paths(&fresh_paths);
+    let fresh_snapshot = gate
+        .with_epoch(&new_epoch, || {
+            file_guard.commit_clipboard_offered_files(&fresh_paths);
+            shelf.commit_prepared_offer(fresh_offer)
+        })
+        .expect("new epoch commits");
+    assert!(
+        fresh_snapshot.offer_id > withdraw_id,
+        "提交编号必须严格大于此前撤回编号，禁止回退"
+    );
+    assert!(
+        file_guard
+            .authorize(&new_file, FileAccessOperation::ReadDownload)
+            .is_ok()
+    );
 }
