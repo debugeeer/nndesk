@@ -268,6 +268,7 @@ struct MixedFormatClipboardBackend {
     text: std::sync::Mutex<Option<ClipboardPayload>>,
     files: std::sync::Mutex<Vec<std::path::PathBuf>>,
     text_reads: AtomicUsize,
+    file_reads: AtomicUsize,
 }
 
 impl MixedFormatClipboardBackend {
@@ -277,6 +278,7 @@ impl MixedFormatClipboardBackend {
             text: std::sync::Mutex::new(Some(text)),
             files: std::sync::Mutex::new(files),
             text_reads: AtomicUsize::new(0),
+            file_reads: AtomicUsize::new(0),
         }
     }
 
@@ -313,6 +315,7 @@ impl nndesk_infrastructure::ClipboardBackend for MixedFormatClipboardBackend {
     }
 
     fn read_files_raw(&self) -> Result<Vec<std::path::PathBuf>, nndesk_infrastructure::InfraError> {
+        self.file_reads.fetch_add(1, Ordering::SeqCst);
         Ok(self.files.lock().unwrap_or_else(|p| p.into_inner()).clone())
     }
 }
@@ -344,16 +347,16 @@ async fn standalone_mixed_format_poll_and_prepaste_preserve_file_offer() {
     let outbound = nndesk_infrastructure::ClipboardOutboundGuard::new();
     let cancel = CancellationToken::new();
 
-    let poll = spawn_poll(
-        clipboard.clone(),
-        transport.clone(),
-        shelf.clone(),
-        features.clone(),
-        last_offered_file_seq.clone(),
-        clipboard_send_arbiter.clone(),
+    let poll = spawn_poll(ClipboardPollArgs {
+        clipboard: clipboard.clone(),
+        transport: transport.clone(),
+        shelf: shelf.clone(),
+        features: features.clone(),
+        last_offered_file_seq: last_offered_file_seq.clone(),
+        clipboard_send_arbiter: clipboard_send_arbiter.clone(),
         outbound,
-        cancel.clone(),
-    );
+        cancel: cancel.clone(),
+    });
 
     // 连续等待至少 3 个轮询周期（> 600ms）：第 1 轮发文件 Offer，第 2/3 轮绝不落入文本分支。
     tokio::time::sleep(Duration::from_millis(650)).await;
@@ -595,16 +598,16 @@ async fn standalone_prepaste_arbiter_blocks_stale_text_after_concurrent_file_off
     let outbound = nndesk_infrastructure::ClipboardOutboundGuard::new();
     let cancel = CancellationToken::new();
 
-    let poll = spawn_poll(
-        clipboard.clone(),
-        transport.clone(),
-        shelf.clone(),
+    let poll = spawn_poll(ClipboardPollArgs {
+        clipboard: clipboard.clone(),
+        transport: transport.clone(),
+        shelf: shelf.clone(),
         features,
-        last_offered_file_seq.clone(),
-        clipboard_send_arbiter.clone(),
+        last_offered_file_seq: last_offered_file_seq.clone(),
+        clipboard_send_arbiter: clipboard_send_arbiter.clone(),
         outbound,
-        cancel.clone(),
-    );
+        cancel: cancel.clone(),
+    });
 
     // T1: 文件轮询已卡在 read_files_raw，此时 last_offered_file_seq 仍为 0。
     let fb = file_barrier.clone();
@@ -667,6 +670,228 @@ async fn standalone_prepaste_arbiter_blocks_stale_text_after_concurrent_file_off
             .authorize_stream_source(&file_a.to_string_lossy())
             .is_ok()
     );
+
+    cancel.cancel();
+    let _ = poll.await;
+}
+
+/// 门控出站控制消息的测试传输端：在首条 Offer 发送途中暂停以精确插入 `clear_and_withdraw()`。
+struct GatedOfferPeer {
+    sent: std::sync::Mutex<Vec<ControlMessage>>,
+    attempt: AtomicUsize,
+    first_entered: tokio::sync::Notify,
+    release_first: tokio::sync::Notify,
+    second_entered: tokio::sync::Notify,
+    second_seen_last_seq: AtomicU64,
+    last_offered_file_seq: Arc<AtomicU64>,
+}
+
+impl GatedOfferPeer {
+    /// 构造绑定 `last_offered_file_seq` 观察句柄的门控传输端。
+    fn new(last_offered_file_seq: Arc<AtomicU64>) -> Self {
+        Self {
+            sent: std::sync::Mutex::new(Vec::new()),
+            attempt: AtomicUsize::new(0),
+            first_entered: tokio::sync::Notify::new(),
+            release_first: tokio::sync::Notify::new(),
+            second_entered: tokio::sync::Notify::new(),
+            second_seen_last_seq: AtomicU64::new(u64::MAX),
+            last_offered_file_seq,
+        }
+    }
+
+    /// 获取已成功返回 `Ok` 的出站控制消息快照。
+    fn sent(&self) -> Vec<ControlMessage> {
+        self.sent
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl PeerTransport for GatedOfferPeer {
+    fn remote_endpoint_id(&self) -> EndpointIdentity {
+        EndpointIdentity::parse("nndesk_clip_test_0123456789").expect("endpoint")
+    }
+
+    fn stats(&self) -> PeerConnectionStats {
+        PeerConnectionStats::default()
+    }
+
+    async fn send_control(&self, message: &ControlMessage) -> Result<(), AppError> {
+        let idx = self.attempt.fetch_add(1, Ordering::SeqCst);
+        if idx == 0 {
+            self.first_entered.notify_one();
+            let _ =
+                tokio::time::timeout(Duration::from_secs(3), self.release_first.notified()).await;
+        } else if idx == 1 {
+            self.second_seen_last_seq.store(
+                self.last_offered_file_seq.load(Ordering::Acquire),
+                Ordering::Release,
+            );
+            self.second_entered.notify_one();
+        }
+        self.sent
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(message.clone());
+        Ok(())
+    }
+
+    async fn recv_control(&self) -> Result<Option<ControlMessage>, AppError> {
+        Ok(None)
+    }
+
+    async fn send_datagram(&self, _packet: &DatagramPacket) -> Result<(), AppError> {
+        Err(AppError::Transport("unused".into()))
+    }
+
+    async fn recv_datagram(&self) -> Result<Option<DatagramPacket>, AppError> {
+        Ok(None)
+    }
+
+    async fn send_video_frame(
+        &self,
+        _header: &VideoFrameHeader,
+        _payload: &[u8],
+    ) -> Result<(), AppError> {
+        Err(AppError::Transport("unused".into()))
+    }
+
+    async fn recv_video_frame(&self) -> Result<Option<IncomingVideoFrame>, AppError> {
+        Ok(None)
+    }
+
+    async fn open_bulk_stream(
+        &self,
+        _kind: BulkChannelKind,
+    ) -> Result<Box<dyn BulkStream>, AppError> {
+        Err(AppError::Transport("unused".into()))
+    }
+
+    async fn accept_bulk_stream(
+        &self,
+    ) -> Result<Option<(BulkChannelKind, Box<dyn BulkStream>)>, AppError> {
+        Ok(None)
+    }
+
+    async fn close(&self, _reason: &str, _deadline: Instant) -> Result<(), AppError> {
+        Ok(())
+    }
+}
+
+/// 确定性回归：候选文件进入 `pending` 后在途发送期间触发 `shelf.clear_and_withdraw()`，
+/// 即使发送返回 `Ok` 导致 `offer_guard.confirm()` 返回 `false`，也不得推进
+/// `files_cursor`/`last_polled_seq`/`last_offered_file_seq`，且下一拍必须能重新供给同序列文件。
+#[tokio::test]
+async fn standalone_offer_confirm_failure_keeps_cursors_and_reoffers_same_seq() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let file_a = temp.path().join("withdraw_race.txt");
+    std::fs::write(&file_a, b"withdraw-race").expect("write withdraw_race");
+    let file_a_str = file_a.to_string_lossy().into_owned();
+
+    let backend = Arc::new(MixedFormatClipboardBackend::new(
+        20,
+        ClipboardPayload::Text(file_a_str.clone()),
+        vec![file_a.clone()],
+    ));
+    let clipboard = Arc::new(nndesk_infrastructure::SystemClipboardPort::with_backend(
+        backend.clone(),
+    ));
+    let shelf = Arc::new(VirtualClipboardShelf::new());
+    let features = Arc::new(AtomicU64::new(FEAT_BIDIR_VIRTUAL_FILE_TREE));
+    let last_offered_file_seq = Arc::new(AtomicU64::new(0));
+    let clipboard_send_arbiter = Arc::new(tokio::sync::Mutex::new(()));
+    let peer = Arc::new(GatedOfferPeer::new(last_offered_file_seq.clone()));
+    let transport: Arc<dyn PeerTransport> = peer.clone();
+    let outbound = nndesk_infrastructure::ClipboardOutboundGuard::new();
+    let cancel = CancellationToken::new();
+
+    let poll = spawn_poll(ClipboardPollArgs {
+        clipboard: clipboard.clone(),
+        transport,
+        shelf: shelf.clone(),
+        features,
+        last_offered_file_seq: last_offered_file_seq.clone(),
+        clipboard_send_arbiter: clipboard_send_arbiter.clone(),
+        outbound,
+        cancel: cancel.clone(),
+    });
+
+    // 首拍进入 send_control 时，候选文件已落入 pending 区并持有 clipboard_send_arbiter。
+    tokio::time::timeout(Duration::from_secs(3), peer.first_entered.notified())
+        .await
+        .expect("首条文件 Offer 未进入发送屏障");
+    assert!(
+        shelf.authorize_stream_source(&file_a_str).is_ok(),
+        "候选文件在途发送前应可从 pending 区授权拉流"
+    );
+
+    // 在途等待期间执行全量清空撤回，再放行发送返回 Ok，迫使 offer_guard.confirm() 返回 false。
+    let withdraw_id = shelf.clear_and_withdraw();
+    assert!(shelf.authorize_stream_source(&file_a_str).is_err());
+    peer.release_first.notify_one();
+
+    // 抢到仲裁锁即证明首拍已完成 send_control、confirm() 返回 false 并退出本轮分支。
+    let arb = clipboard_send_arbiter.lock().await;
+    let sent_after_first = peer.sent();
+    assert_eq!(sent_after_first.len(), 1);
+    let first_offer_id = match &sent_after_first[0] {
+        ControlMessage::ClipboardVirtualFilesOffer {
+            offer_id,
+            withdrawn: false,
+            ..
+        } => *offer_id,
+        other => panic!("首条消息应为非撤回文件供给，实际：{other:?}"),
+    };
+    assert!(withdraw_id > first_offer_id);
+    assert_eq!(
+        last_offered_file_seq.load(Ordering::Acquire),
+        0,
+        "confirm() 返回 false 后不得提交 last_offered_file_seq"
+    );
+    assert!(
+        shelf.authorize_stream_source(&file_a_str).is_err(),
+        "confirm() 返回 false 后不得复活已撤回候选"
+    );
+    assert_eq!(
+        backend.file_reads.load(Ordering::SeqCst),
+        1,
+        "首拍只应读取一次文件列表"
+    );
+    assert_eq!(
+        backend.text_reads.load(Ordering::SeqCst),
+        0,
+        "confirm() 返回 false 后不得落入文本分支"
+    );
+    drop(arb);
+
+    // 下一拍因 files_cursor/last_polled_seq 均保持原值，应重新读取并再次供给同序列 20 的文件。
+    tokio::time::timeout(Duration::from_secs(3), peer.second_entered.notified())
+        .await
+        .expect("恢复后下一拍未重新供给同序列文件");
+    assert_eq!(
+        peer.second_seen_last_seq.load(Ordering::Acquire),
+        0,
+        "重试进入发送前 last_offered_file_seq 仍应为 0"
+    );
+    let _arb2 = clipboard_send_arbiter.lock().await;
+    let sent_after_second = peer.sent();
+    assert_eq!(sent_after_second.len(), 2);
+    let second_offer_id = match &sent_after_second[1] {
+        ControlMessage::ClipboardVirtualFilesOffer {
+            offer_id,
+            withdrawn: false,
+            ..
+        } => *offer_id,
+        other => panic!("第二条消息应为重新供给的文件 Offer，实际：{other:?}"),
+    };
+    assert!(second_offer_id > withdraw_id);
+    assert_eq!(last_offered_file_seq.load(Ordering::Acquire), 20);
+    assert!(shelf.authorize_stream_source(&file_a_str).is_ok());
+    assert_eq!(backend.file_reads.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.text_reads.load(Ordering::SeqCst), 0);
 
     cancel.cancel();
     let _ = poll.await;

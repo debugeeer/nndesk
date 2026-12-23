@@ -157,16 +157,16 @@ impl StandaloneClipboard {
             token.clone(),
         );
         let outbound = nndesk_infrastructure::ClipboardOutboundGuard::new();
-        let poll = spawn_poll(
-            self.runtime.clipboard.clone(),
-            self.transport.clone(),
-            shelf.clone(),
-            self.features.clone(),
-            self.last_offered_file_seq.clone(),
-            self.clipboard_send_arbiter.clone(),
-            outbound.clone(),
-            token.clone(),
-        );
+        let poll = spawn_poll(ClipboardPollArgs {
+            clipboard: self.runtime.clipboard.clone(),
+            transport: self.transport.clone(),
+            shelf: shelf.clone(),
+            features: self.features.clone(),
+            last_offered_file_seq: self.last_offered_file_seq.clone(),
+            clipboard_send_arbiter: self.clipboard_send_arbiter.clone(),
+            outbound: outbound.clone(),
+            cancel: token.clone(),
+        });
         *active = Some(ActiveClipboard {
             cancel: token,
             tasks: vec![write, bulk, poll],
@@ -315,9 +315,8 @@ async fn paste_sync_with_clipboard(
     }
 }
 
-/// 文件读取或发送失败只停用本轮剪贴板同步，绝不取消共享 RemoteApp 会话；用户切回可重建启用周期。
-#[allow(clippy::too_many_arguments)]
-fn spawn_poll(
+/// 单应用剪贴板轮询任务启动参数，收敛依赖字段以避免长参数列表。
+struct ClipboardPollArgs {
     clipboard: Arc<nndesk_infrastructure::SystemClipboardPort>,
     transport: Arc<dyn PeerTransport>,
     shelf: Arc<VirtualClipboardShelf>,
@@ -326,7 +325,20 @@ fn spawn_poll(
     clipboard_send_arbiter: Arc<tokio::sync::Mutex<()>>,
     outbound: nndesk_infrastructure::ClipboardOutboundGuard,
     cancel: CancellationToken,
-) -> JoinHandle<()> {
+}
+
+/// 文件读取或发送失败只停用本轮剪贴板同步，绝不取消共享 RemoteApp 会话；用户切回可重建启用周期。
+fn spawn_poll(args: ClipboardPollArgs) -> JoinHandle<()> {
+    let ClipboardPollArgs {
+        clipboard,
+        transport,
+        shelf,
+        features,
+        last_offered_file_seq,
+        clipboard_send_arbiter,
+        outbound,
+        cancel,
+    } = args;
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(250));
         // 文件游标与轮询序列号按会话独立：防止共享端口互相吞文件，并阻断混合格式同序列文本覆写货架。
@@ -421,12 +433,14 @@ fn spawn_poll(
                             offer_guard.revoke();
                             continue;
                         }
-                        // 仅在真正发送成功后才确认货架快照、提交文件游标、同序列防重放游标并重置旧文本/图像去重缓存。
+                        // 仅在真正发送成功且候选仍未被撤回时才确认货架快照、提交文件游标、同序列防重放游标并重置旧文本/图像去重缓存。
                         if !send_clipboard_control(&transport, &message, &cancel).await {
                             offer_guard.revoke();
                             continue;
                         }
-                        let _ = offer_guard.confirm();
+                        if !offer_guard.confirm() {
+                            continue;
+                        }
                         files_cursor = cursor;
                         last_polled_seq = seq_before;
                         last_offered_file_seq.store(

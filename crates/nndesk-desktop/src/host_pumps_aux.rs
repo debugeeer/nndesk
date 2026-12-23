@@ -508,8 +508,17 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                         tracing::warn!("发送剪贴板文件供给失败，已撤销候选快照并保留轮询等待下一拍重试");
                                         continue;
                                     }
-                                    // 已向对端发送文件供给：确认货架快照、提交文件游标并作废旧文本/图像出站去重缓存。
-                                    let _ = offer_guard.confirm();
+                                    // 已向对端发送文件供给：仅在确认货架快照成功时提交文件游标并作废旧文本/图像出站去重缓存；
+                                    // 若在途发送期间被撤回/清空导致 confirm 返回 false，则放弃提交游标并按修订号回滚白名单。
+                                    if !offer_guard.confirm() {
+                                        rollback_file_guard_if_live(
+                                            &args.file_guard,
+                                            args.clip_gate.as_ref(),
+                                            epoch.as_ref(),
+                                            rollback,
+                                        );
+                                        continue;
+                                    }
                                     crate::host_net_diag::commit_file_offer_sent(
                                         &mut last_files_seq,
                                         &mut last_polled_seq,
