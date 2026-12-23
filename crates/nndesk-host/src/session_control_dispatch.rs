@@ -332,6 +332,7 @@ pub(super) fn dispatch_authorized_control_side_effects(
                 payload,
                 WebRtcOfferDeps {
                     peer: Arc::clone(&ctx.peer),
+                    session_id: ctx.session_id,
                     host_deps: ctx.deps.clone(),
                     file_guard: Arc::clone(&ctx.file_guard),
                     virtual_clip_shelf: Arc::clone(&ctx.virtual_clip_shelf),

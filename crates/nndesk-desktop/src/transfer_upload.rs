@@ -249,6 +249,20 @@ where
             transfer_id,
             resume_offset,
         })) if transfer_id == task_id => resume_offset.min(task.total_bytes),
+        Some(BulkFrame::FileTransfer(FileTransferFrame::AcceptWithPath {
+            transfer_id,
+            resume_offset,
+            resolved_path,
+        })) if transfer_id == task_id => {
+            let trimmed = resolved_path.trim();
+            if !trimmed.is_empty()
+                && trimmed.len() <= nndesk_protocol::MAX_APP_PATH_BYTES
+                && !trimmed.chars().any(char::is_control)
+            {
+                task.remote_path = trimmed.to_owned();
+            }
+            resume_offset.min(task.total_bytes)
+        }
         Some(BulkFrame::FileTransfer(FileTransferFrame::Reject { reason, .. })) => {
             return Err(AppError::PermissionDenied(format!(
                 "对端拒绝接收文件：{reason}"

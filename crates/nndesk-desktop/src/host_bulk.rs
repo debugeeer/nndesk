@@ -64,6 +64,7 @@ pub struct BulkRxConfig {
     pub local_clip_shelf: Option<Arc<VirtualClipboardShelf>>,
     pub terminal_port: Option<Arc<dyn PersistentTerminalPort>>,
     pub granted_mode: AccessMode,
+    pub peer_supports_resolved_path: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub cancel: CancellationToken,
 }
 
@@ -137,6 +138,7 @@ pub fn spawn_bulk_rx_task(cfg: BulkRxConfig) -> JoinHandle<()> {
                 local_clip_shelf: cfg.local_clip_shelf.clone(),
                 terminal_port: cfg.terminal_port.clone(),
                 granted_mode: cfg.granted_mode,
+                peer_supports_resolved_path: cfg.peer_supports_resolved_path.clone(),
                 cancel: cfg.cancel.child_token(),
             };
             tokio::spawn(async move {
@@ -155,6 +157,7 @@ pub(crate) struct BulkStreamTaskCtx {
     pub(crate) local_clip_shelf: Option<Arc<VirtualClipboardShelf>>,
     pub(crate) terminal_port: Option<Arc<dyn PersistentTerminalPort>>,
     pub(crate) granted_mode: AccessMode,
+    pub(crate) peer_supports_resolved_path: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub(crate) cancel: CancellationToken,
 }
 
@@ -187,12 +190,17 @@ pub(crate) async fn handle_bulk_stream(
                 .local_clip_shelf
                 .as_deref()
                 .map(|shelf| (ctx.file_transfer.as_ref(), shelf));
+            let report_resolved_path = ctx
+                .peer_supports_resolved_path
+                .as_ref()
+                .is_some_and(|check| check());
             if let Err(err) = dispatch_file_transfer_stream_full(
                 &*stream,
                 &ctx.download_dir,
                 ctx.drop_target_resolver,
                 ctx.file_guard.as_deref(),
                 shelf_ctx,
+                report_resolved_path,
                 ctx.cancel,
             )
             .await

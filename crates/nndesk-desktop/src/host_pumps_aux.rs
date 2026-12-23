@@ -271,6 +271,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(250));
         let mut last_polled_seq: Option<u64> = None;
+        let mut last_files_seq: Option<u64> = None;
         // 出站去重绑定远端覆写代次：远端写入本机剪贴板后，本地重新复制回原内容必须重发。
         let mut last_sent: Option<(u64, blake3::Hash)> = None;
         let mut next_offer_id = 1_u64;
@@ -301,10 +302,19 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                             let ext = peer_ext.clone();
                             let gate = args.clip_gate.clone();
                             let offer_epoch = epoch.clone();
-                            let maybe_msg = tokio::task::spawn_blocking(move || {
-                                let raw = sc.poll_changed_files().ok().flatten()?;
-                                if raw.is_empty() {
-                                    return None;
+                            let files_cursor = last_files_seq;
+                            let (cursor, maybe_msg, skip_tick) = tokio::task::spawn_blocking(move || {
+                                let mut cursor = files_cursor;
+                                let raw = match sc.poll_changed_files_since(&mut cursor) {
+                                    Ok(Some(paths)) if !paths.is_empty() => paths,
+                                    Ok(_) => return (cursor, None, false),
+                                    Err(err) => {
+                                        tracing::warn!(%err, "桌面被控端读取剪贴板文件失败，等待下一拍重试");
+                                        return (files_cursor, None, true);
+                                    }
+                                };
+                                if offer_epoch.as_ref().is_some_and(|t| t.is_cancelled()) {
+                                    return (files_cursor, None, true);
                                 }
                                 let offer = || {
                                     let allowed = fg.replace_clipboard_offered_files(&raw);
@@ -312,12 +322,19 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                     sh.offer_paths(&allowed).to_control_message_for_peer(&ext, true)
                                 };
                                 if let (Some(gate), Some(token)) = (gate, offer_epoch) {
-                                    gate.with_epoch(&token, offer).flatten()
-                                } else { offer() }
+                                    match gate.with_epoch(&token, offer) {
+                                        Some(msg) => (cursor, msg, false),
+                                        None => (files_cursor, None, true),
+                                    }
+                                } else {
+                                    (cursor, offer(), false)
+                                }
                             })
                             .await
-                            .ok()
-                            .flatten();
+                            .unwrap_or((last_files_seq, None, true));
+                            if skip_tick {
+                                continue;
+                            }
                             if let Some(msg) = maybe_msg {
                                 if epoch.as_ref().is_some_and(|token| token.is_cancelled()) {
                                     args.local_clip_shelf.clear_and_withdraw();
@@ -330,13 +347,17 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                     .await
                                     .is_err()
                                 {
-                                    // 瞬时拥塞不得让剪贴板同步永久停摆，保留轮询等下一拍重试。
+                                    // 瞬时拥塞不得让剪贴板同步永久停摆，保留两级游标等下一拍重试。
                                     tracing::warn!("发送剪贴板文件供给失败，保留轮询等待下一拍重试");
                                     continue;
                                 }
+                                // 已向对端发送文件供给，提交文件游标并作废旧文本/图像出站去重缓存。
+                                last_files_seq = cursor;
+                                last_sent = None;
                                 last_polled_seq = seq_before;
                                 continue;
                             }
+                            last_files_seq = cursor;
                         } else if peer_ext.supports(nndesk_protocol::FEAT_REMOTE_FILE_OFFER) {
                             let sc = Arc::clone(sys_clip);
                             let fg = Arc::clone(&args.file_guard);

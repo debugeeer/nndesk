@@ -41,8 +41,34 @@ pub(crate) struct IncomingFileOffer {
     pub(crate) blake3_hash: [u8; 32],
 }
 
+/// 剥离 Windows `canonicalize()` 产生的 `\\?\` / `\\?\UNC\` 扩展路径前缀，便于展示与复制。
+pub fn format_resolved_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.to_owned()
+    } else {
+        raw.into_owned()
+    }
+}
+
+/// 解析由主控端拖放画布生成的向后兼容落点标记 `/@drop/{display_id}/{x_norm}/{y_norm}[/@rel/{rel_subpath}]`。
+///
+/// 设计原因：完全复用现有 `Offer.remote_path: String` 线缆字段，老版本被控端自动回落默认接收目录，
+/// 新版本无头被控端据此定位落点处资源管理器文件夹或桌面，与桌面内嵌被控端保持一致。
+pub fn parse_drop_target_remote_path(remote_path: &str) -> Option<(u16, u16, u16)> {
+    let trimmed = remote_path.trim();
+    let rest = trimmed.strip_prefix("/@drop/")?;
+    let mut parts = rest.split('/');
+    let display_id = parts.next()?.parse::<u16>().ok()?;
+    let x_norm = parts.next()?.parse::<u16>().ok()?;
+    let y_norm = parts.next()?.parse::<u16>().ok()?;
+    Some((display_id, x_norm, y_norm))
+}
+
 /// 根据 `Offer.remote_path`、清洗后文件名与默认下载目录解析目标落盘目录与最终文件路径；
-/// 拦截任何含 `..` 的路径穿越，传统 `/incoming/` 占位路径自动回落至默认 `download_dir`。
+/// 拦截任何含 `..` 的路径穿越，传统 `/incoming/` 与 `/@drop/` 占位路径自动回落至指定 `download_dir`。
 pub fn resolve_upload_target_path(
     remote_path: &str,
     safe_name: &str,
@@ -84,7 +110,7 @@ pub fn resolve_upload_target_path(
         )));
     }
 
-    if candidate.is_dir() {
+    if candidate.is_absolute() && candidate.is_dir() {
         let dest_dir = candidate.to_path_buf();
         let dest_path = dest_dir.join(safe_name);
         if dest_path.parent() != Some(dest_dir.as_path()) {
@@ -123,7 +149,7 @@ pub(crate) async fn dispatch_file_transfer_stream(
     download_dir: &Path,
     cancel: CancellationToken,
 ) -> Result<PathBuf, AppError> {
-    dispatch_file_transfer_stream_with_shelf(stream, download_dir, None, None, cancel).await
+    dispatch_file_transfer_stream_with_shelf(stream, download_dir, None, None, false, cancel).await
 }
 
 /// 分流单条 `BulkChannelKind::FileTransfer` 子流：支持上传 `Offer`、旧版下载 `DownloadRequest` 与双向虚拟剪贴板 `StreamRangeRequest`。
@@ -132,6 +158,7 @@ pub(crate) async fn dispatch_file_transfer_stream_with_shelf(
     download_dir: &Path,
     file_guard: Option<&HostFileAccessGuard>,
     shelf_ctx: Option<(&FileTransferService, &VirtualClipboardShelf)>,
+    report_resolved_path: bool,
     cancel: CancellationToken,
 ) -> Result<PathBuf, AppError> {
     let first_frame = tokio::select! {
@@ -159,6 +186,7 @@ pub(crate) async fn dispatch_file_transfer_stream_with_shelf(
                     total_bytes,
                     blake3_hash,
                 },
+                report_resolved_path,
                 cancel,
             )
             .await
@@ -212,6 +240,7 @@ pub(crate) async fn receive_file_from_offer(
     download_dir: &Path,
     file_guard: Option<&HostFileAccessGuard>,
     offer: IncomingFileOffer,
+    report_resolved_path: bool,
     cancel: CancellationToken,
 ) -> Result<PathBuf, AppError> {
     let transfer_id = offer.transfer_id;
@@ -225,8 +254,56 @@ pub(crate) async fn receive_file_from_offer(
             return Err(err);
         }
     };
+    let effective_download_dir = match parse_drop_target_remote_path(&offer.remote_path) {
+        Some((display_id, x_norm, y_norm))
+            if !cfg!(windows)
+                || crate::session_vclip_bridge::is_windows_interactive_desktop_session() =>
+        {
+            let fallback = download_dir.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                let live_displays = nndesk_media::CaptureFactory::enumerate_displays()
+                    .ok()
+                    .filter(|list| !list.is_empty());
+                if let Some(displays) = live_displays
+                    && let Some((screen_x, screen_y)) =
+                        nndesk_infrastructure::normalized_drop_to_screen_point(
+                            &displays, display_id, x_norm, y_norm,
+                        )
+                {
+                    nndesk_infrastructure::resolve_drop_target_dir_at_point(
+                        screen_x, screen_y, &fallback,
+                    )
+                } else {
+                    nndesk_infrastructure::resolve_system_default_drop_dir(&fallback)
+                }
+            })
+            .await
+            .unwrap_or_else(|_| download_dir.to_path_buf())
+        }
+        _ => download_dir.to_path_buf(),
+    };
+    // 鉴权前置：对非内部标记的显式绝对路径或 UNC/双斜杠路径，先经 `HostFileAccessGuard` 校验边界，再调用 `is_dir()` 探测文件系统。
+    let trimmed_remote = offer.remote_path.trim();
+    if let Some(guard) = file_guard
+        && !trimmed_remote.is_empty()
+        && !trimmed_remote.starts_with("/incoming/")
+        && !trimmed_remote.starts_with("\\incoming\\")
+        && trimmed_remote != "/incoming"
+        && !trimmed_remote.starts_with("/@drop/")
+    {
+        let raw_candidate = Path::new(trimmed_remote);
+        if (raw_candidate.is_absolute()
+            || trimmed_remote.starts_with(r"\\")
+            || trimmed_remote.starts_with("//"))
+            && let Err(err) = guard.authorize(raw_candidate, FileAccessOperation::WriteUpload)
+        {
+            let app_err = AppError::from(err);
+            send_file_reject(stream, transfer_id, app_err.to_string()).await;
+            return Err(app_err);
+        }
+    }
     let (mut dest_dir, mut dest_path) =
-        match resolve_upload_target_path(&offer.remote_path, &safe_name, download_dir) {
+        match resolve_upload_target_path(&offer.remote_path, &safe_name, &effective_download_dir) {
             Ok(resolved) => resolved,
             Err(err) => {
                 send_file_reject(stream, transfer_id, err.to_string()).await;
@@ -279,11 +356,20 @@ pub(crate) async fn receive_file_from_offer(
         };
     let mut writer = BufWriter::with_capacity(STREAMING_FILE_CHUNK_BYTES, file);
 
-    if let Err(err) = stream
-        .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Accept {
+    let accept_frame = if report_resolved_path {
+        FileTransferFrame::AcceptWithPath {
             transfer_id,
             resume_offset,
-        }))
+            resolved_path: format_resolved_path(&dest_path),
+        }
+    } else {
+        FileTransferFrame::Accept {
+            transfer_id,
+            resume_offset,
+        }
+    };
+    if let Err(err) = stream
+        .send_frame(&BulkFrame::FileTransfer(accept_frame))
         .await
     {
         drop(writer);

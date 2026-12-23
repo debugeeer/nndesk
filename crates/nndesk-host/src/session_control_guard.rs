@@ -247,6 +247,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
         let mut last_polled_seq: Option<u64> = None;
+        let mut last_files_seq: Option<u64> = None;
         // 出站去重绑定远端覆写代次：`A → B → A` 的第二次 `A` 必须重新发送。
         let mut last_sent: Option<(u64, blake3::Hash)> = None;
         let mut next_offer_id = 1_u64;
@@ -277,31 +278,76 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                             let caps = peer_caps.clone();
                             let gate = args.clip_gate.clone();
                             let offer_epoch = epoch.clone();
-                            if let Ok(Some(offer_msg)) = tokio::task::spawn_blocking(move || {
-                                if let (Some(gate), Some(token)) = (gate, offer_epoch) {
-                                    gate.with_epoch(&token, || crate::session_vclip_bridge::collect_virtual_clipboard_tree_offer(&sc, &fg, &shelf, &caps)).flatten()
-                                } else {
-                                    crate::session_vclip_bridge::collect_virtual_clipboard_tree_offer(&sc, &fg, &shelf, &caps)
+                            let files_cursor = last_files_seq;
+                            match tokio::task::spawn_blocking(move || {
+                                use crate::session_vclip_bridge::VirtualClipboardCollectOutcome;
+                                let mut cursor = files_cursor;
+                                // 慢速剪贴板读取与跨会话探针在 `ClipGate` 锁外执行，避免阻塞其他剪贴板事件；
+                                // 使用外部游标 `poll_changed_files_since`，确保发送失败或代次取消时可无损重试。
+                                let raw_paths = match sc.poll_changed_files_since(&mut cursor) {
+                                    Ok(Some(paths)) if !paths.is_empty() => paths,
+                                    Ok(_) => return (cursor, VirtualClipboardCollectOutcome::Empty),
+                                    Err(err) => {
+                                        tracing::warn!(%err, "无头被控端读取剪贴板文件列表失败，等待下一拍重试");
+                                        return (cursor, VirtualClipboardCollectOutcome::RetryLater);
+                                    }
+                                };
+                                if offer_epoch.as_ref().is_some_and(|t| t.is_cancelled()) {
+                                    return (files_cursor, VirtualClipboardCollectOutcome::Cancelled);
                                 }
+                                let commit = || {
+                                    let safe_paths = fg.replace_clipboard_offered_files(&raw_paths);
+                                    if safe_paths.is_empty() {
+                                        tracing::warn!(
+                                            raw_count = raw_paths.len(),
+                                            "无头被控端剪贴板文件全部被安全策略过滤或无法规范化"
+                                        );
+                                        return VirtualClipboardCollectOutcome::Empty;
+                                    }
+                                    match shelf.offer_paths(&safe_paths).to_control_message_for_peer(&caps, true) {
+                                        Some(msg) => VirtualClipboardCollectOutcome::Offer(msg),
+                                        None => VirtualClipboardCollectOutcome::Empty,
+                                    }
+                                };
+                                let outcome = if let (Some(gate), Some(token)) = (gate, offer_epoch) {
+                                    gate.with_epoch(&token, commit)
+                                        .unwrap_or(VirtualClipboardCollectOutcome::Cancelled)
+                                } else {
+                                    commit()
+                                };
+                                (cursor, outcome)
                             })
                             .await
                             {
-                                if epoch.as_ref().is_some_and(|token| token.is_cancelled()) {
-                                    args.virtual_clip_shelf.clear_and_withdraw();
-                                    args.file_guard.clear_clipboard_offered_files();
+                                Ok((cursor, crate::session_vclip_bridge::VirtualClipboardCollectOutcome::Offer(offer_msg))) => {
+                                    if epoch.as_ref().is_some_and(|token| token.is_cancelled()) {
+                                        args.virtual_clip_shelf.clear_and_withdraw();
+                                        args.file_guard.clear_clipboard_offered_files();
+                                        continue;
+                                    }
+                                    if args
+                                        .webrtc_slot
+                                        .send_control_prefer_p2p(&args.peer, &offer_msg)
+                                        .await
+                                        .is_err()
+                                    {
+                                        // 瞬时拥塞/超时不得让剪贴板同步永久停摆，保留两级游标等待下一拍重试。
+                                        tracing::warn!("发送被控端剪贴板文件供给失败，保留轮询等待下一拍重试");
+                                        continue;
+                                    }
+                                    last_files_seq = cursor;
+                                    last_sent = None;
+                                    last_polled_seq = seq_before;
                                     continue;
                                 }
-                                if args
-                                    .webrtc_slot
-                                    .send_control_prefer_p2p(&args.peer, &offer_msg)
-                                    .await
-                                    .is_err()
-                                {
-                                    // 瞬时拥塞/超时不得让剪贴板同步永久停摆。
-                                    tracing::warn!("发送被控端剪贴板文件供给失败，保留轮询等待下一拍重试");
+                                Ok((_, crate::session_vclip_bridge::VirtualClipboardCollectOutcome::RetryLater | crate::session_vclip_bridge::VirtualClipboardCollectOutcome::Cancelled)) => {
+                                    // 瞬时剪贴板锁冲突或代次已取消：不推进两级游标，也不落入文本分支。
+                                    continue;
                                 }
-                                last_polled_seq = seq_before;
-                                continue;
+                                Ok((cursor, crate::session_vclip_bridge::VirtualClipboardCollectOutcome::Empty)) => {
+                                    last_files_seq = cursor;
+                                }
+                                Err(_) => {}
                             }
                         } else if peer_caps.supports(nndesk_protocol::FEAT_REMOTE_FILE_OFFER) {
                             let sc = Arc::clone(&args.clipboard);
