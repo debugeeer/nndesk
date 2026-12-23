@@ -12,11 +12,12 @@ use windows::Win32::{
 };
 
 use super::{
-    ClipboardFileFallback, HRESULT_CLIPBRD_E_BAD_DATA, HRESULT_CLIPBRD_E_CANT_OPEN,
-    HRESULT_DV_E_DVASPECT, HRESULT_DV_E_FORMATETC, HRESULT_DV_E_LINDEX, HRESULT_DV_E_TYMED,
-    HRESULT_RPC_E_CHANGED_MODE, MAX_CLIPBOARD_FILES_COUNT, OleGetDataDisposition,
-    classify_ole_getdata_hresult, decide_clipboard_file_fallback,
-    is_ole_data_object_format_name_utf16,
+    CF_HDROP_FORMAT_ID, CF_UNICODETEXT_FORMAT_ID, ClipboardFileFallback, ClipboardFormatEnumStep,
+    HRESULT_CLIPBRD_E_BAD_DATA, HRESULT_CLIPBRD_E_CANT_OPEN, HRESULT_DV_E_DVASPECT,
+    HRESULT_DV_E_FORMATETC, HRESULT_DV_E_LINDEX, HRESULT_DV_E_TYMED, HRESULT_RPC_E_CHANGED_MODE,
+    MAX_CLIPBOARD_ENUM_FORMATS, MAX_CLIPBOARD_FILES_COUNT, OleGetDataDisposition,
+    WIN32_ERROR_SUCCESS, classify_ole_getdata_hresult, decide_clipboard_file_fallback,
+    probe_clipboard_formats_with,
 };
 use crate::error::InfraError;
 
@@ -29,15 +30,13 @@ pub(super) use probe::{
     run_probe_pipe_exchange_for_test,
 };
 
-const CF_UNICODETEXT_FORMAT: u32 = 13;
-const CF_HDROP_FORMAT: u32 = 15;
 const GMEM_MOVEABLE_ZERO: u32 = 0x0002 | 0x0040;
 
-// 编译期校验跨平台 HRESULT 常量与 `windows::Win32::Foundation::*` 逐位相等，杜绝漂移。
+// 编译期校验跨平台 HRESULT 与错误码常量与 `windows::Win32::Foundation::*` 逐位相等，杜绝漂移。
 const _: () = {
     use windows::Win32::Foundation::{
         CLIPBRD_E_BAD_DATA, CLIPBRD_E_CANT_OPEN, DV_E_DVASPECT, DV_E_FORMATETC, DV_E_LINDEX,
-        DV_E_TYMED, RPC_E_CHANGED_MODE,
+        DV_E_TYMED, ERROR_SUCCESS, RPC_E_CHANGED_MODE,
     };
     assert!(HRESULT_DV_E_FORMATETC == DV_E_FORMATETC.0);
     assert!(HRESULT_DV_E_LINDEX == DV_E_LINDEX.0);
@@ -46,6 +45,7 @@ const _: () = {
     assert!(HRESULT_CLIPBRD_E_CANT_OPEN == CLIPBRD_E_CANT_OPEN.0);
     assert!(HRESULT_CLIPBRD_E_BAD_DATA == CLIPBRD_E_BAD_DATA.0);
     assert!(HRESULT_RPC_E_CHANGED_MODE == RPC_E_CHANGED_MODE.0);
+    assert!(WIN32_ERROR_SUCCESS == ERROR_SUCCESS.0);
 };
 
 /// Win32 `DROPFILES` 20 字节标准头部（`f_wide = 1` 表示紧随其后为 UTF-16LE 双 NUL 列表）。
@@ -179,6 +179,8 @@ fn extract_paths_from_hdrop(hdrop: HDROP) -> Vec<PathBuf> {
 ///   在已持有的 `OpenClipboard(0)` 锁内通过 4096 项上限的 `EnumClipboardFormats` 兜底探测
 ///   `CF_HDROP`、`CF_UNICODETEXT` 与 `"DataObject"`，兼容 Windows `LocalSystem` 服务 `--worker` 下
 ///   `IsClipboardFormatAvailable` 可能返回 `0` 的跨用户剪贴板场景；
+/// - 若枚举中途发生非零 Win32 错误，经 `?` 向上传播（RAII `ClipboardOpenGuard` 自动释放剪贴板锁），
+///   由上层轮询保留原游标并在下一拍自动重试；
 /// - 兜底分流统一复用纯函数 `decide_clipboard_file_fallback`。
 pub(super) fn read_cf_hdrop_inner(
     allow_user_token_probe: bool,
@@ -204,20 +206,17 @@ pub(super) fn read_cf_hdrop_inner(
     }
     let _guard = ClipboardOpenGuard;
 
-    let mut hdrop_available = unsafe { IsClipboardFormatAvailable(CF_HDROP_FORMAT) } != 0;
-    let raw_handle = unsafe { GetClipboardData(CF_HDROP_FORMAT) };
+    let mut hdrop_available = unsafe { IsClipboardFormatAvailable(CF_HDROP_FORMAT_ID) } != 0;
+    let raw_handle = unsafe { GetClipboardData(CF_HDROP_FORMAT_ID) };
     if raw_handle != 0 {
         return Ok(extract_paths_from_hdrop(HDROP(raw_handle as *mut c_void)));
     }
 
-    let mut has_unicode_text = unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT_FORMAT) } != 0;
-    let has_data_object = if !hdrop_available && !has_unicode_text {
-        // 仅在纯文本与已宣告 `CF_HDROP` 之外的分支才探测 `DataObject`，保护纯文本复制零额外开销。
-        let data_object_fmt = ole_data_object_format_id();
-        probe_clipboard_formats_locked(data_object_fmt, &mut hdrop_available, &mut has_unicode_text)
-    } else {
-        false
-    };
+    let mut has_unicode_text = unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT_FORMAT_ID) } != 0;
+    // 短路条件（已有 `CF_HDROP` 或纯文本）唯一收敛在 `probe_clipboard_formats_with` 内部，
+    // 命中的高频路径不会触发 `ole_data_object_format_id()` 注册或任何枚举调用。
+    let has_data_object =
+        probe_clipboard_formats_locked(&mut hdrop_available, &mut has_unicode_text)?;
     drop(_guard);
 
     match decide_clipboard_file_fallback(hdrop_available, has_data_object, has_unicode_text) {
@@ -236,69 +235,60 @@ pub(super) fn read_cf_hdrop_inner(
 /// 并在枚举兜底路径上同步复核 `CF_HDROP` 与 `CF_UNICODETEXT`。
 ///
 /// 设计原因：
-/// - 优先走 `IsClipboardFormatAvailable(data_object_fmt)` 零枚举快路径；
-/// - Windows `LocalSystem` 服务 `--worker` 在跨用户读取 `explorer.exe` 延迟渲染剪贴板时，
+/// - 探测不变量与短路守卫统一收敛在跨平台纯函数 `probe_clipboard_formats_with` 中，Win32 层仅负责转发系统调用
+///   （`RegisterClipboardFormatW`、`IsClipboardFormatAvailable`、`SetLastError`、`EnumClipboardFormats`、
+///   `GetLastError`、`GetClipboardFormatNameW`），避免外层重复判定并消除多余参数；
+/// - Windows `LocalSystem` 服务 `--worker` 跨用户读取 `explorer.exe` 延迟渲染剪贴板时，
 ///   `IsClipboardFormatAvailable` 可能返回 `0`，而 `EnumClipboardFormats` 可枚举出已注册的 `DataObject` 格式；
-/// - 通过 `GetClipboardFormatNameW` + `is_ole_data_object_format_name_utf16` 执行零堆分配、ASCII 大小写不敏感匹配，
-///   不依赖硬编码格式号，并区分枚举正常结束与 Win32 API 错误。
+/// - 枚举遇到非零 Win32 错误码时转为 `InfraError::Clipboard` 向上传播，触发轮询重试而非静默漏报。
 fn probe_clipboard_formats_locked(
-    data_object_fmt: u32,
     hdrop_available: &mut bool,
     has_unicode_text: &mut bool,
-) -> bool {
+) -> Result<bool, InfraError> {
     use windows::Win32::{
         Foundation::{ERROR_SUCCESS, SetLastError},
         System::DataExchange::{EnumClipboardFormats, GetClipboardFormatNameW},
     };
 
-    if data_object_fmt != 0 && unsafe { IsClipboardFormatAvailable(data_object_fmt) } != 0 {
-        return true;
-    }
+    let outcome = probe_clipboard_formats_with(
+        *hdrop_available,
+        *has_unicode_text,
+        MAX_CLIPBOARD_ENUM_FORMATS,
+        ole_data_object_format_id,
+        |fmt| unsafe { IsClipboardFormatAvailable(fmt) } != 0,
+        |cur| {
+            // SAFETY: 每次调用前清零线程错误码以区分枚举正常结束与 Win32 API 异常；调用方已持有 `OpenClipboard(0)` 锁。
+            unsafe { SetLastError(ERROR_SUCCESS) };
+            let next = unsafe { EnumClipboardFormats(cur) };
+            if next == 0 {
+                let err = unsafe { GetLastError() };
+                ClipboardFormatEnumStep::from_raw(0, err.0)
+            } else {
+                ClipboardFormatEnumStep::Format(next)
+            }
+        },
+        |fmt, name_buf| {
+            // SAFETY: `name_buf` 有效且按宽字符数传入，`GetClipboardFormatNameW` 返回不含 NUL 的长度（失败为 0）。
+            let len = unsafe { GetClipboardFormatNameW(fmt, name_buf) };
+            (len > 0).then_some(len as usize)
+        },
+    )
+    .map_err(|win32_err| InfraError::Clipboard {
+        reason: format!(
+            "EnumClipboardFormats 枚举 Windows 剪贴板格式失败（Win32 错误 {win32_err}）"
+        ),
+    })?;
 
-    const MAX_ENUM_FORMATS: usize = 4096;
-    const REGISTERED_FORMAT_MIN: u32 = 0xC000;
-    let mut name_buf = [0u16; 64];
-    let mut has_data_object = false;
-    let mut cur = 0u32;
-    for _ in 0..MAX_ENUM_FORMATS {
-        // SAFETY: 每次调用前清零线程错误码以区分枚举结束与 API 异常；调用方已持有 `OpenClipboard(0)` 锁。
-        unsafe { SetLastError(ERROR_SUCCESS) };
-        cur = unsafe { EnumClipboardFormats(cur) };
-        if cur == 0 {
-            let err = unsafe { GetLastError() };
-            if err != ERROR_SUCCESS {
-                tracing::debug!(
-                    win32_err = err.0,
-                    "EnumClipboardFormats 枚举剪贴板格式时返回非零错误码"
-                );
-            }
-            break;
-        }
-        if cur == CF_HDROP_FORMAT {
-            *hdrop_available = true;
-        } else if cur == CF_UNICODETEXT_FORMAT {
-            *has_unicode_text = true;
-        } else if data_object_fmt != 0 && cur == data_object_fmt {
-            has_data_object = true;
-        } else if !has_data_object && cur >= REGISTERED_FORMAT_MIN {
-            // SAFETY: `name_buf` 有效且按宽字符数传入，`GetClipboardFormatNameW` 返回不含 NUL 的长度。
-            let len = unsafe { GetClipboardFormatNameW(cur, &mut name_buf) };
-            if len > 0
-                && is_ole_data_object_format_name_utf16(
-                    &name_buf[..(len as usize).min(name_buf.len())],
-                )
-            {
-                has_data_object = true;
-            }
-        }
-    }
-    has_data_object
+    *hdrop_available = outcome.hdrop_available;
+    *has_unicode_text = outcome.has_unicode_text;
+    Ok(outcome.has_data_object)
 }
 
 /// 查询当前活动窗口站中 OLE `DataObject` 的注册格式 ID。
 ///
 /// 设计原因：不再使用进程级 `OnceLock` 永久缓存，避免服务 `--worker` 在切换窗口站前缓存 `0`
-/// 或错误窗口站的原子表 ID 导致快路径永久失效或误匹配无关格式。
+/// 或错误窗口站的原子表 ID 导致快路径永久失效或误匹配无关格式；单次返回 `0` 时本轮回退至枚举名称匹配，
+/// 后续轮询会重新查询以自动恢复快路径。
 fn ole_data_object_format_id() -> u32 {
     use windows::{Win32::System::DataExchange::RegisterClipboardFormatW, core::PCWSTR};
 
@@ -350,7 +340,7 @@ fn read_cf_hdrop_via_ole(hdrop_available: bool) -> Result<Vec<PathBuf>, InfraErr
         ),
     })?;
     let fmt = FORMATETC {
-        cfFormat: CF_HDROP_FORMAT as u16,
+        cfFormat: CF_HDROP_FORMAT_ID as u16,
         ptd: ptr::null_mut(),
         dwAspect: DVASPECT_CONTENT.0,
         lindex: -1,
@@ -454,7 +444,7 @@ pub(super) fn write_cf_hdrop(paths: &[PathBuf]) -> Result<(), InfraError> {
     let _guard = ClipboardOpenGuard;
     let _ = unsafe { EmptyClipboard() };
     // SAFETY: `SetClipboardData` 成功后 `hmem` 所有权归 Windows 剪贴板，失败时由本函数 `GlobalFree`。
-    if unsafe { SetClipboardData(CF_HDROP_FORMAT, hmem) } == 0 {
+    if unsafe { SetClipboardData(CF_HDROP_FORMAT_ID, hmem) } == 0 {
         let _ = unsafe { GlobalFree(hmem) };
         return Err(InfraError::Clipboard {
             reason: "SetClipboardData(CF_HDROP) 写入失败".to_owned(),

@@ -12,8 +12,9 @@ use std::{
 };
 
 use nndesk_application::ports::system::{ClipboardPayload, ClipboardPort};
-use nndesk_infrastructure::platform::clipboard::{
-    ClipboardBackend, MemoryClipboardBackend, SystemClipboardPort,
+use nndesk_infrastructure::{
+    InfraError,
+    platform::clipboard::{ClipboardBackend, MemoryClipboardBackend, SystemClipboardPort},
 };
 
 /// 构造“本地复制文件”剪贴板场景：无文本/图像载荷、存在非载荷格式、含指定文件列表；`seq == 0` 表示平台无序列号。
@@ -223,4 +224,70 @@ fn switching_sequence_or_virtual_origin_during_read_retries() {
         backend.virtual_after_read.store(false, Ordering::SeqCst);
         assert!(port.poll_changed_files().unwrap().is_some());
     }
+}
+
+/// 模拟首次 `read_files_raw` 因底层 `EnumClipboardFormats` 错误返回 `Err`、后续同序列恢复成功的剪贴板后端。
+struct FailOnceFileBackend {
+    sequence: u64,
+    fail_next_read: AtomicBool,
+    files: Vec<PathBuf>,
+}
+
+impl ClipboardBackend for FailOnceFileBackend {
+    /// 测试仅校验文件通道错误重试闭环，文本读取保持为空。
+    fn read_raw(&self) -> Result<Option<ClipboardPayload>, InfraError> {
+        Ok(None)
+    }
+
+    /// 测试不触碰系统剪贴板写入。
+    fn write_raw(&self, _: &ClipboardPayload) -> Result<(), InfraError> {
+        Ok(())
+    }
+
+    /// 返回固定序列号，确保重试完全依赖“失败不推进游标”而非外部序列推进。
+    fn change_sequence(&self) -> Option<u64> {
+        Some(self.sequence)
+    }
+
+    /// 首次读取返回 `InfraError::Clipboard`，后续同序列读取返回真实文件列表。
+    fn read_files_raw(&self) -> Result<Vec<PathBuf>, InfraError> {
+        if self.fail_next_read.swap(false, Ordering::SeqCst) {
+            return Err(InfraError::Clipboard {
+                reason: "EnumClipboardFormats 模拟失败（Win32 错误 5）".to_owned(),
+            });
+        }
+        Ok(self.files.clone())
+    }
+}
+
+/// 验证底层枚举错误上抛时 `poll_changed_files_since` 不会提前推进消费者游标，
+/// 并在下一拍同序列读取恢复后精确发出一次文件供给（绝不漏报也不重复上报）。
+#[test]
+fn file_read_error_does_not_advance_cursor_and_retries_same_sequence_once() {
+    let files = vec![PathBuf::from("D:\\Docs\\retry.pdf")];
+    let backend = Arc::new(FailOnceFileBackend {
+        sequence: 950,
+        fail_next_read: AtomicBool::new(true),
+        files: files.clone(),
+    });
+    let port = SystemClipboardPort::with_backend(backend);
+    let mut cursor = Some(949);
+
+    let err = port
+        .poll_changed_files_since(&mut cursor)
+        .expect_err("枚举错误必须向上传播而非吞成空结果");
+    assert!(err.to_string().contains("EnumClipboardFormats"));
+    assert_eq!(cursor, Some(949), "读取失败时绝不得推进文件轮询游标");
+
+    assert_eq!(
+        port.poll_changed_files_since(&mut cursor)
+            .expect("同序列下一拍重试应成功"),
+        Some(files)
+    );
+    assert_eq!(cursor, Some(950), "成功后游标推进到当前序列");
+    assert_eq!(
+        port.poll_changed_files_since(&mut cursor)
+            .expect("同序列再次轮询不得重复上报"),
+        None
+    );
 }
