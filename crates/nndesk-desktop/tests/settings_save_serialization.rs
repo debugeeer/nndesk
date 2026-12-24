@@ -1228,6 +1228,7 @@ async fn auto_apply_advertised_relay_never_commits_optimistic_autostart_to_rollb
     // 建立 rev = 1 的已确认基线：DefaultN0 且未启用自启。
     assert!(!is_real_gui_thread(), "基线建立必须在非 GUI 线程执行");
     let mut baseline = rt.cached_settings();
+    baseline.device_name = "P2-Autostart-Host".to_owned();
     baseline.relay_policy = RelayPolicy::DefaultN0;
     baseline.launch_on_startup = false;
     let baseline_revision = baseline.revision;
