@@ -23,6 +23,12 @@ mod app_edit_wait;
 use super::{DesktopUiBridge, await_off_gui, devices::resolve_device_for_action};
 use crate::{runtime::WindowCommand, session_bridge::is_real_gui_thread};
 
+/// 快速应用编辑在写入前准备的目标；新 mDNS 行必须先进入可取消边界才能持久化。
+enum PreparedAppTarget {
+    Existing(DeviceId),
+    PersistLocal(Box<Device>),
+}
+
 impl DesktopUiBridge {
     pub(super) fn login_account_impl(
         &self,
@@ -185,6 +191,39 @@ impl DesktopUiBridge {
             + 'static,
         Fut: Future<Output = Result<Device, nndesk_application::AppError>> + Send + 'static,
     {
+        self.persist_apps_with_timeout(device_id, Duration::from_secs(12), apply)
+    }
+
+    /// 以短超时驱动真实编辑路径的确定性回归测试，生产入口仍固定使用 12 秒预算。
+    #[doc(hidden)]
+    pub fn persist_apps_with_timeout_for_test<F, Fut>(
+        &self,
+        device_id: DeviceId,
+        timeout: Duration,
+        apply: F,
+    ) -> Result<Device, String>
+    where
+        F: FnOnce(Arc<nndesk_application::DeviceDirectoryService>, DeviceId) -> Fut
+            + Send
+            + 'static,
+        Fut: Future<Output = Result<Device, nndesk_application::AppError>> + Send + 'static,
+    {
+        self.persist_apps_with_timeout(device_id, timeout, apply)
+    }
+
+    /// 在锁等待、目标解析和身份复核之后才占用写入资格，确保首次 DB 写入前仍可取消。
+    fn persist_apps_with_timeout<F, Fut>(
+        &self,
+        device_id: DeviceId,
+        timeout: Duration,
+        apply: F,
+    ) -> Result<Device, String>
+    where
+        F: FnOnce(Arc<nndesk_application::DeviceDirectoryService>, DeviceId) -> Fut
+            + Send
+            + 'static,
+        Fut: Future<Output = Result<Device, nndesk_application::AppError>> + Send + 'static,
+    {
         if is_real_gui_thread() {
             return Err("内部安全拦截：禁止在 GPUI 主渲染线程同步等待网络或磁盘 I/O".into());
         }
@@ -196,32 +235,41 @@ impl DesktopUiBridge {
         let rt = Arc::clone(&self.runtime);
         let work = move |state: Arc<std::sync::atomic::AtomicU8>| async move {
             let _guard = rt.app_edit_lock.lock().await;
-            if !app_edit_wait::begin_edit(&state) {
-                return Err("等待后台异步操作响应超时".into());
-            }
             let _mutation_guards = rt.account_sync.lock_local_device_mutation().await;
-            let id = match discovered {
+            let target = match discovered {
+                Some(_) if expected_scope.is_some() => {
+                    let (visible, _, _) = resolve_device_for_action(&rt, device_id).await?;
+                    PreparedAppTarget::Existing(visible.id)
+                }
                 Some(device) => {
-                    if expected_scope.is_some() {
-                        let (visible, _, _) = resolve_device_for_action(&rt, device_id).await?;
-                        visible.id
-                    } else {
-                        rt.account_sync
-                            .ensure_device_mutation_context(None, expected_gen)?;
-                        let persisted_id = rt
-                            .directory
-                            .ensure_device_persisted(&device)
-                            .await
-                            .map_err(|err| err.to_string())?;
-                        let (visible, _, _) = resolve_device_for_action(&rt, persisted_id).await?;
-                        visible.id
-                    }
+                    rt.account_sync
+                        .ensure_device_mutation_context(None, expected_gen)?;
+                    PreparedAppTarget::PersistLocal(Box::new(device))
                 }
                 None => {
                     let (visible, _, _) = resolve_device_for_action(&rt, device_id).await?;
+                    PreparedAppTarget::Existing(visible.id)
+                }
+            };
+            rt.account_sync
+                .ensure_device_mutation_context(expected_scope.as_ref(), expected_gen)?;
+            // 新 mDNS 行在首次落盘前没有可解析的本地主键；其余目标此处已完成全部解析与校验。
+            if !app_edit_wait::begin_edit(&state) {
+                return Err("等待后台异步操作响应超时".into());
+            }
+            let id = match target {
+                PreparedAppTarget::Existing(id) => id,
+                PreparedAppTarget::PersistLocal(device) => {
+                    let persisted_id = rt
+                        .directory
+                        .ensure_device_persisted(device.as_ref())
+                        .await
+                        .map_err(|err| err.to_string())?;
+                    let (visible, _, _) = resolve_device_for_action(&rt, persisted_id).await?;
                     visible.id
                 }
             };
+            // 首次落盘后再次复核，避免持久化与业务 apply 之间发生会话切换。
             rt.account_sync
                 .ensure_device_mutation_context(expected_scope.as_ref(), expected_gen)?;
             let updated = apply(rt.directory.clone(), id)
@@ -246,7 +294,7 @@ impl DesktopUiBridge {
             }
             Ok(updated)
         };
-        app_edit_wait::wait_for_edit(&self.runtime.runtime_handle, Duration::from_secs(12), work)
+        app_edit_wait::wait_for_edit(&self.runtime.runtime_handle, timeout, work)
     }
 
     /// 旧界面继续使用基础描述符，底层仍优先请求增强目录。

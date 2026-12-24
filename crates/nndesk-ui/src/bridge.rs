@@ -38,13 +38,13 @@ mod types;
 pub use memory::InMemoryUiBridge;
 pub use session::{AudioDeviceItem, SessionCommandBridge, ViewerCursorSnapshot};
 pub use types::{
-    AccountSessionSnapshot, AssistAuthMode, ConsoleLinkDiagOutcome, DriverChoiceOption,
-    DriverReadiness, FsDirectoryListing, HardwareCodecMode, HardwareCodecSettingError,
-    HardwareCodecSource, HardwareCodecStatusSnapshot, HostServiceStatusSnapshot,
-    IncomingControllerSession, LocalNetProbeSnapshot, LocalNodeStatus, OfferedRemoteFilesSummary,
-    PeripheralDriverSnapshot, PortForwardRuleView, RegistrationMode, ServerProbeResult,
-    SessionLaunchRequest, SystemControlAck, TransferProgressItem, UiExtraPreferences,
-    VirtualAudioDriverSummary, VirtualDisplayDriverSummary,
+    AccountSessionSnapshot, AssistAuthMode, ConsoleLinkDiagOutcome, DeviceActionContext,
+    DriverChoiceOption, DriverReadiness, FsDirectoryListing, HardwareCodecMode,
+    HardwareCodecSettingError, HardwareCodecSource, HardwareCodecStatusSnapshot,
+    HostServiceStatusSnapshot, IncomingControllerSession, LocalNetProbeSnapshot, LocalNodeStatus,
+    OfferedRemoteFilesSummary, PeripheralDriverSnapshot, PortForwardRuleView, RegistrationMode,
+    ServerProbeResult, SessionLaunchRequest, SystemControlAck, TransferProgressItem,
+    UiExtraPreferences, VirtualAudioDriverSummary, VirtualDisplayDriverSummary,
 };
 
 /// 主控制台窗口业务动作桥接接口，由组合根注入真实 `application` 服务实现。
@@ -171,21 +171,31 @@ pub trait UiAppBridge: Send + Sync {
     fn open_session(&self, request: SessionLaunchRequest) -> Result<(), String>;
     /// 向离线设备发送 Wake-on-LAN 局域网唤醒魔术包。
     fn wake_device(&self, device_id: DeviceId) -> Result<(), String>;
-    /// 重命名指定设备并返回更新后的设备聚合。
-    fn rename_device(&self, device_id: DeviceId, new_name: String) -> Result<Device, String>;
+    /// 在弹窗打开时捕获的身份上下文约束下重命名指定设备并返回更新后的聚合。
+    fn rename_device(
+        &self,
+        device_id: DeviceId,
+        new_name: String,
+        context: DeviceActionContext,
+    ) -> Result<Device, String>;
     /// 切换设备收藏状态并返回更新后的设备聚合。
     fn toggle_favorite(&self, device_id: DeviceId) -> Result<Device, String>;
     /// 将「最近连接」中的票据或 `EndpointId` 加入或取消收藏设备簿。
     fn toggle_recent_target_favorite(&self, _target_input: &str) -> Result<Option<Device>, String> {
         Ok(None)
     }
-    /// 从设备簿移除指定设备。
-    fn remove_device(&self, device_id: DeviceId) -> Result<(), String>;
-    /// 配置或清除指定设备的局域网唤醒（WoL）参数，由桌面组合根按当前账号作用域解析目标。
+    /// 在原始身份上下文约束下从设备簿移除指定设备，禁止会话变化后回退本地同名主键。
+    fn remove_device(
+        &self,
+        device_id: DeviceId,
+        context: DeviceActionContext,
+    ) -> Result<(), String>;
+    /// 在原始身份上下文约束下配置或清除 WoL，由桌面组合根严格复核目标作用域。
     fn configure_device_wol(
         &self,
         _device_id: DeviceId,
         _wol: Option<WakeOnLanConfig>,
+        _context: DeviceActionContext,
     ) -> Result<Device, String> {
         Err("当前环境不支持配置 WoL".to_string())
     }

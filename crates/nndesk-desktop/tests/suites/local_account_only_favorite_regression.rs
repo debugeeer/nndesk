@@ -73,7 +73,11 @@ fn signed_out_recent_favorite_promotes_hidden_account_row_without_private_data_l
     );
     let bridge = desktop.ui_bridge();
     // 旧弹窗/直接调用即使持有隐藏行主键，也不得绕过可见本地投影读写该行。
-    let hidden_rename = bridge.rename_device(original_id, "Must-Not-Leak".to_string());
+    let hidden_rename = bridge.rename_device(
+        original_id,
+        "Must-Not-Leak".to_string(),
+        bridge.account_snapshot().device_action_context(),
+    );
     let hidden_favorite = bridge.toggle_favorite(original_id);
     let hidden_wol = bridge.configure_device_wol(
         original_id,
@@ -82,6 +86,7 @@ fn signed_out_recent_favorite_promotes_hidden_account_row_without_private_data_l
             broadcast_addr: "192.168.50.255".to_string(),
             port: 9,
         }),
+        bridge.account_snapshot().device_action_context(),
     );
     let hidden_preset = bridge.upsert_preset(
         original_id,
@@ -107,7 +112,10 @@ fn signed_out_recent_favorite_promotes_hidden_account_row_without_private_data_l
         },
     );
     let hidden_remove_app = bridge.remove_quick_app(original_id, original_apps[0].id);
-    let hidden_remove = bridge.remove_device(original_id);
+    let hidden_remove = bridge.remove_device(
+        original_id,
+        bridge.account_snapshot().device_action_context(),
+    );
     for result in [
         hidden_rename.map(|_| ()),
         hidden_favorite.map(|_| ()),

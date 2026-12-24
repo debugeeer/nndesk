@@ -298,25 +298,35 @@ fn in_memory_bridge_rename_and_remove_failures_keep_existing_device_data() {
 
     bridge.inject_rename_device_error(Some("服务端拒绝重命名".to_string()));
     let err = bridge
-        .rename_device(device.id, "新名称".to_string())
+        .rename_device(
+            device.id,
+            "新名称".to_string(),
+            bridge.account_snapshot().device_action_context(),
+        )
         .expect_err("injected rename failure");
     assert_eq!(err, "服务端拒绝重命名");
     assert_eq!(bridge.devices()[0].name, "办公主机");
 
     let renamed = bridge
-        .rename_device(device.id, "  新名称  ".to_string())
+        .rename_device(
+            device.id,
+            "  新名称  ".to_string(),
+            bridge.account_snapshot().device_action_context(),
+        )
         .expect("rename ok");
     assert_eq!(renamed.name, "新名称");
     assert_eq!(bridge.devices()[0].name, "新名称");
 
     bridge.inject_remove_device_error(Some("服务端删除失败".to_string()));
     let err = bridge
-        .remove_device(device.id)
+        .remove_device(device.id, bridge.account_snapshot().device_action_context())
         .expect_err("injected delete failure");
     assert_eq!(err, "服务端删除失败");
     assert_eq!(bridge.devices().len(), 1);
 
-    bridge.remove_device(device.id).expect("remove ok");
+    bridge
+        .remove_device(device.id, bridge.account_snapshot().device_action_context())
+        .expect("remove ok");
     assert!(bridge.devices().is_empty());
 }
 

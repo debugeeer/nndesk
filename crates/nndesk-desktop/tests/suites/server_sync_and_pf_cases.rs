@@ -141,7 +141,11 @@ fn account_http_sync_vault_restore_and_same_account_pinless_handshake() {
 
     // 5. 本地重命名触发服务端 PATCH 同步
     bridge_b
-        .rename_device(target_dev.id, "Studio-Node-A".to_owned())
+        .rename_device(
+            target_dev.id,
+            "Studio-Node-A".to_owned(),
+            bridge_b.account_snapshot().device_action_context(),
+        )
         .expect("rename synced device");
     let patch_deadline = Instant::now() + Duration::from_secs(3);
     loop {

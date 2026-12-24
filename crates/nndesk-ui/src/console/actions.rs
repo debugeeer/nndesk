@@ -197,6 +197,13 @@ impl MainConsoleView {
             ui_changed = true;
         }
         let next_account = self.bridge.account_snapshot();
+        let next_context = next_account.device_action_context();
+        if next_context != self.account_snapshot.device_action_context()
+            && self.invalidate_device_action_modal_for_session_change(&next_context, cx)
+        {
+            self.show_notice(NoticeKind::Error, "账号会话已变更，请重新打开设备操作", cx);
+            ui_changed = true;
+        }
         if next_account != self.account_snapshot {
             self.account_snapshot = next_account;
             ui_changed = true;

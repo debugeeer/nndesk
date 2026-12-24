@@ -5,9 +5,9 @@
 use chrono::Utc;
 use nndesk_application::ports::{storage::AppSettings, transport::RelayPolicy};
 use nndesk_domain::{
-    DEFAULT_TRANSFER_CHUNK_SIZE, Device, DeviceId, PortForwardDirection, PortMappingRule,
-    PortProtocol, QuickLaunchApp, QuickLaunchPreset, TransferDirection, TransferId, TransferState,
-    TransferTask, TransferTaskSpec, TransportPathKind,
+    AccountScope, DEFAULT_TRANSFER_CHUNK_SIZE, Device, DeviceId, PortForwardDirection,
+    PortMappingRule, PortProtocol, QuickLaunchApp, QuickLaunchPreset, TransferDirection,
+    TransferId, TransferState, TransferTask, TransferTaskSpec, TransportPathKind,
 };
 use uuid::Uuid;
 
@@ -36,6 +36,8 @@ pub(super) fn login_account(
         return Err("请输入用户名与密码".to_owned());
     }
     let advertised_relay_url = Some(server.trim_end_matches('/').to_owned());
+    let session_generation = state.account.session_generation.wrapping_add(1);
+    let account_scope = Some(AccountScope::new(server, format!("u-{user}")));
     let snap = AccountSessionSnapshot {
         signed_in: true,
         username: Some(user.to_owned()),
@@ -45,6 +47,8 @@ pub(super) fn login_account(
         advertised_relay_url,
         relay_quic_port: Some(7842),
         local_host_unbound: false,
+        session_generation,
+        account_scope,
     };
     state.account = snap.clone();
     state.ui_prefs.server_url = server.to_owned();
@@ -54,8 +58,10 @@ pub(super) fn login_account(
 /// 退出内存态账号会话并恢复未登录状态。
 pub(super) fn logout_account(state: &mut InMemoryBridgeState) {
     let server_url = state.ui_prefs.server_url.clone();
+    let session_generation = state.account.session_generation.wrapping_add(1);
     state.account = AccountSessionSnapshot {
         server_url,
+        session_generation,
         ..AccountSessionSnapshot::default()
     };
 }

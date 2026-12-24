@@ -221,9 +221,10 @@ async fn host_info_heals_placeholder_device_name_and_incoming_controller_kick_cl
     assert_eq!(healed.name, "STUDIO-RENDER-NODE");
 
     let ui_bridge = viewer_rt.ui_bridge();
+    let rename_context = ui_bridge.account_snapshot().device_action_context();
     let bridge_rename = Arc::clone(&ui_bridge);
     tokio::task::spawn_blocking(move || {
-        bridge_rename.rename_device(saved_dev_id, "我的渲染机备注".to_owned())
+        bridge_rename.rename_device(saved_dev_id, "我的渲染机备注".to_owned(), rename_context)
     })
     .await
     .expect("join rename")

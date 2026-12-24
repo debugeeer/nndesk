@@ -425,8 +425,8 @@ impl AccountSyncManager {
             }
             self.ensure_device_mutation_context(Some(&scope), expected_gen)
                 .map_err(|_| "账号会话已切换，重绑定已取消".to_string())?;
-            self.set_local_host_unbound_if_generation(expected_gen, false)?;
-            self.register_local_and_sync_with_rebind_for_scope(false, &scope, expected_gen)
+            // 系统服务已经确认 H 重绑定；桌面端必须等 fresh list 对账后再原子清解绑。
+            self.register_local_and_sync_after_external_rebind_for_scope(&scope, expected_gen)
                 .await?;
             self.ensure_device_mutation_context(Some(&scope), expected_gen)
                 .map_err(|_| "账号会话已切换，重绑定已取消".to_string())?;

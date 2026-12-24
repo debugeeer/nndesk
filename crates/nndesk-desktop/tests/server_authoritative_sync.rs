@@ -38,6 +38,8 @@ use uuid::Uuid;
 mod account_identity_and_trust_regressions;
 #[path = "suites/local_account_only_favorite_regression.rs"]
 mod local_account_only_favorite_regression;
+#[path = "suites/login_and_device_action_regressions.rs"]
+mod login_and_device_action_regressions;
 #[path = "suites/queued_account_mutation_regressions.rs"]
 mod queued_account_mutation_regressions;
 
@@ -57,6 +59,7 @@ struct SyncMockState {
     devices_override: Option<Vec<Value>>,
     fail_list: bool,
     fail_me: bool,
+    user_id_override: Option<String>,
     me_requests: usize,
     register_name_override: Option<String>,
     list_gate: Option<(tokio::sync::oneshot::Sender<()>, Arc<tokio::sync::Notify>)>,
@@ -172,6 +175,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<Mutex<SyncMockState>>) {
     let _ = stream.shutdown().await;
 }
 
+/// 解析测试账号与设备请求，支持定向注入身份和网络故障。
 fn route(
     method: &str,
     path: &str,
@@ -205,7 +209,10 @@ fn route(
             guard.users.insert(username.clone(), password);
             let token = format!("tok-{}", Uuid::new_v4());
             guard.tokens.insert(token.clone(), username.clone());
-            let user_id = format!("u-{username}");
+            let user_id = guard
+                .user_id_override
+                .clone()
+                .unwrap_or_else(|| format!("u-{username}"));
             (
                 if method.ends_with("register") {
                     "201 Created"
@@ -449,7 +456,11 @@ fn server_first_mutations_pullback_prune_malformed_and_logout() {
     assert_eq!(remote.wol.as_ref().map(|w| w.port), Some(7));
 
     bridge
-        .rename_device(remote.id, "Studio".to_owned())
+        .rename_device(
+            remote.id,
+            "Studio".to_owned(),
+            bridge.account_snapshot().device_action_context(),
+        )
         .expect("server-first rename");
     let last_patch = server
         .lock()
@@ -546,7 +557,11 @@ fn server_first_mutations_pullback_prune_malformed_and_logout() {
         .unwrap()
         .name;
     let err = bridge
-        .rename_device(remote.id, "Should-Fail".to_owned())
+        .rename_device(
+            remote.id,
+            "Should-Fail".to_owned(),
+            bridge.account_snapshot().device_action_context(),
+        )
         .expect_err("failed patch must error");
     assert!(err.contains("模拟补丁失败"), "err={err}");
     assert_eq!(
@@ -1372,7 +1387,11 @@ fn device_actions_use_account_projection_when_signed_in() {
         WakeOnLanConfig::new(MacAddress::parse("AA:BB:CC:DD:EE:FF").expect("account mac"));
     account_wol.port = 7;
     let configured = bridge
-        .configure_device_wol(device_id, Some(account_wol))
+        .configure_device_wol(
+            device_id,
+            Some(account_wol),
+            bridge.account_snapshot().device_action_context(),
+        )
         .expect("configure account wol");
     assert_eq!(configured.wol.as_ref().map(|w| w.port), Some(7));
     {

@@ -18,10 +18,10 @@ use nndesk_domain::{
 use uuid::Uuid;
 
 use super::{
-    AccountSessionSnapshot, AssistAuthMode, DriverChoiceOption, DriverReadiness,
-    FsDirectoryListing, IncomingControllerSession, InstalledAppDescriptor, LocalNodeStatus,
-    PeripheralDriverSnapshot, PortForwardRuleView, ServerProbeResult, SessionLaunchRequest,
-    TransferProgressItem, UiAppBridge, UiExtraPreferences,
+    AccountSessionSnapshot, AssistAuthMode, DeviceActionContext, DriverChoiceOption,
+    DriverReadiness, FsDirectoryListing, IncomingControllerSession, InstalledAppDescriptor,
+    LocalNodeStatus, PeripheralDriverSnapshot, PortForwardRuleView, ServerProbeResult,
+    SessionLaunchRequest, TransferProgressItem, UiAppBridge, UiExtraPreferences,
 };
 
 #[path = "bridge_memory_ext.rs"]
@@ -33,6 +33,18 @@ pub(super) use helpers::InMemoryBridgeState;
 /// 内存态主控制台桥接实现，支持断言剪贴板、会话发起及设置乐观锁错误路径。
 pub struct InMemoryUiBridge {
     pub(super) state: Mutex<InMemoryBridgeState>,
+}
+
+/// 让内存桥与真实后端共享同一上下文拒绝语义，避免测试桩接受过期弹窗操作。
+fn ensure_device_action_context(
+    state: &InMemoryBridgeState,
+    expected: &DeviceActionContext,
+) -> Result<(), String> {
+    if state.account.device_action_context() == *expected {
+        Ok(())
+    } else {
+        Err("账号会话已变更，请重新打开设备操作".to_string())
+    }
 }
 
 impl UiAppBridge for InMemoryUiBridge {
@@ -156,8 +168,14 @@ impl UiAppBridge for InMemoryUiBridge {
         })
     }
 
-    fn rename_device(&self, device_id: DeviceId, new_name: String) -> Result<Device, String> {
+    fn rename_device(
+        &self,
+        device_id: DeviceId,
+        new_name: String,
+        context: DeviceActionContext,
+    ) -> Result<Device, String> {
         self.with_mut(|guard| {
+            ensure_device_action_context(guard, &context)?;
             if let Some(err) = guard.fail_next_rename_device.take() {
                 return Err(err);
             }
@@ -173,8 +191,13 @@ impl UiAppBridge for InMemoryUiBridge {
         self.with_mut(|g| ext::toggle_recent_target_favorite(g, target_input))
     }
 
-    fn remove_device(&self, device_id: DeviceId) -> Result<(), String> {
+    fn remove_device(
+        &self,
+        device_id: DeviceId,
+        context: DeviceActionContext,
+    ) -> Result<(), String> {
         self.with_mut(|guard| {
+            ensure_device_action_context(guard, &context)?;
             if let Some(err) = guard.fail_next_remove_device.take() {
                 return Err(err);
             }
@@ -191,8 +214,10 @@ impl UiAppBridge for InMemoryUiBridge {
         &self,
         device_id: DeviceId,
         wol: Option<WakeOnLanConfig>,
+        context: DeviceActionContext,
     ) -> Result<Device, String> {
         self.with_mut(|guard| {
+            ensure_device_action_context(guard, &context)?;
             guard.configure_wol_calls = guard.configure_wol_calls.saturating_add(1);
             if let Some(err) = guard.fail_next_configure_wol.take() {
                 return Err(err);

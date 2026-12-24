@@ -58,7 +58,8 @@ impl MainConsoleView {
             state.set_value(port, window, cx);
         });
         self.wol_error = None;
-        self.active_modal = Some(ConsoleModal::ConfigureWol { device_id });
+        let context = self.account_snapshot.device_action_context();
+        self.active_modal = Some(ConsoleModal::ConfigureWol { device_id, context });
         let input_focus = self.wol_mac_input.read(cx).focus_handle(cx);
         self.begin_modal_focus(&input_focus, window, cx);
         cx.notify();
@@ -131,20 +132,29 @@ impl MainConsoleView {
         saving: bool,
         cx: &mut Context<Self>,
     ) {
+        let context = match self.active_modal.as_ref() {
+            Some(ConsoleModal::ConfigureWol {
+                device_id: id,
+                context,
+            }) if *id == device_id => context.clone(),
+            _ => return,
+        };
         self.wol_busy = true;
         self.wol_error = None;
         cx.notify();
         let bridge = Arc::clone(&self.bridge);
+        let submit_context = context.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { bridge.configure_device_wol(device_id, wol) })
+                .spawn(async move { bridge.configure_device_wol(device_id, wol, submit_context) })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.wol_busy = false;
                 let same_modal = matches!(
                     view.active_modal.as_ref(),
-                    Some(ConsoleModal::ConfigureWol { device_id: id }) if *id == device_id
+                    Some(ConsoleModal::ConfigureWol { device_id: id, context: current })
+                        if *id == device_id && current == &context
                 );
                 match result {
                     Ok(updated) => {

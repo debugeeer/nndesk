@@ -8,6 +8,8 @@ mod control_ipc_kick_sessions;
 mod control_ipc_wire;
 #[path = "suites/host_cloud_account_regressions.rs"]
 mod host_cloud_account_regressions;
+#[path = "suites/host_rebind_fresh_list_regression.rs"]
+mod host_rebind_fresh_list_regression;
 
 use std::{
     sync::{Arc, LazyLock},

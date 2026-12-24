@@ -6,14 +6,19 @@ use nndesk_application::ports::{storage::DeviceRepository, transport::LanDiscove
 use nndesk_domain::{Device, DeviceDiscoverySource, DeviceStatus};
 use uuid::Uuid;
 
-use super::AccountSyncManager;
+use super::{AccountIdentityState, AccountSyncManager};
 
 impl AccountSyncManager {
-    /// 读取当前账号（已登录且有账号范围）或本地来源的可操作设备投影；
+    /// 按身份三态读取可操作设备投影；身份待确认时返回空列表，绝不回退本地或旧账号来源。
     /// 账号态仅以 mDNS 补全匹配端点的在线与直连地址，不改写服务端名称/收藏/WoL，也不注入无关局域网节点。
     pub(crate) async fn load_actionable_devices(&self) -> Result<Vec<Device>, String> {
         let runtime = self.runtime_weak.get().and_then(std::sync::Weak::upgrade);
-        if let Some(scope) = self.active_account_scope() {
+        let scope = match self.account_identity_state() {
+            AccountIdentityState::Confirmed { scope, .. } => Some(scope),
+            AccountIdentityState::SignedOut { .. } => None,
+            AccountIdentityState::PendingIdentity { .. } => return Ok(Vec::new()),
+        };
+        if let Some(scope) = scope {
             let mut devices = self
                 .device_repo
                 .list_account_devices(&scope)

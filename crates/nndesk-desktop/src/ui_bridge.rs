@@ -41,10 +41,10 @@ use nndesk_domain::{
     QuickLaunchApp, QuickLaunchPreset, RegistrationError, SessionId, TransferId,
 };
 use nndesk_ui::{
-    AccountSessionSnapshot, ConsoleLinkDiagOutcome, FsDirectoryListing, HostServiceStatusSnapshot,
-    IncomingControllerSession, LocalNetProbeSnapshot, LocalNodeStatus, PeripheralDriverSnapshot,
-    PortForwardRuleView, ServerProbeResult, SessionLaunchRequest, TransferProgressItem,
-    UiAppBridge, UiExtraPreferences, UpdateStatusSnapshot,
+    AccountSessionSnapshot, ConsoleLinkDiagOutcome, DeviceActionContext, FsDirectoryListing,
+    HostServiceStatusSnapshot, IncomingControllerSession, LocalNetProbeSnapshot, LocalNodeStatus,
+    PeripheralDriverSnapshot, PortForwardRuleView, ServerProbeResult, SessionLaunchRequest,
+    TransferProgressItem, UiAppBridge, UiExtraPreferences, UpdateStatusSnapshot,
 };
 pub use ports::build_service_config_patch_for_ui_preferences;
 pub(crate) use service::{await_off_gui, is_isolated_runtime, schedule_self_relaunch_and_quit};
@@ -157,8 +157,13 @@ impl UiAppBridge for DesktopUiBridge {
         self.wake_device_impl(device_id)
     }
 
-    fn rename_device(&self, device_id: DeviceId, new_name: String) -> Result<Device, String> {
-        self.rename_device_impl(device_id, new_name)
+    fn rename_device(
+        &self,
+        device_id: DeviceId,
+        new_name: String,
+        context: DeviceActionContext,
+    ) -> Result<Device, String> {
+        self.rename_device_impl(device_id, new_name, context)
     }
 
     fn toggle_favorite(&self, device_id: DeviceId) -> Result<Device, String> {
@@ -169,16 +174,21 @@ impl UiAppBridge for DesktopUiBridge {
         self.toggle_recent_target_favorite_impl(target_input)
     }
 
-    fn remove_device(&self, device_id: DeviceId) -> Result<(), String> {
-        self.remove_device_impl(device_id)
+    fn remove_device(
+        &self,
+        device_id: DeviceId,
+        context: DeviceActionContext,
+    ) -> Result<(), String> {
+        self.remove_device_impl(device_id, context)
     }
 
     fn configure_device_wol(
         &self,
         device_id: DeviceId,
         wol: Option<nndesk_domain::WakeOnLanConfig>,
+        context: DeviceActionContext,
     ) -> Result<Device, String> {
-        self.configure_device_wol_impl(device_id, wol)
+        self.configure_device_wol_impl(device_id, wol, context)
     }
 
     fn upsert_preset(

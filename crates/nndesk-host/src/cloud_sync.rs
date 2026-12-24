@@ -673,6 +673,8 @@ impl HostCloudSyncManager {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
 
+        // 仅记录本次注册确认；动态信任要等注册后的权威清单提交后才恢复。
+        let mut rebind_confirmed = false;
         if force_rebind || !local_unbound {
             let reg_req = RegisterDeviceRequest {
                 endpoint_id: local_id.as_str().to_owned(),
@@ -708,7 +710,7 @@ impl HostCloudSyncManager {
                         return Ok((0, expected_gen));
                     }
                     if force_rebind {
-                        self.set_local_host_unbound_if_generation(expected_gen, false)?;
+                        rebind_confirmed = true;
                     }
                     self.apply_pulled_host_name_if_generation(&view.name, expected_gen);
                 }
@@ -750,7 +752,12 @@ impl HostCloudSyncManager {
                 return Err(err);
             }
         };
-        if !self.update_cloud_endpoints_if_generation(expected_gen, &list) {
+        let endpoints_updated = if rebind_confirmed {
+            self.update_cloud_endpoints_after_rebind_if_generation(expected_gen, &list)
+        } else {
+            self.update_cloud_endpoints_if_generation(expected_gen, &list)
+        };
+        if !endpoints_updated {
             if force_rebind {
                 return Err("账号会话已切换，操作已取消".to_owned());
             }
@@ -1037,6 +1044,25 @@ impl HostCloudSyncManager {
         expected_gen: u64,
         cloud: &ServerDevicesListResponse,
     ) -> bool {
+        self.update_cloud_endpoints_inner(expected_gen, cloud, false)
+    }
+
+    /// 重绑定 fresh list 专用入口，端点更新与清解绑必须在同一状态锁内原子完成。
+    fn update_cloud_endpoints_after_rebind_if_generation(
+        &self,
+        expected_gen: u64,
+        cloud: &ServerDevicesListResponse,
+    ) -> bool {
+        self.update_cloud_endpoints_inner(expected_gen, cloud, true)
+    }
+
+    /// 根据调用路径决定是否清解绑，普通心跳和列表刷新绝不能意外恢复重绑定信任。
+    fn update_cloud_endpoints_inner(
+        &self,
+        expected_gen: u64,
+        cloud: &ServerDevicesListResponse,
+        clear_local_host_unbound: bool,
+    ) -> bool {
         {
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if self.session_generation.load(Ordering::SeqCst) != expected_gen
@@ -1090,6 +1116,9 @@ impl HostCloudSyncManager {
             }
             guard.synced_endpoints = synced_eps;
             guard.controller_endpoints = controller_eps;
+            if clear_local_host_unbound {
+                guard.local_host_unbound = false;
+            }
             guard.last_synced_instant = Some(Instant::now());
         }
         if let Some(name) = pulled_host_name {

@@ -7,8 +7,8 @@
 
 use nndesk_application::{LinkDiagReport, PeerNetEnvSnapshot, RemoteFsEntry, SystemControlKind};
 use nndesk_domain::{
-    AccessMode, DeviceId, DeviceOs, EndpointIdentity, PortMappingRule, SessionId, StreamProfile,
-    TransferTask, TransportPathKind,
+    AccessMode, AccountScope, DeviceId, DeviceOs, EndpointIdentity, PortMappingRule, SessionId,
+    StreamProfile, TransferTask, TransportPathKind,
 };
 
 /// 发起远程桌面连接时的目标描述（支持已保存设备、mDNS 局域网节点或协助票据/EndpointId）。
@@ -83,6 +83,14 @@ pub struct PortForwardRuleView {
     pub active_local_addr: Option<String>,
 }
 
+/// 设备操作弹窗打开时捕获的只读身份上下文，提交时原样回传以拒绝跨会话误操作。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DeviceActionContext {
+    pub session_generation: u64,
+    pub account_scope: Option<AccountScope>,
+    pub signed_in: bool,
+}
+
 /// 自建服务器账号登录态与设备同步快照（供组合根接入 `nndesk-server` HTTP 客户端）。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AccountSessionSnapshot {
@@ -95,6 +103,9 @@ pub struct AccountSessionSnapshot {
     pub relay_quic_port: Option<u16>,
     /// 当前本机主机是否已被账号解绑，供 UI 直接展示「重新绑定本机」入口。
     pub local_host_unbound: bool,
+    /// 会话代次与账号范围仅供设备操作上下文比对，不参与账号页文案渲染。
+    pub session_generation: u64,
+    pub account_scope: Option<AccountScope>,
 }
 
 impl Default for AccountSessionSnapshot {
@@ -109,6 +120,19 @@ impl Default for AccountSessionSnapshot {
             advertised_relay_url: None,
             relay_quic_port: None,
             local_host_unbound: false,
+            session_generation: 0,
+            account_scope: None,
+        }
+    }
+}
+
+impl AccountSessionSnapshot {
+    /// 派生设备操作上下文，避免弹窗自行拼接可能撕裂的登录态、Scope 与代次。
+    pub fn device_action_context(&self) -> DeviceActionContext {
+        DeviceActionContext {
+            session_generation: self.session_generation,
+            account_scope: self.account_scope.clone(),
+            signed_in: self.signed_in,
         }
     }
 }

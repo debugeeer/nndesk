@@ -22,8 +22,8 @@ use super::{
 };
 use crate::{
     server_client::{
-        HeartbeatDeviceRequest, RegisterDeviceRequest, ServerDeviceView, ServerDevicesListResponse,
-        ServerHealthResponse, device_os_to_api, is_controller_device_view,
+        HeartbeatDeviceRequest, RegisterDeviceRequest, ServerHealthResponse, device_os_to_api,
+        is_controller_device_view,
     },
     shared_peer::{current_device_os, resolve_effective_device_name},
 };
@@ -91,7 +91,7 @@ impl AccountSyncManager {
         &self,
         force_rebind: bool,
     ) -> Result<usize, String> {
-        self.register_local_and_sync_with_rebind_inner(force_rebind, None)
+        self.register_local_and_sync_with_rebind_inner(force_rebind, None, false)
             .await
     }
 
@@ -105,6 +105,21 @@ impl AccountSyncManager {
         self.register_local_and_sync_with_rebind_inner(
             force_rebind,
             Some((expected_scope.clone(), expected_gen)),
+            false,
+        )
+        .await
+    }
+
+    /// 系统服务已确认外部重绑定后仅拉取新清单；清解绑必须与本次 fresh list 对账原子提交。
+    pub(super) async fn register_local_and_sync_after_external_rebind_for_scope(
+        &self,
+        expected_scope: &AccountScope,
+        expected_gen: u64,
+    ) -> Result<usize, String> {
+        self.register_local_and_sync_with_rebind_inner(
+            false,
+            Some((expected_scope.clone(), expected_gen)),
+            true,
         )
         .await
     }
@@ -114,8 +129,11 @@ impl AccountSyncManager {
         &self,
         force_rebind: bool,
         expected_context: Option<(AccountScope, u64)>,
+        external_rebind_confirmed: bool,
     ) -> Result<usize, String> {
         let _sync_guard = self.lock_sync().await;
+        // 只有本次注册成功或系统服务已确认重绑定，才允许 fresh list 对账时清解绑。
+        let mut rebind_confirmed = external_rebind_confirmed;
         let (sess, scope, expected_gen, local_unbound) =
             if let Some((expected_scope, generation)) = expected_context {
                 let (sess, scope, generation) = self
@@ -160,16 +178,16 @@ impl AccountSyncManager {
 
         // P1-A：初始登录与显式重新绑定必须先探测设备列表可读且令牌有效，再执行可能清除服务端解绑墓碑
         // 的 `rebind` 注册；列表失败时立即返回，绝不先清墓碑或改写本地 `settings.toml`。
-        let pre_rebind_resp = if force_rebind {
+        if force_rebind {
             if !self.ensure_register_context(&scope, expected_gen, force_rebind)? {
                 return Ok(0);
             }
-            let resp = match self
+            match self
                 .api
                 .list_devices_full(&sess.server_url, &sess.token)
                 .await
             {
-                Ok(resp) => resp,
+                Ok(_) => {}
                 Err(err) => {
                     if err.contains("unauthorized") {
                         drop(_sync_guard);
@@ -177,19 +195,15 @@ impl AccountSyncManager {
                     }
                     return Err(err);
                 }
-            };
+            }
             if !self.ensure_register_context(&scope, expected_gen, force_rebind)? {
                 debug!("账号设备探测响应到达时登录会话已切换，已丢弃旧代次结果");
                 return Ok(0);
             }
-            Some(resp)
-        } else {
-            None
-        };
+        }
 
         let delegated = self.service_host.is_some();
         let mut deferred_host_name: Option<(EndpointIdentity, String)> = None;
-        let mut registered_view: Option<ServerDeviceView> = None;
         let local_id = self.endpoint.local_endpoint_id();
         let local_addr = self.endpoint.local_peer_address().ok();
         let direct_addrs = local_addr
@@ -256,12 +270,12 @@ impl AccountSyncManager {
                         return Ok(0);
                     }
                     if force_rebind {
-                        self.set_local_host_unbound_if_generation(expected_gen, false)?;
+                        // 注册成功只确认服务端接受重绑；旧内存清单仍不得在此恢复动态信任。
+                        rebind_confirmed = true;
                     }
                     if !delegated {
                         deferred_host_name = Some((view_endpoint, view.name.clone()));
                     }
-                    registered_view = Some(view);
                 }
                 Err(err) if is_device_unbound_error(&err) => {
                     self.set_local_host_unbound_if_generation(expected_gen, true)?;
@@ -282,6 +296,7 @@ impl AccountSyncManager {
         if !self.ensure_register_context(&scope, expected_gen, force_rebind)? {
             return Ok(0);
         }
+        // 注册后的列表必须是本次注册之后的 fresh response；失败不得回退注册前清单恢复信任。
         let cloud_resp = match self
             .api
             .list_devices_full(&sess.server_url, &sess.token)
@@ -292,22 +307,17 @@ impl AccountSyncManager {
                 if err.contains("unauthorized") {
                     drop(_sync_guard);
                     let _ = self.clear_local_session_if_generation(expected_gen).await;
-                    return Err(err);
                 }
-                if force_rebind && let Some(mut fallback) = pre_rebind_resp {
-                    if let Some(view) = registered_view {
-                        upsert_registered_device_view(&mut fallback, view);
-                    }
-                    warn!(
-                        "注册后设备列表拉取暂时失败，使用注册前已校验清单与本次注册结果继续对账：{err}"
-                    );
-                    fallback
-                } else {
-                    return Err(err);
-                }
+                return Err(err);
             }
         };
-        if !self.merge_cloud_devices(expected_gen, &cloud_resp).await? {
+        let merged = if rebind_confirmed {
+            self.merge_cloud_devices_after_rebind(expected_gen, &cloud_resp)
+                .await?
+        } else {
+            self.merge_cloud_devices(expected_gen, &cloud_resp).await?
+        };
+        if !merged {
             debug!("账号设备清单响应属于已过期会话代次，已丢弃");
             if force_rebind {
                 return Err("账号会话已切换，重绑定未确认".to_string());
@@ -702,16 +712,29 @@ impl AccountSyncManager {
             return Err(err);
         }
 
-        // 仅在 Vault 与会话内存提交成功后执行初始注册/设备同步；失败时完整回滚本次提交。
-        match self.register_local_and_sync_with_rebind(true).await {
+        // 首次强制注册必须绑定本次安装的 Scope/代次；缺少身份时不得降级为无上下文注册。
+        let scope = match scope {
+            Some(scope) => scope,
+            None => {
+                self.rollback_failed_login(installed_gen, &scope).await;
+                return Err("登录响应缺少有效用户标识，无法确认账号设备归属".to_string());
+            }
+        };
+        let rollback_scope = Some(scope.clone());
+        match self
+            .register_local_and_sync_with_rebind_for_scope(true, &scope, installed_gen)
+            .await
+        {
             Ok(_) => {
                 if self.session_generation.load(Ordering::SeqCst) != installed_gen {
-                    self.rollback_failed_login(installed_gen, &scope).await;
+                    self.rollback_failed_login(installed_gen, &rollback_scope)
+                        .await;
                     return Err(stale_error());
                 }
             }
             Err(err) => {
-                self.rollback_failed_login(installed_gen, &scope).await;
+                self.rollback_failed_login(installed_gen, &rollback_scope)
+                    .await;
                 return Err(err);
             }
         }
@@ -936,30 +959,6 @@ impl AccountSyncManager {
             }
             RelayPolicy::Disabled | RelayPolicy::Custom(_) => {}
         }
-    }
-}
-
-/// 将本次注册响应合并进已探测清单：同端点记录以注册响应更新，缺失则追加；
-/// 主控端同时补入控制端白名单，避免注册后清单临时不可用时丢失刚注册节点。
-fn upsert_registered_device_view(response: &mut ServerDevicesListResponse, view: ServerDeviceView) {
-    let endpoint_id = view.endpoint_id.clone();
-    let is_controller = is_controller_device_view(&view);
-    if let Some(existing) = response
-        .devices
-        .iter_mut()
-        .find(|item| item.endpoint_id == endpoint_id)
-    {
-        *existing = view;
-    } else {
-        response.devices.push(view);
-    }
-    if is_controller
-        && !response
-            .controller_endpoint_ids
-            .iter()
-            .any(|id| id == &endpoint_id)
-    {
-        response.controller_endpoint_ids.push(endpoint_id);
     }
 }
 

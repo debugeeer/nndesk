@@ -189,10 +189,12 @@ pub(crate) fn render_device_context_menu(
                                 cx,
                             );
                         } else {
+                            let context = view.account_snapshot.device_action_context();
                             view.open_confirm_modal(
                                 ConsoleModal::ConfirmDeleteDevice {
                                     device_id,
                                     device_name: device_name.clone(),
+                                    context,
                                 },
                                 window,
                                 cx,

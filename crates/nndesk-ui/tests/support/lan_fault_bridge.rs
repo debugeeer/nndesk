@@ -10,7 +10,8 @@ use nndesk_application::{
 };
 use nndesk_domain::{Device, DeviceId, QuickLaunchPreset, TransferId};
 use nndesk_ui::{
-    InMemoryUiBridge, LocalNodeStatus, SessionLaunchRequest, TransferProgressItem, UiAppBridge,
+    DeviceActionContext, InMemoryUiBridge, LocalNodeStatus, SessionLaunchRequest,
+    TransferProgressItem, UiAppBridge,
 };
 
 pub(crate) const INJECTED_OPEN_SESSION_ERROR: &str = "注入的 LAN 会话启动失败";
@@ -100,9 +101,14 @@ impl UiAppBridge for OpenSessionFaultBridge {
         self.inner.wake_device(device_id)
     }
 
-    /// 转发设备重命名。
-    fn rename_device(&self, device_id: DeviceId, new_name: String) -> Result<Device, String> {
-        self.inner.rename_device(device_id, new_name)
+    /// 转发设备重命名及打开时上下文。
+    fn rename_device(
+        &self,
+        device_id: DeviceId,
+        new_name: String,
+        context: DeviceActionContext,
+    ) -> Result<Device, String> {
+        self.inner.rename_device(device_id, new_name, context)
     }
 
     /// 转发设备收藏切换。
@@ -110,9 +116,13 @@ impl UiAppBridge for OpenSessionFaultBridge {
         self.inner.toggle_favorite(device_id)
     }
 
-    /// 转发设备移除。
-    fn remove_device(&self, device_id: DeviceId) -> Result<(), String> {
-        self.inner.remove_device(device_id)
+    /// 转发设备移除及打开时上下文。
+    fn remove_device(
+        &self,
+        device_id: DeviceId,
+        context: DeviceActionContext,
+    ) -> Result<(), String> {
+        self.inner.remove_device(device_id, context)
     }
 
     /// 转发快速启动预设保存。

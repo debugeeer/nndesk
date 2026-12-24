@@ -100,19 +100,41 @@ fn legacy_offline_identity_recovers_on_sync_and_never_falls_back_to_local_writes
         1
     );
 
+    // PendingIdentity 期间读取侧也必须空投影，不能泄漏本地行或旧设备缓存。
+    assert!(
+        desktop.cached_devices().is_empty(),
+        "身份待确认不得保留旧设备缓存"
+    );
     let bridge = desktop.ui_bridge();
+    assert!(
+        bridge.devices().is_empty(),
+        "身份待确认不得回退展示本地设备"
+    );
+    assert!(
+        desktop.cached_devices().is_empty(),
+        "PendingIdentity 的桥接读取不得重新填充本地缓存"
+    );
     let wol = WakeOnLanConfig {
         mac_address: MacAddress::parse("11:22:33:44:55:66").expect("mac"),
         broadcast_addr: "192.168.50.255".to_string(),
         port: 9,
     };
     // 身份待确认期间所有写入入口都必须明确失败，而不是把会话误判为未登录。
-    let rename_result = bridge.rename_device(local_id, "Must-Not-Persist".to_string());
+    let rename_result = bridge.rename_device(
+        local_id,
+        "Must-Not-Persist".to_string(),
+        bridge.account_snapshot().device_action_context(),
+    );
     let favorite_result = bridge.toggle_favorite(local_id);
-    let wol_result = bridge.configure_device_wol(local_id, Some(wol));
+    let wol_result = bridge.configure_device_wol(
+        local_id,
+        Some(wol),
+        bridge.account_snapshot().device_action_context(),
+    );
     let recent_result = bridge.toggle_recent_target_favorite(local_ep.as_str());
     let host_rename_result = bridge.rename_local_device("Must-Not-Persist-Host".to_string());
-    let remove_result = bridge.remove_device(local_id);
+    let remove_result =
+        bridge.remove_device(local_id, bridge.account_snapshot().device_action_context());
     let pending_row = rt_handle
         .block_on(desktop.device_repo.get_device(local_id))
         .expect("read pending local row");
@@ -164,7 +186,11 @@ fn legacy_offline_identity_recovers_on_sync_and_never_falls_back_to_local_writes
         .clone();
 
     bridge
-        .rename_device(remote.id, "Recovered-Server-First".to_string())
+        .rename_device(
+            remote.id,
+            "Recovered-Server-First".to_string(),
+            bridge.account_snapshot().device_action_context(),
+        )
         .expect("server-first mutation after recovery");
     let patch = server
         .lock()
@@ -298,4 +324,107 @@ fn device_unbound_immediately_revokes_dynamic_trust_but_preserves_static_trust()
     assert!(!revoked_after_rebind, "重绑也不得覆盖显式撤销");
     assert!(revoked_marker_preserved, "显式撤销记录本身必须保留");
     assert!(!unbound_after_rebind);
+}
+
+/// 重绑定注册成功但 fresh list 尚未返回时，旧清单中的对端不得提前恢复动态信任。
+#[test]
+fn rebind_restores_dynamic_trust_only_after_fresh_list_reconciles() {
+    let rt_handle = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (url, server, task) = rt_handle.block_on(spawn_sync_mock());
+    let removed_ep = EndpointIdentity::parse("b".repeat(64)).expect("removed remote ep");
+    insert_host(&server, &removed_ep, "Removed-During-Rebind");
+    let dir = TempDir::new().expect("dir");
+    let layout = DataDirLayout::from_root(dir.path()).expect("layout");
+    let desktop = rt_handle
+        .block_on(DesktopRuntime::start(
+            rt_handle.handle().clone(),
+            layout,
+            true,
+        ))
+        .expect("desktop");
+    let bridge = desktop.ui_bridge();
+    bridge
+        .register_account(&url, "alice", "pass-123", None)
+        .expect("register");
+    let has_trust = |endpoint: &EndpointIdentity| {
+        desktop
+            .host_orchestrator
+            .access_policy()
+            .trusted_peers
+            .iter()
+            .any(|record| &record.peer_endpoint == endpoint && !record.revoked)
+    };
+    assert!(has_trust(&removed_ep), "旧清单初始应包含动态信任");
+
+    server
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .unbound_register = true;
+    bridge
+        .sync_account_devices()
+        .expect("mark local host unbound");
+    assert!(desktop.account_sync.local_host_unbound());
+    assert!(!has_trust(&removed_ep), "409 解绑必须立即撤销动态信任");
+    server
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .unbound_register = false;
+
+    // 第一道门控暂停注册前探测；安装第二道门控后放行，精确暂停注册后的 fresh list。
+    let (pre_entered_tx, pre_entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let pre_release = Arc::new(tokio::sync::Notify::new());
+    server.lock().unwrap_or_else(|p| p.into_inner()).list_gate =
+        Some((pre_entered_tx, Arc::clone(&pre_release)));
+    let bridge_rebind = Arc::clone(&bridge);
+    let rebind_handle = std::thread::spawn(move || bridge_rebind.rebind_local_host());
+    rt_handle.block_on(async {
+        tokio::time::timeout(Duration::from_secs(4), pre_entered_rx)
+            .await
+            .expect("wait pre-rebind list gate")
+            .expect("pre-rebind list signal");
+    });
+    let (post_entered_tx, post_entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let post_release = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut guard = server.lock().unwrap_or_else(|p| p.into_inner());
+        guard.list_gate = Some((post_entered_tx, Arc::clone(&post_release)));
+        guard.devices.remove(removed_ep.as_str());
+    }
+    pre_release.notify_one();
+    rt_handle.block_on(async {
+        tokio::time::timeout(Duration::from_secs(4), post_entered_rx)
+            .await
+            .expect("wait post-rebind fresh list gate")
+            .expect("post-rebind list signal");
+    });
+
+    // 注册已经成功、后续列表仍挂起：此时只能保持 Unbound，绝不能发布旧清单信任。
+    let unbound_while_list_pending = desktop.account_sync.local_host_unbound();
+    let trust_while_list_pending = has_trust(&removed_ep);
+    post_release.notify_one();
+    let rebind_result = rebind_handle.join().expect("rebind thread join");
+    let unbound_after_rebind = desktop.account_sync.local_host_unbound();
+    let trust_after_rebind = has_trust(&removed_ep);
+    rt_handle
+        .block_on(desktop.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(3))))
+        .expect("shutdown");
+    task.abort();
+
+    rebind_result.expect("fresh list reconciliation should complete rebind");
+    assert!(
+        unbound_while_list_pending,
+        "注册成功但 fresh list 未对账前必须保持 Unbound"
+    );
+    assert!(
+        !trust_while_list_pending,
+        "旧清单中的已移除对端不得在列表挂起期间恢复动态信任"
+    );
+    assert!(!unbound_after_rebind, "fresh list 对账后才允许清解绑");
+    assert!(
+        !trust_after_rebind,
+        "权威新清单已移除的对端不得恢复动态信任"
+    );
 }

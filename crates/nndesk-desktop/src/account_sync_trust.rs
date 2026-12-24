@@ -212,6 +212,27 @@ impl AccountSyncManager {
         expected_gen: u64,
         cloud: &ServerDevicesListResponse,
     ) -> Result<bool, String> {
+        self.merge_cloud_devices_inner(expected_gen, cloud, false)
+            .await
+    }
+
+    /// 重绑定后的 fresh list 专用提交入口，避免注册成功与权威对账之间提前恢复旧动态信任。
+    pub(super) async fn merge_cloud_devices_after_rebind(
+        &self,
+        expected_gen: u64,
+        cloud: &ServerDevicesListResponse,
+    ) -> Result<bool, String> {
+        self.merge_cloud_devices_inner(expected_gen, cloud, true)
+            .await
+    }
+
+    /// 在同一状态锁内提交端点快照，并仅在明确的重绑定 fresh list 路径上清除解绑标记。
+    async fn merge_cloud_devices_inner(
+        &self,
+        expected_gen: u64,
+        cloud: &ServerDevicesListResponse,
+        clear_local_host_unbound: bool,
+    ) -> Result<bool, String> {
         if !self.session_generation_matches(expected_gen) {
             return Ok(false);
         }
@@ -247,6 +268,9 @@ impl AccountSyncManager {
             guard.peer_hints = prepared.peer_hints;
             guard.synced_endpoints = prepared.synced_endpoints;
             guard.controller_endpoints = prepared.controller_endpoints;
+            if clear_local_host_unbound {
+                guard.local_host_unbound = false;
+            }
             guard.more_devices = prepared.more_devices;
             guard.last_sync_count = prepared.remote_count;
             guard.last_synced_at = Some(Local::now().format("%H:%M:%S").to_string());

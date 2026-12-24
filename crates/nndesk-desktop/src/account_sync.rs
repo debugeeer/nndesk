@@ -479,9 +479,14 @@ impl AccountSyncManager {
                         .or(sess.relay_quic_port)
                         .or(guard.discovered_relay.relay_quic_port),
                     local_host_unbound,
+                    session_generation: self.session_generation.load(Ordering::SeqCst),
+                    account_scope: account_scope_from_session(sess),
                 }
             }
-            None => AccountSessionSnapshot::default(),
+            None => AccountSessionSnapshot {
+                session_generation: self.session_generation.load(Ordering::SeqCst),
+                ..AccountSessionSnapshot::default()
+            },
         }
     }
 

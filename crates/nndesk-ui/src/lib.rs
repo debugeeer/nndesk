@@ -27,15 +27,15 @@ pub use app_window::{
 };
 pub use bridge::{
     AccountSessionSnapshot, AssistAuthMode, AudioDeviceItem, ConsoleLinkDiagOutcome,
-    CursorShapeUpdate, DisplayModeDescriptor, DriverChoiceOption, DriverReadiness,
-    FsDirectoryListing, HardwareCodecMode, HardwareCodecStatusSnapshot, HostPlatformCapabilities,
-    HostServiceStatusSnapshot, InMemoryUiBridge, IncomingControllerSession, InstalledAppDescriptor,
-    LocalNetProbeSnapshot, LocalNodeStatus, MacKeyMapping, MacModifierTarget,
-    OfferedRemoteFilesSummary, PeripheralDriverSnapshot, PortForwardRuleView, RegistrationError,
-    RegistrationErrorKind, RegistrationMode, RemoteFsEntry, RemoteFsEntryKind, ServerProbeResult,
-    SessionCommandBridge, SessionLaunchRequest, SystemControlAck, SystemControlKind,
-    TransferProgressItem, UiAppBridge, UiExtraPreferences, UpdatePhase, UpdateStatusSnapshot,
-    VirtualAudioDriverSummary, VirtualDisplayDriverSummary,
+    CursorShapeUpdate, DeviceActionContext, DisplayModeDescriptor, DriverChoiceOption,
+    DriverReadiness, FsDirectoryListing, HardwareCodecMode, HardwareCodecStatusSnapshot,
+    HostPlatformCapabilities, HostServiceStatusSnapshot, InMemoryUiBridge,
+    IncomingControllerSession, InstalledAppDescriptor, LocalNetProbeSnapshot, LocalNodeStatus,
+    MacKeyMapping, MacModifierTarget, OfferedRemoteFilesSummary, PeripheralDriverSnapshot,
+    PortForwardRuleView, RegistrationError, RegistrationErrorKind, RegistrationMode, RemoteFsEntry,
+    RemoteFsEntryKind, ServerProbeResult, SessionCommandBridge, SessionLaunchRequest,
+    SystemControlAck, SystemControlKind, TransferProgressItem, UiAppBridge, UiExtraPreferences,
+    UpdatePhase, UpdateStatusSnapshot, VirtualAudioDriverSummary, VirtualDisplayDriverSummary,
 };
 pub use console::controlled_view::format_duration_hms;
 pub use console::{

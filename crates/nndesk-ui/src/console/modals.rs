@@ -24,6 +24,7 @@ use nndesk_application::RemotePowerAction;
 use nndesk_domain::{DeviceId, DeviceOs};
 
 use crate::{
+    DeviceActionContext,
     console::{
         MainConsoleView, NoticeKind, port_forward_drawer, quick_apps_manage, quick_apps_picker,
         quick_assist_lan_connect, wol_modal,
@@ -37,17 +38,20 @@ pub(crate) enum ConsoleModal {
     /// 设备重命名输入框（自动聚焦，回车保存、Esc 取消）。
     RenameDevice {
         device_id: DeviceId,
+        context: DeviceActionContext,
     },
     /// 本机对外显示名称修改弹层（同步更新设置、被控编排器、云端注册与 mDNS）。
     RenameLocalDevice,
     /// 目标设备局域网唤醒（WoL）参数配置弹层：保存或清除 MAC/广播/端口。
     ConfigureWol {
         device_id: DeviceId,
+        context: DeviceActionContext,
     },
     /// 删除设备二次确认弹层。
     ConfirmDeleteDevice {
         device_id: DeviceId,
         device_name: String,
+        context: DeviceActionContext,
     },
     /// 重启/关机等危险电源指令二次确认弹层。
     ConfirmPowerAction {
@@ -277,12 +281,19 @@ impl MainConsoleView {
     pub fn console_modal_focus_policies() -> Vec<ConsoleModalFocusPolicy> {
         let device_id = DeviceId::new();
         [
-            ConsoleModal::RenameDevice { device_id },
+            ConsoleModal::RenameDevice {
+                device_id,
+                context: DeviceActionContext::default(),
+            },
             ConsoleModal::RenameLocalDevice,
-            ConsoleModal::ConfigureWol { device_id },
+            ConsoleModal::ConfigureWol {
+                device_id,
+                context: DeviceActionContext::default(),
+            },
             ConsoleModal::ConfirmDeleteDevice {
                 device_id,
                 device_name: "测试设备".to_owned(),
+                context: DeviceActionContext::default(),
             },
             ConsoleModal::ConfirmPowerAction {
                 device_id,
@@ -337,7 +348,8 @@ impl MainConsoleView {
             state.select_all(window, cx);
         });
         self.rename_error = None;
-        self.active_modal = Some(ConsoleModal::RenameDevice { device_id });
+        let context = self.account_snapshot.device_action_context();
+        self.active_modal = Some(ConsoleModal::RenameDevice { device_id, context });
         let input_focus = self.rename_device_input.read(cx).focus_handle(cx);
         self.begin_modal_focus(&input_focus, window, cx);
         cx.notify();
@@ -348,6 +360,13 @@ impl MainConsoleView {
         if self.rename_busy {
             return;
         }
+        let context = match self.active_modal.as_ref() {
+            Some(ConsoleModal::RenameDevice {
+                device_id: id,
+                context,
+            }) if *id == device_id => context.clone(),
+            _ => return,
+        };
         let next_name = self.rename_device_input.read(cx).value().trim().to_owned();
         if next_name.is_empty() {
             self.rename_error = Some("设备名称不能为空".to_owned());
@@ -358,16 +377,18 @@ impl MainConsoleView {
         self.rename_error = None;
         cx.notify();
         let bridge = Arc::clone(&self.bridge);
+        let submit_context = context.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { bridge.rename_device(device_id, next_name) })
+                .spawn(async move { bridge.rename_device(device_id, next_name, submit_context) })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.rename_busy = false;
                 let same_modal = matches!(
                     view.active_modal.as_ref(),
-                    Some(ConsoleModal::RenameDevice { device_id: id }) if *id == device_id
+                    Some(ConsoleModal::RenameDevice { device_id: id, context: current })
+                        if *id == device_id && current == &context
                 );
                 match result {
                     Ok(updated) => {
@@ -393,6 +414,31 @@ impl MainConsoleView {
             });
         })
         .detach();
+    }
+
+    /// 会话变化时强制关闭旧设备操作弹窗；即使提交在途也必须失效，迟到回执再按上下文隔离。
+    pub(crate) fn invalidate_device_action_modal_for_session_change(
+        &mut self,
+        next_context: &DeviceActionContext,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let should_close = matches!(
+            self.active_modal.as_ref(),
+            Some(
+                ConsoleModal::RenameDevice { context, .. }
+                    | ConsoleModal::ConfigureWol { context, .. }
+                    | ConsoleModal::ConfirmDeleteDevice { context, .. }
+            ) if context != next_context
+        );
+        if !should_close {
+            return false;
+        }
+        self.active_modal = None;
+        self.rename_error = None;
+        self.wol_error = None;
+        self.pending_root_focus = true;
+        cx.notify();
+        true
     }
 
     /// 关闭当前模态确认或输入弹层、清理临时错误文案并将键盘焦点交还控制台根节点。
@@ -525,7 +571,7 @@ pub fn render_console_modal(
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
     let card: AnyElement = match modal {
-        ConsoleModal::RenameDevice { device_id } => {
+        ConsoleModal::RenameDevice { device_id, .. } => {
             let target_id = *device_id;
             let error_note = view.rename_error.clone();
             let busy = view.rename_busy;
@@ -661,16 +707,22 @@ pub fn render_console_modal(
         ConsoleModal::ConfirmDeleteDevice {
             device_id,
             device_name,
+            context,
         } => {
             let target_id = *device_id;
             let display_name = device_name.clone();
             let delete_busy = view.delete_busy;
+            let confirmation_copy = if context.signed_in && context.account_scope.is_some() {
+                "删除后将从当前账号的所有设备列表移除，如需恢复请在目标电脑上重新绑定。"
+            } else {
+                "删除后将从本机移除，并同时删除关联的预设与快速应用，此操作不可恢复。"
+            };
             render_confirm_modal(
                 theme,
                 px(384.0),
                 theme.danger,
                 "删除设备",
-                "删除后将从当前账号的所有设备列表移除，如需恢复请在目标电脑上重新绑定。",
+                confirmation_copy,
                 "modal-del-close",
                 "modal-del-cancel",
                 "modal-del-confirm",
@@ -693,21 +745,33 @@ pub fn render_console_modal(
                         );
                         return;
                     }
+                    let context = match view.active_modal.as_ref() {
+                        Some(ConsoleModal::ConfirmDeleteDevice {
+                            device_id: id,
+                            context,
+                            ..
+                        }) if *id == target_id => context.clone(),
+                        _ => return,
+                    };
                     view.delete_busy = true;
                     cx.notify();
                     let bridge = Arc::clone(&view.bridge);
                     let notice_name = display_name.clone();
+                    let submit_context = context.clone();
                     cx.spawn(async move |this, cx| {
                         let result = cx
                             .background_executor()
-                            .spawn(async move { bridge.remove_device(target_id) })
+                            .spawn(async move { bridge.remove_device(target_id, submit_context) })
                             .await;
                         let _ = this.update(cx, |view, cx| {
                             view.delete_busy = false;
                             let same_modal = matches!(
                                 view.active_modal.as_ref(),
-                                Some(ConsoleModal::ConfirmDeleteDevice { device_id, .. })
-                                    if *device_id == target_id
+                                Some(ConsoleModal::ConfirmDeleteDevice {
+                                    device_id,
+                                    context: current,
+                                    ..
+                                }) if *device_id == target_id && current == &context
                             );
                             match result {
                                 Ok(()) => {
@@ -816,7 +880,7 @@ pub fn render_console_modal(
             theme,
             cx,
         ),
-        ConsoleModal::ConfigureWol { device_id } => {
+        ConsoleModal::ConfigureWol { device_id, .. } => {
             wol_modal::render_wol_modal_card(view, *device_id, theme, window, cx)
         }
         ConsoleModal::QuickAppManager { device_id } => {

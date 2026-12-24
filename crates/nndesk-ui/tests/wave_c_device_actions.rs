@@ -17,6 +17,9 @@ use nndesk_domain::{
 };
 use nndesk_ui::{InMemoryUiBridge, MainConsoleView, UiAppBridge};
 
+#[path = "suites/device_action_session_regressions.rs"]
+mod device_action_session_regressions;
+
 /// 构造单台离线远端设备夹具。
 fn make_device(name: &str, endpoint: &str) -> Device {
     let peer = EndpointIdentity::parse(endpoint).expect("valid remote endpoint");
@@ -454,12 +457,15 @@ fn async_wake_device_surfaces_backend_error_instead_of_fake_success(
     .unwrap();
 }
 
-/// 删除设备确认文案明确说明账号设备列表持久解绑与目标机重新绑定语义。
+/// 删除确认文案必须区分账号设备可重新绑定与本地设备级联删除语义。
 #[test]
 fn delete_confirmation_copy_states_durable_unbinding_semantics() {
     let modals = include_str!("../src/console/modals.rs");
     assert!(
         modals.contains("删除后将从当前账号的所有设备列表移除，如需恢复请在目标电脑上重新绑定。")
+    );
+    assert!(
+        modals.contains("删除后将从本机移除，并同时删除关联的预设与快速应用，此操作不可恢复。")
     );
     assert!(!modals.contains("需通过协助票据或局域网重新发现连接"));
     let account = include_str!("../src/console/account_view.rs");

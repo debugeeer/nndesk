@@ -512,7 +512,7 @@ impl MainConsoleView {
                     && !crate::is_ime_composing(input, window, cx)
                 {
                     match view.active_modal {
-                        Some(modals::ConsoleModal::RenameDevice { device_id }) => {
+                        Some(modals::ConsoleModal::RenameDevice { device_id, .. }) => {
                             view.submit_rename_device(device_id, cx);
                         }
                         Some(modals::ConsoleModal::RenameLocalDevice) => {

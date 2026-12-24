@@ -19,7 +19,7 @@ use nndesk_domain::{
     AccessMode, AccountScope, Device, DeviceId, LocalDeviceProvenance, QuickLaunchPreset,
     WakeOnLanConfig,
 };
-use nndesk_ui::LocalNodeStatus;
+use nndesk_ui::{DeviceActionContext, LocalNodeStatus};
 use tracing::warn;
 
 use super::{DesktopUiBridge, await_off_gui};
@@ -28,32 +28,55 @@ use crate::{
     session_bridge::is_real_gui_thread,
 };
 
+/// 只在调用方给定的账号或本地投影中解析设备，绝不按当前会话二次改投同主键目标。
+async fn resolve_device_in_scope(
+    rt: &Arc<DesktopRuntime>,
+    device_id: DeviceId,
+    scope: Option<&AccountScope>,
+) -> Result<Device, String> {
+    if let Some(scope) = scope {
+        rt.device_repo
+            .get_account_device(scope, device_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "未找到目标设备".to_string())
+    } else {
+        // 本地操作同样只认可见本地投影；旧弹窗或直接传入的隐藏账号行主键不得成为写入入口。
+        rt.device_repo
+            .list_local_devices()
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|device| device.id == device_id)
+            .ok_or_else(|| "未找到目标设备".to_string())
+    }
+}
+
 /// 在操作入口一次性捕获身份三态、Scope 与代次，再按该快照解析目标，绝不回退隐藏账号行。
 pub(super) async fn resolve_device_for_action(
     rt: &Arc<DesktopRuntime>,
     device_id: DeviceId,
 ) -> Result<(Device, Option<AccountScope>, u64), String> {
     let (scope, generation) = rt.account_sync.device_mutation_context()?;
-    if let Some(scope) = &scope {
-        let device = rt
-            .device_repo
-            .get_account_device(scope, device_id)
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "未找到目标设备".to_string())?;
-        Ok((device, Some(scope.clone()), generation))
-    } else {
-        // 本地操作同样只认可见本地投影；旧弹窗或直接传入的隐藏账号行主键不得成为写入入口。
-        let device = rt
-            .device_repo
-            .list_local_devices()
-            .await
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .find(|device| device.id == device_id)
-            .ok_or_else(|| "未找到目标设备".to_string())?;
-        Ok((device, None, generation))
+    let device = resolve_device_in_scope(rt, device_id, scope.as_ref()).await?;
+    Ok((device, scope, generation))
+}
+
+/// 按弹窗打开时的完整上下文解析目标；写锁内再次调用可拒绝已经失效的会话。
+async fn resolve_device_for_action_with_context(
+    rt: &Arc<DesktopRuntime>,
+    device_id: DeviceId,
+    expected: &DeviceActionContext,
+) -> Result<(Device, Option<AccountScope>, u64), String> {
+    let (current_scope, generation) = rt.account_sync.device_mutation_context()?;
+    if generation != expected.session_generation
+        || current_scope.as_ref() != expected.account_scope.as_ref()
+        || expected.signed_in != current_scope.is_some()
+    {
+        return Err("账号会话已切换，请重新打开设备操作".to_string());
     }
+    let device = resolve_device_in_scope(rt, device_id, expected.account_scope.as_ref()).await?;
+    Ok((device, expected.account_scope.clone(), generation))
 }
 
 impl DesktopUiBridge {
@@ -333,6 +356,7 @@ impl DesktopUiBridge {
         &self,
         device_id: DeviceId,
         new_name: String,
+        context: DeviceActionContext,
     ) -> Result<Device, String> {
         if is_real_gui_thread() {
             return Err("设备重命名需在后台执行器中运行，请稍后重试".to_owned());
@@ -342,7 +366,8 @@ impl DesktopUiBridge {
             &self.runtime.runtime_handle,
             Duration::from_secs(8),
             async move {
-                let (device, scope, generation) = resolve_device_for_action(&rt, device_id).await?;
+                let (device, scope, generation) =
+                    resolve_device_for_action_with_context(&rt, device_id, &context).await?;
                 let endpoint = device.endpoint_id.clone();
                 let updated = if let Some(scope) = scope {
                     rt.account_sync
@@ -350,9 +375,12 @@ impl DesktopUiBridge {
                         .await?
                 } else {
                     let _guards = rt.account_sync.lock_local_device_mutation().await;
-                    let (current, _, _) = resolve_device_for_action(&rt, device_id).await?;
-                    rt.account_sync
-                        .ensure_device_mutation_context(None, generation)?;
+                    let (current, _, _) =
+                        resolve_device_for_action_with_context(&rt, device_id, &context).await?;
+                    rt.account_sync.ensure_device_mutation_context(
+                        context.account_scope.as_ref(),
+                        context.session_generation,
+                    )?;
                     let updated = rt
                         .directory
                         .rename_device(current.id, new_name)
@@ -414,7 +442,11 @@ impl DesktopUiBridge {
     }
 
     /// 删除设备：账号设备只按账号投影解析并等待服务端 DELETE；本地设备直接删本地记录。
-    pub(super) fn remove_device_impl(&self, device_id: DeviceId) -> Result<(), String> {
+    pub(super) fn remove_device_impl(
+        &self,
+        device_id: DeviceId,
+        context: DeviceActionContext,
+    ) -> Result<(), String> {
         if is_real_gui_thread() {
             return Err("删除设备需在后台执行器中运行，请稍后重试".to_owned());
         }
@@ -423,16 +455,20 @@ impl DesktopUiBridge {
             &self.runtime.runtime_handle,
             Duration::from_secs(8),
             async move {
-                let (device, scope, generation) = resolve_device_for_action(&rt, device_id).await?;
+                let (device, scope, generation) =
+                    resolve_device_for_action_with_context(&rt, device_id, &context).await?;
                 if let Some(scope) = scope {
                     rt.account_sync
                         .delete_synced_device_for_scope(&device.endpoint_id, &scope, generation)
                         .await?;
                 } else {
                     let _guards = rt.account_sync.lock_local_device_mutation().await;
-                    let (current, _, _) = resolve_device_for_action(&rt, device_id).await?;
-                    rt.account_sync
-                        .ensure_device_mutation_context(None, generation)?;
+                    let (current, _, _) =
+                        resolve_device_for_action_with_context(&rt, device_id, &context).await?;
+                    rt.account_sync.ensure_device_mutation_context(
+                        context.account_scope.as_ref(),
+                        context.session_generation,
+                    )?;
                     rt.directory
                         .delete_device(current.id)
                         .await
@@ -450,6 +486,7 @@ impl DesktopUiBridge {
         &self,
         device_id: DeviceId,
         wol: Option<WakeOnLanConfig>,
+        context: DeviceActionContext,
     ) -> Result<Device, String> {
         if is_real_gui_thread() {
             return Err("配置设备 WoL 需在后台执行器中运行，请稍后重试".to_owned());
@@ -459,7 +496,8 @@ impl DesktopUiBridge {
             &self.runtime.runtime_handle,
             Duration::from_secs(8),
             async move {
-                let (device, scope, generation) = resolve_device_for_action(&rt, device_id).await?;
+                let (device, scope, generation) =
+                    resolve_device_for_action_with_context(&rt, device_id, &context).await?;
                 let updated = if let Some(scope) = scope {
                     rt.account_sync
                         .configure_synced_device_wol_for_scope(
@@ -471,9 +509,12 @@ impl DesktopUiBridge {
                         .await?
                 } else {
                     let _guards = rt.account_sync.lock_local_device_mutation().await;
-                    let (current, _, _) = resolve_device_for_action(&rt, device_id).await?;
-                    rt.account_sync
-                        .ensure_device_mutation_context(None, generation)?;
+                    let (current, _, _) =
+                        resolve_device_for_action_with_context(&rt, device_id, &context).await?;
+                    rt.account_sync.ensure_device_mutation_context(
+                        context.account_scope.as_ref(),
+                        context.session_generation,
+                    )?;
                     let updated = rt
                         .directory
                         .configure_wol(current.id, wol)
