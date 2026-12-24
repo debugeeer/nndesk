@@ -24,6 +24,7 @@ pub(super) struct ServerRequestError {
     pub(super) message: String,
     pub(super) registration_kind: Option<RegistrationErrorKind>,
     pub(super) retry_after_secs: Option<u64>,
+    pub code: Option<String>,
 }
 
 impl ServerRequestError {
@@ -33,6 +34,21 @@ impl ServerRequestError {
             message,
             registration_kind: None,
             retry_after_secs: None,
+            code: None,
+        }
+    }
+
+    /// 将结构化设备解绑码稳定追加到仍返回字符串的旧 API 错误出口。
+    pub(super) fn formatted_message(&self) -> String {
+        if self
+            .code
+            .as_deref()
+            .is_some_and(|code| code.eq_ignore_ascii_case("device_unbound"))
+            && !self.message.contains("[device_unbound]")
+        {
+            format!("{} [device_unbound]", self.message)
+        } else {
+            self.message.clone()
         }
     }
 }
@@ -40,21 +56,25 @@ impl ServerRequestError {
 /// 解析统一错误信封，保留注册稳定分类与重试时间；旧版非 JSON 403 仅在边界做一次兼容识别。
 pub(super) fn parse_server_error(status: StatusCode, body: &[u8]) -> ServerRequestError {
     if let Ok(env) = serde_json::from_slice::<ApiErrorEnvelope>(body) {
-        let kind = classify_registration_error(&env.error.code, &env.error.message, status);
-        let message = if kind.is_some() {
+        let code = env.error.code;
+        let kind = classify_registration_error(&code, &env.error.message, status);
+        let message = if code.eq_ignore_ascii_case("device_unbound") {
+            format!("{} [device_unbound]", env.error.message)
+        } else if kind.is_some() {
             env.error.message
         } else if let Some(retry) = env.error.retry_after_secs {
             format!(
                 "{}（错误码：{}，请 {} 秒后重试）",
-                env.error.message, env.error.code, retry
+                env.error.message, code, retry
             )
         } else {
-            format!("{}（{}）", env.error.message, env.error.code)
+            format!("{}（{}）", env.error.message, code)
         };
         return ServerRequestError {
             message,
             registration_kind: kind,
             retry_after_secs: env.error.retry_after_secs,
+            code: Some(code),
         };
     }
     let raw = String::from_utf8_lossy(body);
@@ -69,7 +89,13 @@ pub(super) fn parse_server_error(status: StatusCode, body: &[u8]) -> ServerReque
         },
         registration_kind: kind,
         retry_after_secs: None,
+        code: None,
     }
+}
+
+/// 判断字符串错误是否携带稳定的设备未绑定错误码标记。
+pub fn is_device_unbound_error(err: &str) -> bool {
+    err.contains("[device_unbound]")
 }
 
 /// 识别结构化注册错误码；自然语言中文仅用于无错误码的旧版 403 兼容，不向 UI 层泄漏字符串匹配。

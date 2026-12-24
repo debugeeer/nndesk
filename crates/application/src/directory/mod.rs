@@ -3,5 +3,7 @@
 //! @author kongweiguang
 
 pub mod device_service;
+pub mod more_projection;
 
 pub use device_service::{DeviceDirectoryService, ShareTicket};
+pub use more_projection::build_more_device_info_items;

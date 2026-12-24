@@ -101,22 +101,93 @@ pub(super) fn migrate_schema(conn: &mut Connection, path: &Path) -> Result<(), I
         let backup = initial != 0 && path != Path::new(":memory:");
         migrate(conn, backup.then_some(path))?;
     }
+    if read_schema_version(conn)? < 4 {
+        migrate_v4(conn)?;
+    }
     validate_schema_tables(conn)?;
-    conn.prepare("SELECT last_app_tab FROM devices")
+    conn.prepare("SELECT last_app_tab, local_provenance FROM devices")
         .map_err(migration_error)?;
     conn.prepare("SELECT launch_mode,app_id FROM device_quick_apps")
         .map_err(migration_error)?;
     Ok(())
 }
 
+/// 在写锁与单个事务内将 v3 设备簿升级为账号隔离结构，重复启动可安全续跑。
+fn migrate_v4(conn: &mut Connection) -> Result<(), InfraError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(migration_error)?;
+    if read_schema_version(&tx)? >= 4 {
+        return Ok(());
+    }
+    if !has_column(&tx, "devices", "local_provenance")? {
+        tx.execute_batch(
+            "ALTER TABLE devices ADD COLUMN local_provenance TEXT NOT NULL DEFAULT 'legacy_unknown'",
+        )
+        .map_err(migration_error)?;
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS account_devices (
+            server_url TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            endpoint_id TEXT NOT NULL,
+            device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            os TEXT NOT NULL,
+            favorite INTEGER NOT NULL DEFAULT 0 CHECK (favorite IN (0, 1)),
+            wol_mac TEXT,
+            wol_broadcast_addr TEXT,
+            wol_port INTEGER,
+            relay_url TEXT,
+            direct_addrs_json TEXT NOT NULL DEFAULT '[]',
+            last_seen_at TEXT,
+            online INTEGER NOT NULL DEFAULT 0 CHECK (online IN (0, 1)),
+            synced_at TEXT NOT NULL,
+            PRIMARY KEY (server_url, user_id, endpoint_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_account_devices_scope
+            ON account_devices(server_url, user_id);",
+    )
+    .map_err(migration_error)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO schema_migrations(version, description, applied_at)
+         VALUES (4, 'account-scoped server-authoritative device state', ?1)",
+        [Utc::now().to_rfc3339()],
+    )
+    .map_err(migration_error)?;
+    tx.pragma_update(None, "user_version", 4)
+        .map_err(migration_error)?;
+    tx.commit().map_err(migration_error)
+}
+
+/// 探测迁移列是否已存在，兼容崩溃后由旧工具手动完成部分 DDL 的数据库。
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, InfraError> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(migration_error)?;
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(migration_error)?;
+    for existing in columns {
+        if existing.map_err(migration_error)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// 备份与主库均需具备完整的核心表，避免用损坏的快照冒充可恢复数据。
 fn validate_schema_tables(conn: &Connection) -> Result<(), InfraError> {
-    for table in [
+    let mut tables = vec![
         "schema_migrations",
         "devices",
         "quick_launch_presets",
         "device_quick_apps",
-    ] {
+    ];
+    if read_schema_version(conn)? >= 4 {
+        tables.push("account_devices");
+    }
+    for table in tables {
         if !conn.table_exists(None, table).map_err(migration_error)? {
             return Err(InfraError::database(
                 "核验数据表结构",

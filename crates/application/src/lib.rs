@@ -19,7 +19,7 @@ pub use cursor::{
     CommittedCursorPresentation, ConfirmedCursorPresentationIdentity, HostCursorCoordinator,
     ViewerCursorCoordinator, ViewerDecisionContext,
 };
-pub use directory::{DeviceDirectoryService, ShareTicket};
+pub use directory::{DeviceDirectoryService, ShareTicket, build_more_device_info_items};
 pub use error::{
     AppError, format_host_media_start_failure, is_graphics_capture_unsupported_reason,
     is_windows_access_denied_reason, strip_redundant_media_error_prefix,

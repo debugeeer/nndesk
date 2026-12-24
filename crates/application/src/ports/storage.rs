@@ -2,9 +2,10 @@
 //!
 //! @author kongweiguang
 
+use chrono::{DateTime, Utc};
 use nndesk_domain::{
-    AccessPolicy, Device, DeviceId, DeviceOs, EndpointIdentity, QuickAppLaunchMode, QuickLaunchApp,
-    StreamProfile,
+    AccessPolicy, AccountHostSnapshot, AccountScope, Device, DeviceId, DeviceOs, EndpointIdentity,
+    LocalDeviceProvenance, QuickAppLaunchMode, QuickLaunchApp, StreamProfile,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -214,6 +215,70 @@ pub trait DeviceRepository: Send + Sync {
         _tab: QuickAppLaunchMode,
     ) -> Result<Device, AppError> {
         Err(AppError::InvalidState("仓储不支持记忆应用页签".into()))
+    }
+
+    /// 同一账号范围内以服务端状态原子对账主机并清理已解绑条目。
+    async fn reconcile_account_hosts(
+        &self,
+        _scope: &AccountScope,
+        _hosts: &[AccountHostSnapshot],
+        _now: DateTime<Utc>,
+    ) -> Result<Vec<Device>, AppError> {
+        Err(AppError::InvalidState("仓储不支持账号设备对账".into()))
+    }
+
+    /// 仅列出指定服务器与用户关联的账号主机，旧仓储无法可靠推断归属时明确报错。
+    async fn list_account_devices(&self, _scope: &AccountScope) -> Result<Vec<Device>, AppError> {
+        Err(AppError::InvalidState("仓储不支持按账号列出设备".into()))
+    }
+
+    /// 只列出本机来源设备，避免账号解绑后遗留条目重新进入本地设备目录。
+    async fn list_local_devices(&self) -> Result<Vec<Device>, AppError> {
+        Err(AppError::InvalidState(
+            "仓储不支持按来源列出本地设备".into(),
+        ))
+    }
+
+    /// 清理一个账号范围的关联行并保留设备簿中的本地资料。
+    async fn clear_account_scope(&self, _scope: &AccountScope) -> Result<(), AppError> {
+        Err(AppError::InvalidState("仓储不支持清理账号设备范围".into()))
+    }
+
+    /// 增量更新一台账号主机，并保留设备主键与本地快速启动资料。
+    async fn upsert_single_account_host(
+        &self,
+        _scope: &AccountScope,
+        _host: &AccountHostSnapshot,
+        _now: DateTime<Utc>,
+    ) -> Result<Device, AppError> {
+        Err(AppError::InvalidState("仓储不支持增量同步账号主机".into()))
+    }
+
+    /// 移除一条账号关联而不删除设备簿本地资料。
+    async fn remove_single_account_host(
+        &self,
+        _scope: &AccountScope,
+        _endpoint_id: &EndpointIdentity,
+    ) -> Result<bool, AppError> {
+        Err(AppError::InvalidState("仓储不支持移除账号主机关联".into()))
+    }
+
+    /// 更新设备来源标记，供账号绑定与显式本地保存区分生命周期。
+    async fn set_device_provenance(
+        &self,
+        _id: DeviceId,
+        _provenance: LocalDeviceProvenance,
+    ) -> Result<(), AppError> {
+        Err(AppError::InvalidState("仓储不支持更新设备来源".into()))
+    }
+
+    /// 查询指定节点是否仍属于账号范围，用于解绑与同步状态核对。
+    async fn is_device_in_account_scope(
+        &self,
+        _scope: &AccountScope,
+        _endpoint_id: &EndpointIdentity,
+    ) -> Result<bool, AppError> {
+        Err(AppError::InvalidState("仓储不支持核对账号设备归属".into()))
     }
 
     /// 按主键删除设备；不存在时返回 `Ok(false)`。

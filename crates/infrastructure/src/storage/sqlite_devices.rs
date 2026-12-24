@@ -12,8 +12,8 @@ use std::{
 };
 
 use chrono::Utc;
-use nndesk_application::{AppError, ports::storage::DeviceRepository};
-use nndesk_domain::{Device, DeviceId, EndpointIdentity, QuickAppLaunchMode, QuickLaunchApp};
+use nndesk_application::AppError;
+use nndesk_domain::{Device, DeviceId};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use tokio::task;
 use uuid::Uuid;
@@ -29,10 +29,14 @@ use crate::{
 };
 
 /// 当前设备簿 SQLite schema 版本号；打开高于此版本的库文件必须拒绝写入以防降级破坏。
-pub const CURRENT_DEVICE_DB_SCHEMA_VERSION: u32 = 3;
+pub const CURRENT_DEVICE_DB_SCHEMA_VERSION: u32 = 4;
 
+#[path = "sqlite_account_devices.rs"]
+mod account_devices;
 #[path = "sqlite_apps.rs"]
 mod apps;
+#[path = "sqlite_device_repository.rs"]
+mod repository;
 #[path = "sqlite_schema.rs"]
 mod schema;
 use schema::{migrate_schema, read_schema_version};
@@ -184,116 +188,6 @@ impl SqliteDeviceRepository {
         self.conn
             .lock()
             .map_err(|_| InfraError::database("锁定 SQLite 连接", "连接互斥锁已中毒"))
-    }
-}
-
-#[async_trait::async_trait]
-impl DeviceRepository for SqliteDeviceRepository {
-    /// 列出全部已持久化设备及其快速启动预设，按收藏、在线优先与名称排序。
-    async fn list_devices(&self) -> Result<Vec<Device>, AppError> {
-        let repo = self.clone();
-        run_blocking("列出全部设备", move || {
-            let conn = repo.lock_conn()?;
-            let rows = load_device_rows_with_filter(&conn, "", None)?;
-            hydrate_devices(&conn, rows)
-        })
-        .await
-    }
-
-    /// 按主键查询单个设备及其全部快速启动预设。
-    async fn get_device(&self, id: DeviceId) -> Result<Option<Device>, AppError> {
-        let repo = self.clone();
-        run_blocking("按主键读取设备", move || {
-            let conn = repo.lock_conn()?;
-            let id_str = id.to_string();
-            let rows = load_device_rows_with_filter(&conn, "WHERE id = ?1", Some(&id_str))?;
-            Ok(hydrate_devices(&conn, rows)?.into_iter().next())
-        })
-        .await
-    }
-
-    /// 按 `EndpointIdentity` 唯一索引查询设备，支持局域网 mDNS 去重。
-    async fn find_by_endpoint(
-        &self,
-        endpoint_id: &EndpointIdentity,
-    ) -> Result<Option<Device>, AppError> {
-        let repo = self.clone();
-        let endpoint = endpoint_id.as_str().to_owned();
-        run_blocking("按节点标识查询设备", move || {
-            let conn = repo.lock_conn()?;
-            let rows =
-                load_device_rows_with_filter(&conn, "WHERE endpoint_id = ?1", Some(&endpoint))?;
-            Ok(hydrate_devices(&conn, rows)?.into_iter().next())
-        })
-        .await
-    }
-
-    /// 在单个事务内原子保存设备主体及全部快速启动预设；对重复 `endpoint_id` 返回 `AppError::Conflict`。
-    async fn save_device(&self, device: &Device) -> Result<(), AppError> {
-        self.save_scoped(device, SaveScope::Full).await.map(|_| ())
-    }
-
-    /// 资料编辑与双列表分开提交，避免过期设备快照抹除并发编辑。
-    async fn save_device_details(&self, device: &Device) -> Result<(), AppError> {
-        self.save_scoped(device, SaveScope::Details)
-            .await
-            .map(|_| ())
-    }
-
-    /// 在同一写锁内按节点查重和首次插入，消除并发首次添加时的竞态。
-    async fn ensure_device_persisted(&self, device: &Device) -> Result<DeviceId, AppError> {
-        self.save_scoped(device, SaveScope::Ensure).await
-    }
-
-    /// 共享批量事务以保持单选、多选的身份判定一致。
-    async fn batch_add_quick_apps_atomic(
-        &self,
-        id: DeviceId,
-        items: Vec<QuickLaunchApp>,
-    ) -> Result<Device, AppError> {
-        self.edit_apps(id, apps::Edit::Upsert(items)).await
-    }
-
-    /// 删除行与同模式序号压紧必须同时生效。
-    async fn remove_quick_app_atomic(
-        &self,
-        id: DeviceId,
-        app_id: Uuid,
-    ) -> Result<Device, AppError> {
-        self.edit_apps(id, apps::Edit::Remove(app_id)).await
-    }
-
-    /// 复制有限的行号列表移交阻塞池，持锁后再核对版本。
-    async fn reorder_quick_apps_atomic(
-        &self,
-        id: DeviceId,
-        mode: QuickAppLaunchMode,
-        ids: &[Uuid],
-    ) -> Result<Device, AppError> {
-        self.edit_apps(id, apps::Edit::Reorder(mode, ids.to_vec()))
-            .await
-    }
-
-    /// 切换页签不涉及子表写入。
-    async fn set_device_last_app_tab_atomic(
-        &self,
-        id: DeviceId,
-        tab: QuickAppLaunchMode,
-    ) -> Result<Device, AppError> {
-        self.edit_apps(id, apps::Edit::Tab(tab)).await
-    }
-
-    /// 在事务中删除设备（通过外键 `ON DELETE CASCADE` 自动级联删除关联预设）。
-    async fn delete_device(&self, id: DeviceId) -> Result<bool, AppError> {
-        let repo = self.clone();
-        run_blocking("删除设备", move || {
-            let conn = repo.lock_conn()?;
-            let affected = conn
-                .execute("DELETE FROM devices WHERE id = ?1", params![id.to_string()])
-                .map_err(|err| InfraError::database("删除设备记录", err.to_string()))?;
-            Ok(affected > 0)
-        })
-        .await
     }
 }
 

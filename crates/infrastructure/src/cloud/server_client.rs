@@ -7,160 +7,18 @@
 use std::time::{Duration, Instant};
 
 use super::server_errors::{ServerRequestError, parse_server_error};
-use nndesk_domain::{DeviceOs, RegistrationError};
+use nndesk_domain::RegistrationError;
 use reqwest::{
     Client, Method,
     header::{AUTHORIZATION, CONTENT_TYPE},
 };
-use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
+
+pub use super::server_device_models::*;
+pub use super::server_health::*;
 
 const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(6);
-
-/// NAT 发现 v2 单个 STUN 观测站点。
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct StunSiteDiscovery {
-    #[serde(default)]
-    pub id: String,
-    pub host: String,
-    #[serde(default)]
-    pub ports: [u16; 2],
-    #[serde(default)]
-    pub supports_rfc5780: bool,
-}
-
-/// NAT 发现 v2 与具体中继 URL 绑定的 QAD 端点。
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct QadEndpointDiscovery {
-    pub relay_url: String,
-    pub host: String,
-    pub port: u16,
-}
-
-/// `GET /api/v1/health` 的可选 `nat_discovery` v2 扩展；旧服务器缺失时回退 legacy 字段。
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct NatDiscovery {
-    #[serde(default)]
-    pub version: u8,
-    #[serde(default)]
-    pub stun_sites: Vec<StunSiteDiscovery>,
-    #[serde(default)]
-    pub qad: Vec<QadEndpointDiscovery>,
-}
-
-impl NatDiscovery {
-    /// 仅接受已确认的契约版本 2；未知版本按缺失处理并回退 legacy 字段。
-    pub const fn is_v2(&self) -> bool {
-        self.version == 2
-    }
-
-    /// 返回匹配指定中继 URL 的 QAD 端点（忽略尾部斜杠与大小写差异）。
-    pub fn qad_for_relay(&self, relay_url: &str) -> Option<&QadEndpointDiscovery> {
-        if !self.is_v2() {
-            return None;
-        }
-        let target = relay_url.trim().trim_end_matches('/');
-        self.qad.iter().find(|entry| {
-            entry
-                .relay_url
-                .trim()
-                .trim_end_matches('/')
-                .eq_ignore_ascii_case(target)
-        })
-    }
-}
-
-/// `GET /api/v1/health` 响应体。
-#[derive(Clone, Debug, Deserialize)]
-pub struct ServerHealthResponse {
-    pub status: String,
-    pub version: String,
-    pub relay_url: Option<String>,
-    pub embedded_relay_enabled: bool,
-    pub registration_mode: String,
-    #[serde(default)]
-    pub relay_quic_port: Option<u16>,
-    #[serde(default)]
-    pub relay_stun_ports: Option<[u16; 2]>,
-    #[serde(default)]
-    pub relay_quic_cert_pem: Option<String>,
-    #[serde(default)]
-    pub nat_discovery: Option<NatDiscovery>,
-}
-
-impl ServerHealthResponse {
-    /// 解析该健康响应针对指定中继 URL 的有效 QAD UDP 端口：v2 qad 优先，其次 legacy `relay_quic_port`。
-    pub fn effective_qad_port_for(&self, relay_url: &str) -> Option<u16> {
-        self.nat_discovery
-            .as_ref()
-            .and_then(|discovery| discovery.qad_for_relay(relay_url))
-            .map(|entry| entry.port)
-            .or(self.relay_quic_port)
-    }
-}
-
-/// 将服务器通告的 STUN 站点（v2 优先，legacy 回退）写入中继提示；语义与传输层解耦。
-pub fn collect_stun_sites_for_hint(
-    health: &ServerHealthResponse,
-    relay_url: Option<&str>,
-) -> Vec<(String, [u16; 2])> {
-    let mut sites = Vec::new();
-    if let Some(discovery) = &health.nat_discovery
-        && discovery.is_v2()
-    {
-        for site in discovery.stun_sites.iter().take(8) {
-            let host = site.host.trim();
-            if !host.is_empty() && site.ports.iter().any(|port| *port != 0) {
-                sites.push((host.to_owned(), site.ports));
-            }
-        }
-    }
-    if sites.is_empty()
-        && let Some(ports) = health.relay_stun_ports
-        && let Some(url) = relay_url
-        && let Ok(parsed) = RelayHostOnly::parse(url)
-    {
-        sites.push((parsed, ports));
-    }
-    sites
-}
-
-/// 仅提取中继 URL 主机，不引入 HTTP 客户端的额外依赖。
-struct RelayHostOnly;
-
-impl RelayHostOnly {
-    fn parse(url: &str) -> Result<String, ()> {
-        let trimmed = url.trim();
-        let without_scheme = trimmed
-            .strip_prefix("https://")
-            .or_else(|| trimmed.strip_prefix("http://"))
-            .ok_or(())?;
-        let authority = without_scheme.split('/').next().ok_or(())?;
-        let host = authority.rsplit('@').next().unwrap_or(authority);
-        let host = if host.starts_with('[') {
-            host.split(']').next().ok_or(())?.trim_start_matches('[')
-        } else {
-            host.split(':').next().unwrap_or(host)
-        };
-        if host.is_empty() {
-            Err(())
-        } else {
-            Ok(host.to_owned())
-        }
-    }
-}
-
-/// 将服务端通告的 PEM 证书链解析为 X.509 DER 字节列表，供 `CustomRelayHint` 做 QAD 证书固定（跳过畸形块、绝不 panic）。
-pub fn parse_pem_certs_to_der(pem: Option<&str>) -> Vec<Vec<u8>> {
-    let Some(raw) = pem.map(str::trim).filter(|text| !text.is_empty()) else {
-        return Vec::new();
-    };
-    CertificateDer::pem_slice_iter(raw.as_bytes())
-        .filter_map(Result::ok)
-        .map(|cert| cert.as_ref().to_vec())
-        .collect()
-}
 
 /// 账号登录/注册返回的精简用户概要。
 #[derive(Clone, Debug, Deserialize)]
@@ -185,75 +43,6 @@ pub struct ServerMeResponse {
     pub device_count: u64,
     #[serde(default)]
     pub controller_count: u64,
-}
-
-/// 服务端单条设备视图（`POST /devices/register`、`heartbeat`、`GET /devices`、`PATCH` 共用）。
-#[derive(Clone, Debug, Deserialize)]
-pub struct ServerDeviceView {
-    pub endpoint_id: String,
-    pub name: String,
-    pub os: String,
-    #[serde(default)]
-    pub role: Option<String>,
-    pub favorite: bool,
-    pub wol_mac: Option<String>,
-    pub wol_broadcast: Option<String>,
-    pub relay_url: Option<String>,
-    #[serde(default)]
-    pub direct_addrs: Vec<String>,
-    pub last_seen_at: String,
-    pub online: bool,
-}
-
-/// `GET /api/v1/devices` 响应体：
-/// - `devices`：当前账号名下的受控桌面主机列表（`role = "host"`）；
-/// - `controller_endpoint_ids`：当前账号名下已注册的移动端或纯主控桌面节点标识列表，
-///   使用 `#[serde(default)]` 保持对未返回该字段的旧版自建服务器 100% 向后兼容。
-#[derive(Clone, Debug, Default, Deserialize)]
-pub struct ServerDevicesListResponse {
-    #[serde(default)]
-    pub devices: Vec<ServerDeviceView>,
-    #[serde(default)]
-    pub controller_endpoint_ids: Vec<String>,
-}
-
-/// `POST /api/v1/devices/register` 请求体：
-/// - `role` 为 `None` 时服务端默认按桌面受控主机（`"host"`）注册；委派服务模式下桌面主控端显式传 `Some("controller")`；
-/// - `favorite` 为 `None` 时省略字段，防止覆盖云端已保存的收藏状态。
-#[derive(Clone, Debug, Serialize)]
-pub struct RegisterDeviceRequest {
-    pub endpoint_id: String,
-    pub name: String,
-    pub os: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub role: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub favorite: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub wol_mac: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub wol_broadcast: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub relay_url: Option<String>,
-    pub direct_addrs: Vec<String>,
-}
-
-/// `POST /api/v1/devices/heartbeat` 请求体。
-#[derive(Clone, Debug, Serialize)]
-pub struct HeartbeatDeviceRequest {
-    pub endpoint_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub relay_url: Option<String>,
-    pub direct_addrs: Vec<String>,
-}
-
-/// `PATCH /api/v1/devices/{endpoint_id}` 请求体（仅序列化需更新的字段）。
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct PatchDeviceRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub favorite: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -329,7 +118,7 @@ impl ServerApiClient {
         .map_err(|err| {
             RegistrationError::new(
                 err.registration_kind.unwrap_or_default(),
-                err.message,
+                err.formatted_message(),
                 err.retry_after_secs,
             )
         })
@@ -433,7 +222,23 @@ impl ServerApiClient {
         .await
     }
 
-    /// 调用 `PATCH /api/v1/devices/{endpoint_id}` 同步设备名称或收藏状态。
+    /// 调用 `GET /api/v1/devices?include_controllers=true` 拉取完整主机与主控端列表。
+    pub async fn list_devices_full(
+        &self,
+        server_url: &str,
+        token: &str,
+    ) -> Result<ServerDevicesListResponse, String> {
+        let base = Self::normalize_base_url(server_url)?;
+        self.send_json::<(), _>(
+            Method::GET,
+            &format!("{base}/api/v1/devices?include_controllers=true"),
+            Some(token),
+            None,
+        )
+        .await
+    }
+
+    /// 调用 `PATCH /api/v1/devices/{endpoint_id}` 同步设备名称、收藏与 WoL 字段。
     pub async fn patch_device(
         &self,
         server_url: &str,
@@ -484,7 +289,7 @@ impl ServerApiClient {
     {
         self.send_json_detailed(method, url, bearer_token, body)
             .await
-            .map_err(|err| err.message)
+            .map_err(|err| err.formatted_message())
     }
 
     /// 发送 JSON 请求并保留结构化错误分类；仅注册接口需要该详细版本。
@@ -532,40 +337,4 @@ impl ServerApiClient {
             ))
         })
     }
-}
-
-/// 将领域 `DeviceOs` 转换为 `nndesk-server` API 约定的小写枚举字符串。
-pub const fn device_os_to_api(os: DeviceOs) -> &'static str {
-    match os {
-        DeviceOs::Windows => "windows",
-        DeviceOs::MacOs => "macos",
-        DeviceOs::Linux => "linux",
-        DeviceOs::Unknown => "unknown",
-    }
-}
-
-/// 将 `nndesk-server` 返回的 `os` 字符串解析为领域 `DeviceOs`。
-pub fn api_to_device_os(raw: &str) -> DeviceOs {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "windows" => DeviceOs::Windows,
-        "macos" | "darwin" => DeviceOs::MacOs,
-        "linux" => DeviceOs::Linux,
-        _ => DeviceOs::Unknown,
-    }
-}
-
-/// 判断服务端设备条目是否属于纯主控端（`role == "controller"` 或移动端系统 `android` / `ios`），
-/// 防止异常或全量响应中的不可被控主控节点混入桌面受控主机设备簿。
-pub fn is_controller_device_view(view: &ServerDeviceView) -> bool {
-    if view
-        .role
-        .as_deref()
-        .is_some_and(|role| role.trim().eq_ignore_ascii_case("controller"))
-    {
-        return true;
-    }
-    matches!(
-        view.os.trim().to_ascii_lowercase().as_str(),
-        "android" | "ios"
-    )
 }

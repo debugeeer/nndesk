@@ -1,0 +1,289 @@
+//! “更多”设备信息投影与只读 mDNS 列表行为测试。
+//!
+//! @author kongweiguang
+
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+use async_trait::async_trait;
+use chrono::Utc;
+use nndesk_application::{
+    AppError, DeviceDirectoryService, build_more_device_info_items,
+    ports::{
+        storage::DeviceRepository,
+        transport::{DiscoveredLanPeer, LanDiscovery},
+    },
+};
+use nndesk_domain::{
+    CloudControllerEntry, Device, DeviceId, DeviceInfoItem, DeviceInfoKind, DeviceOs,
+    EndpointIdentity,
+};
+
+/// 构造通过领域格式校验的端点，测试仍沿用生产身份约束。
+fn endpoint(raw: &str) -> EndpointIdentity {
+    EndpointIdentity::parse(raw).expect("valid endpoint")
+}
+
+/// 构造最小的本机展示项，验证投影会强制修正本机标记。
+fn local_item() -> DeviceInfoItem {
+    DeviceInfoItem {
+        endpoint_id: endpoint("local-node-0001"),
+        name: "This Device".to_owned(),
+        kind: DeviceInfoKind::LocalController,
+        platform: "windows".to_owned(),
+        online: Some(true),
+        last_seen_at: None,
+        relay_url: None,
+        direct_addrs: Vec::new(),
+        is_local: false,
+        service_mode_summary: None,
+    }
+}
+
+/// 构造云端主控端条目并保留其客户端类型与关联主机信息。
+fn controller(
+    id: &str,
+    name: &str,
+    platform: &str,
+    client_kind: Option<&str>,
+    host_endpoint_id: Option<&str>,
+    online: bool,
+) -> CloudControllerEntry {
+    CloudControllerEntry {
+        endpoint_id: endpoint(id),
+        name: name.to_owned(),
+        platform: platform.to_owned(),
+        client_kind: client_kind.map(str::to_owned),
+        host_endpoint_id: host_endpoint_id.map(endpoint),
+        online,
+        last_seen_at: None,
+        relay_url: None,
+        direct_addrs: Vec::new(),
+    }
+}
+
+/// 确认本机条目始终置顶，且关联本机或云端主机的控制端仅从展示结果折叠。
+#[test]
+fn local_item_is_first_and_delegated_controllers_are_folded() {
+    let local = local_item();
+    let self_endpoint = endpoint("self-node-0001");
+    let host_endpoint = endpoint("host-node-0001");
+    let controllers = vec![
+        controller(
+            "self-node-0001",
+            "Self",
+            "windows",
+            Some("desktop"),
+            None,
+            true,
+        ),
+        controller(
+            "paired-host-0001",
+            "Paired",
+            "ios",
+            Some("mobile"),
+            Some("host-node-0001"),
+            true,
+        ),
+        controller(
+            "paired-self-0001",
+            "Local Host",
+            "windows",
+            Some("web"),
+            Some("self-node-0001"),
+            true,
+        ),
+        controller(
+            "standalone-0001",
+            "Standalone",
+            "android",
+            Some("mobile"),
+            None,
+            false,
+        ),
+    ];
+    let items =
+        build_more_device_info_items(local, &[self_endpoint], &[host_endpoint], &controllers);
+
+    assert_eq!(items[0].endpoint_id, endpoint("local-node-0001"));
+    assert!(items[0].is_local);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[1].endpoint_id, endpoint("standalone-0001"));
+    assert!(!items[1].is_local);
+}
+
+/// 确认客户端类型优先于桌面平台，并按在线、类别与名称稳定排序去重。
+#[test]
+fn controllers_are_classified_deduplicated_and_sorted() {
+    let entries = vec![
+        controller(
+            "mobile-0001",
+            "zeta mobile",
+            "android",
+            Some("desktop"),
+            None,
+            true,
+        ),
+        controller(
+            "web-0001",
+            "alpha browser",
+            "windows",
+            Some("WeB"),
+            None,
+            true,
+        ),
+        controller(
+            "web-0001",
+            "duplicate should lose",
+            "linux",
+            Some("desktop"),
+            None,
+            true,
+        ),
+        controller(
+            "desktop-0001",
+            "Beta desktop",
+            "linux",
+            Some("desktop"),
+            None,
+            true,
+        ),
+        controller("unknown-0001", "Unknown", "unknown", None, None, true),
+        controller(
+            "offline-mobile-1",
+            "Offline mobile",
+            "ios",
+            None,
+            None,
+            false,
+        ),
+    ];
+    let items = build_more_device_info_items(local_item(), &[], &[], &entries);
+
+    assert_eq!(items.len(), 6);
+    assert_eq!(items[1].endpoint_id, endpoint("mobile-0001"));
+    assert_eq!(items[1].kind, DeviceInfoKind::MobileController);
+    assert_eq!(items[2].endpoint_id, endpoint("web-0001"));
+    assert_eq!(items[2].kind, DeviceInfoKind::BrowserController);
+    assert_eq!(items[2].name, "alpha browser");
+    assert_eq!(items[3].kind, DeviceInfoKind::DesktopController);
+    assert_eq!(items[4].kind, DeviceInfoKind::UnknownController);
+    assert_eq!(items[5].name, "Offline mobile");
+}
+
+#[derive(Default)]
+struct MemoryDeviceRepository {
+    devices: Mutex<HashMap<DeviceId, Device>>,
+    saves: AtomicUsize,
+}
+
+#[async_trait]
+impl DeviceRepository for MemoryDeviceRepository {
+    /// 返回当前内存设备快照供目录只读合并。
+    async fn list_devices(&self) -> Result<Vec<Device>, AppError> {
+        Ok(self
+            .devices
+            .lock()
+            .expect("devices lock")
+            .values()
+            .cloned()
+            .collect())
+    }
+
+    /// 按稳定主键读取保存的内存设备。
+    async fn get_device(&self, id: DeviceId) -> Result<Option<Device>, AppError> {
+        Ok(self.devices.lock().expect("devices lock").get(&id).cloned())
+    }
+
+    /// 按端点身份查重，模拟设备簿唯一节点约束。
+    async fn find_by_endpoint(
+        &self,
+        endpoint_id: &EndpointIdentity,
+    ) -> Result<Option<Device>, AppError> {
+        Ok(self
+            .devices
+            .lock()
+            .expect("devices lock")
+            .values()
+            .find(|device| &device.endpoint_id == endpoint_id)
+            .cloned())
+    }
+
+    /// 计数并保存写操作，供测试确认列表读取没有写副作用。
+    async fn save_device(&self, device: &Device) -> Result<(), AppError> {
+        self.saves.fetch_add(1, Ordering::SeqCst);
+        self.devices
+            .lock()
+            .expect("devices lock")
+            .insert(device.id, device.clone());
+        Ok(())
+    }
+
+    /// 删除目标内存行并返回是否存在。
+    async fn delete_device(&self, id: DeviceId) -> Result<bool, AppError> {
+        Ok(self
+            .devices
+            .lock()
+            .expect("devices lock")
+            .remove(&id)
+            .is_some())
+    }
+}
+
+struct OneLanPeer(DiscoveredLanPeer);
+
+#[async_trait]
+impl LanDiscovery for OneLanPeer {
+    /// 测试发现器不启动真实 LAN 广播。
+    async fn start_advertising(&self, _name: &str, _os: DeviceOs) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    /// 测试发现器不持有需关闭的网络资源。
+    async fn stop_advertising(&self) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    /// 返回固定 peer，隔离列表用例与真实网络状态。
+    async fn discovered_peers(&self) -> Result<Vec<DiscoveredLanPeer>, AppError> {
+        Ok(vec![self.0.clone()])
+    }
+}
+
+/// 确认 mDNS 能修正当前列表快照名称，但读取过程不会持久化覆盖设备簿备注。
+#[tokio::test]
+async fn merged_lan_name_is_display_only_for_saved_placeholders() {
+    let saved = Device::new(
+        "NNDesk-Host",
+        endpoint("saved-host-0001"),
+        DeviceOs::Windows,
+        Utc::now(),
+    )
+    .expect("saved device");
+    let repo = Arc::new(MemoryDeviceRepository::default());
+    repo.devices
+        .lock()
+        .expect("devices lock")
+        .insert(saved.id, saved.clone());
+    let discovery = Arc::new(OneLanPeer(DiscoveredLanPeer {
+        endpoint_id: saved.endpoint_id.clone(),
+        device_name: "Studio Workstation".to_owned(),
+        os: DeviceOs::Windows,
+        addresses: vec!["192.168.1.8:4433".to_owned()],
+        discovered_at: Utc::now(),
+    }));
+    let directory = DeviceDirectoryService::new(repo.clone(), Some(discovery), None);
+
+    let merged = directory.list_merged_devices().await.expect("merged list");
+    assert_eq!(merged[0].name, "Studio Workstation");
+    assert_eq!(repo.saves.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        repo.get_device(saved.id).await.expect("load").unwrap().name,
+        "NNDesk-Host"
+    );
+}

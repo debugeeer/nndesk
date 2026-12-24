@@ -4,6 +4,7 @@
 
 pub mod cursor;
 pub mod device;
+pub mod device_info;
 pub mod diagnostics;
 pub mod diagnostics_eval;
 pub mod diagnostics_local;
@@ -29,6 +30,10 @@ pub use device::{
     Device, DeviceDiscoverySource, DeviceId, DeviceOs, DeviceStatus, EndpointIdentity,
     MAX_QUICK_LAUNCH_APPS, MAX_QUICK_LAUNCH_PRESETS, MacAddress, QuickAppLaunchMode,
     QuickLaunchApp, QuickLaunchPreset, WakeOnLanConfig,
+};
+pub use device_info::{
+    AccountHostSnapshot, AccountScope, CloudControllerEntry, DeviceInfoItem, DeviceInfoKind,
+    LocalDeviceProvenance,
 };
 pub use diagnostics::{
     LinkDiagReport, LinkPathMode, NatTopologyKind, PeerNetEnvSnapshot, RttStats, compute_rtt_stats,

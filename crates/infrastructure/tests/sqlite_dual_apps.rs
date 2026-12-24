@@ -93,7 +93,7 @@ async fn migrates_live_wal_and_preserves_recovery_copy() -> TestResult {
         .await?;
     drop(repo);
     let repo = SqliteDeviceRepository::open(path)?;
-    assert_eq!(repo.schema_version().await?, 3);
+    assert_eq!(repo.schema_version().await?, 4);
     let current = repo.get_device(saved.id).await?.unwrap();
     assert_eq!(current.last_app_tab, StandaloneApp);
     assert_eq!(current.quick_apps.len(), 2);
@@ -131,12 +131,12 @@ async fn rolls_back_failed_ddl_and_rejects_future_schema() -> TestResult {
     );
     conn.execute_batch("DROP TRIGGER fail")?;
     drop(SqliteDeviceRepository::open(&path)?);
-    conn.execute_batch("PRAGMA user_version=4")?;
+    conn.execute_batch("PRAGMA user_version=5")?;
     assert!(matches!(
         SqliteDeviceRepository::open(path),
         Err(InfraError::UnsupportedSchemaVersion {
-            found: 4,
-            supported: 3,
+            found: 5,
+            supported: 4,
             ..
         })
     ));

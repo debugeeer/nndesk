@@ -3,6 +3,9 @@
 //! @author kongweiguang
 
 pub mod server_client;
+mod server_device_models;
 mod server_errors;
+mod server_health;
 
 pub use server_client::*;
+pub use server_errors::is_device_unbound_error;

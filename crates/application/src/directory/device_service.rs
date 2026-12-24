@@ -105,8 +105,8 @@ impl DeviceDirectoryService {
                         && !crate::ports::storage::is_placeholder_device_name(&peer.device_name)
                         && existing.name != clean_lan_name
                     {
+                        // 列表读取只改展示快照；真实名称需由专门的资料更新用例写回。
                         existing.name = clean_lan_name;
-                        self.repository.save_device_details(existing).await?;
                     }
                 } else if let Ok(mut discovered) = Device::new(
                     clean_lan_name,
