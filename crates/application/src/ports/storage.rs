@@ -162,6 +162,13 @@ pub trait DeviceRepository: Send + Sync {
         self.save_device(device).await
     }
 
+    /// 以当前合法来源保存显式本地设备；隐藏账号行只能在事务内安全提升，不得翻转其旧收藏值。
+    async fn save_explicit_local_device(&self, _device: &Device) -> Result<Device, AppError> {
+        Err(AppError::InvalidState(
+            "仓储不支持原子保存显式本地设备".into(),
+        ))
+    }
+
     /// 按节点幂等认领临时设备，禁止用发现快照覆盖已保存设备。
     async fn ensure_device_persisted(&self, device: &Device) -> Result<DeviceId, AppError> {
         if let Some(saved) = self.find_by_endpoint(&device.endpoint_id).await? {

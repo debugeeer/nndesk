@@ -4,6 +4,8 @@
 //! 写回循环；显式改名先在 `sync_lock` 下等待服务端确认，再应用服务端规范化名称。
 //! 锁序固定为 `sync_lock -> session_op_lock -> settings_save_lock`，会话切换/登出与设置落盘互斥，
 //! 避免改名排队期间跨账号或登出后误写本地设置。
+//!
+//! @author kongweiguang
 
 use std::sync::{Arc, atomic::Ordering};
 
@@ -21,7 +23,7 @@ impl AccountSyncManager {
         expected_gen: u64,
         expected_scope: &Option<AccountScope>,
     ) -> Result<(), String> {
-        let (current_scope, current_gen) = self.current_scope_and_generation();
+        let (current_scope, current_gen) = self.device_mutation_context()?;
         if current_gen != expected_gen || current_scope != *expected_scope {
             return Err("账号会话已切换，请重试".to_owned());
         }
@@ -188,7 +190,7 @@ impl AccountSyncManager {
             let generation = self.session_generation.load(Ordering::SeqCst);
             (scope, session, endpoint, generation)
         };
-        let _sync_guard = self.sync_lock.lock().await;
+        let _sync_guard = self.lock_sync().await;
         self.ensure_session_context_matches(expected_gen, &initial_scope)?;
 
         let canonical_name = if let (Some(sess), Some(_scope)) =

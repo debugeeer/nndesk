@@ -262,51 +262,10 @@ impl DesktopUiBridge {
             lan_match.map(|p| p.addresses).unwrap_or_default()
         };
 
+        // 在操作入口固定身份三态与代次；待确认身份不得被当成未登录进行本地写入。
+        let (expected_scope, expected_gen) = self.runtime.account_sync.device_mutation_context()?;
         if is_real_gui_thread() {
-            if let Some(existing) = self
-                .runtime
-                .cached_devices()
-                .into_iter()
-                .find(|d| d.endpoint_id == ep)
-            {
-                return self.toggle_favorite_impl(existing.id).map(Some);
-            }
-            if self.runtime.account_sync.active_account_scope().is_some() {
-                return Err("目标设备不在当前账号的设备范围内，请先同步账号设备后重试".to_owned());
-            }
-            let mut created = Device::new(preferred_name, ep.clone(), preferred_os, Utc::now())
-                .map_err(|e| e.to_string())?;
-            created.favorite = true;
-            created.lan_addresses = direct_addrs;
-            let mut next_list = self.runtime.cached_devices();
-            next_list.push(created.clone());
-            self.runtime.set_cached_devices(next_list);
-
-            let rt = Arc::clone(&self.runtime);
-            let to_save = created.clone();
-            self.runtime.runtime_handle.spawn(async move {
-                let target_dev = match rt.device_repo.find_by_endpoint(&ep).await {
-                    Ok(Some(mut existing)) => {
-                        existing.favorite = !existing.favorite;
-                        existing
-                    }
-                    _ => to_save,
-                };
-                if rt
-                    .device_repo
-                    .save_device_details(&target_dev)
-                    .await
-                    .is_ok()
-                {
-                    let _ = rt
-                        .device_repo
-                        .set_device_provenance(target_dev.id, LocalDeviceProvenance::ExplicitLocal)
-                        .await;
-                }
-                rt.bump_devices_data_version();
-                let _ = rt.refresh_devices_cache_from_source().await;
-            });
-            return Ok(Some(created));
+            return Err("最近连接收藏需在后台执行器中运行，请稍后重试".to_owned());
         }
 
         let rt = Arc::clone(&self.runtime);
@@ -314,52 +273,47 @@ impl DesktopUiBridge {
             &self.runtime.runtime_handle,
             Duration::from_secs(8),
             async move {
-                let (expected_scope, expected_gen) = rt.account_sync.current_scope_and_generation();
                 let saved_dev = if let Some(scope) = expected_scope {
                     rt.account_sync
                         .toggle_synced_device_favorite_for_scope(&ep, &scope, expected_gen)
                         .await?
                 } else {
-                    let existing = rt
+                    let _guards = rt.account_sync.lock_local_device_mutation().await;
+                    rt.account_sync
+                        .ensure_device_mutation_context(None, expected_gen)?;
+                    // 只有本地可见记录才能参与收藏翻转；全局隐藏账号行不能污染当前收藏态。
+                    let visible = rt
                         .device_repo
-                        .find_by_endpoint(&ep)
+                        .list_local_devices()
                         .await
-                        .map_err(|e| e.to_string())?;
-                    let updated = match existing {
-                        Some(existing) => {
-                            let updated = rt
-                                .directory
-                                .set_favorite(existing.id, !existing.favorite)
-                                .await
+                        .map_err(|e| e.to_string())?
+                        .into_iter()
+                        .find(|device| device.endpoint_id == ep);
+                    let updated = if let Some(existing) = visible {
+                        let updated = rt
+                            .directory
+                            .set_favorite(existing.id, !existing.favorite)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let _ = rt
+                            .device_repo
+                            .set_device_provenance(
+                                existing.id,
+                                LocalDeviceProvenance::ExplicitLocal,
+                            )
+                            .await;
+                        updated
+                    } else {
+                        // 首次显式本地添加使用全新干净聚合；仓储事务负责复用隐藏行主键与本地扩展资料。
+                        let mut created =
+                            Device::new(preferred_name, ep.clone(), preferred_os, Utc::now())
                                 .map_err(|e| e.to_string())?;
-                            let _ = rt
-                                .device_repo
-                                .set_device_provenance(
-                                    existing.id,
-                                    LocalDeviceProvenance::ExplicitLocal,
-                                )
-                                .await;
-                            updated
-                        }
-                        None => {
-                            let mut created =
-                                Device::new(preferred_name, ep.clone(), preferred_os, Utc::now())
-                                    .map_err(|e| e.to_string())?;
-                            created.favorite = true;
-                            created.lan_addresses = direct_addrs;
-                            rt.device_repo
-                                .save_device(&created)
-                                .await
-                                .map_err(|e| e.to_string())?;
-                            let _ = rt
-                                .device_repo
-                                .set_device_provenance(
-                                    created.id,
-                                    LocalDeviceProvenance::ExplicitLocal,
-                                )
-                                .await;
-                            created
-                        }
+                        created.favorite = true;
+                        created.lan_addresses = direct_addrs;
+                        rt.device_repo
+                            .save_explicit_local_device(&created)
+                            .await
+                            .map_err(|e| e.to_string())?
                     };
                     rt.bump_devices_data_version();
                     updated

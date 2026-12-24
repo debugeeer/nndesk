@@ -21,7 +21,10 @@ use nndesk_application::{
         transport::{RelayPolicy, TransportEndpoint},
     },
 };
-use nndesk_domain::{AccessMode, AccessPolicy, EndpointIdentity, TrustRecord};
+use nndesk_domain::{
+    AccessMode, AccessPolicy, EndpointIdentity, SAME_ACCOUNT_HOST_CONTROLLER_TRUST_LABEL,
+    SAME_ACCOUNT_HOST_TRUST_LABEL, TrustRecord, is_dynamic_same_account_trust_label,
+};
 use nndesk_infrastructure::{
     EncryptedSecretVault, HostCloudBindingStateDto,
     cloud::{
@@ -48,6 +51,23 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const PRE_HANDSHAKE_SYNC_TIMEOUT: Duration = Duration::from_millis(1_800);
 const UNKNOWN_PEER_SYNC_DEBOUNCE: Duration = Duration::from_millis(300);
 const KNOWN_PEER_SYNC_DEBOUNCE: Duration = Duration::from_millis(500);
+
+/// Host 侧账号身份三态；缺少 `user_id` 的会话不得被当成已确认账号派生信任。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HostAccountIdentityState {
+    SignedOut,
+    PendingIdentity,
+    Confirmed,
+}
+
+/// 读取会话中已规范化的用户 ID；缺失或空白都视为身份待确认。
+fn confirmed_user_id(session: &StoredHostAccountSession) -> Option<&str> {
+    session
+        .user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
 
 /// 当前活跃云端账号会话及其派生的同步/解绑状态。
 /// 所有字段绑定同一会话代次，安装或撤销会话时必须一次性原子重置，避免旧账号的解绑标记或端点残留。
@@ -143,6 +163,18 @@ impl HostCloudSyncManager {
             coalesced_sync: Mutex::new(CoalescedCloudSync::default()),
             session_generation: AtomicU64::new(0),
         }))
+    }
+
+    /// 在同一状态锁内读取 Host 身份三态，供恢复、同步与策略合成统一判断。
+    fn identity_state(&self) -> HostAccountIdentityState {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        match guard.session.as_ref() {
+            None => HostAccountIdentityState::SignedOut,
+            Some(session) if confirmed_user_id(session).is_some() => {
+                HostAccountIdentityState::Confirmed
+            }
+            Some(_) => HostAccountIdentityState::PendingIdentity,
+        }
     }
 
     /// 判断当前内存会话是否与给定会话完全一致（供配置事务在写 Vault 前判重）。
@@ -492,6 +524,17 @@ impl HostCloudSyncManager {
         {
             return;
         }
+        {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.local_host_unbound
+                || !guard
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| confirmed_user_id(session).is_some())
+            {
+                return;
+            }
+        }
         let Ok(_sync_guard) =
             tokio::time::timeout(PRE_HANDSHAKE_SYNC_TIMEOUT, self.sync_lock.lock()).await
         else {
@@ -502,6 +545,9 @@ impl HostCloudSyncManager {
             let Some(sess) = guard.session.clone() else {
                 return;
             };
+            if guard.local_host_unbound || confirmed_user_id(&sess).is_none() {
+                return;
+            }
             let known =
                 guard.synced_endpoints.contains(peer) || guard.controller_endpoints.contains(peer);
             let debounce = if known {
@@ -524,8 +570,10 @@ impl HostCloudSyncManager {
         .await
         {
             Ok(Ok(list)) => {
-                if self.update_cloud_endpoints_if_generation(expected_gen, &list) {
-                    let _ = self.apply_effective_access_policy();
+                if self.update_cloud_endpoints_if_generation(expected_gen, &list)
+                    && let Err(err) = self.apply_effective_access_policy()
+                {
+                    warn!("服务入站预检后发布有效访问策略失败：{err}");
                 }
             }
             Ok(Err(err)) if err.contains("unauthorized") => {
@@ -571,8 +619,7 @@ impl HostCloudSyncManager {
         expected_generation: Option<u64>,
     ) -> Result<(usize, u64), String> {
         let _guard = self.sync_lock.lock().await;
-        let (expected_gen, sess, local_unbound) = {
-            // 目标校验、代次复核与会话快照必须在同一把状态锁内完成，避免校验通过后session被切换。
+        let (expected_gen, sess) = {
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let Some(session) = guard.session.as_ref() else {
                 return Err(if expected_target.is_some() {
@@ -581,17 +628,34 @@ impl HostCloudSyncManager {
                     "服务未配置云端会话".to_string()
                 });
             };
-            if let Some((server_url, user_id)) = expected_target {
-                Self::validate_rebind_target_for_session(session, server_url, user_id)?;
-            }
             let expected_gen = self.session_generation.load(Ordering::SeqCst);
             if let Some(expected) = expected_generation
                 && expected_gen != expected
             {
                 return Err("账号会话已切换，操作已取消".to_string());
             }
-            (expected_gen, session.clone(), guard.local_host_unbound)
+            (expected_gen, session.clone())
         };
+        // 只有普通同步允许先补身份；显式重绑定必须在网络请求前已经满足完整目标约束。
+        if expected_target.is_none() && !force_rebind && confirmed_user_id(&sess).is_none() {
+            self.ensure_account_identity(expected_gen).await?;
+        }
+        let (expected_gen, sess, local_unbound) = {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(session) = guard.session.as_ref() else {
+                return Err("账号会话已切换，操作已取消".to_string());
+            };
+            let current_gen = self.session_generation.load(Ordering::SeqCst);
+            if current_gen != expected_gen
+                || expected_generation.is_some_and(|expected| expected != current_gen)
+            {
+                return Err("账号会话已切换，操作已取消".to_string());
+            }
+            (current_gen, session.clone(), guard.local_host_unbound)
+        };
+        if !self.ensure_register_context(expected_gen, expected_target, force_rebind)? {
+            return Ok((0, expected_gen));
+        }
 
         let local_id = self.endpoint.local_endpoint_id();
         let local_addr = self.endpoint.local_peer_address().ok();
@@ -625,41 +689,34 @@ impl HostCloudSyncManager {
                 relay_url,
                 direct_addrs,
             };
+            if !self.ensure_register_context(expected_gen, expected_target, force_rebind)? {
+                return Ok((0, expected_gen));
+            }
             match self
                 .api
                 .register_device(&sess.server_url, &sess.token, &reg_req)
                 .await
             {
                 Ok(view) => {
-                    let committed = {
-                        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                        let current = self.session_generation.load(Ordering::SeqCst)
-                            == expected_gen
-                            && guard.session.is_some();
-                        if current && force_rebind {
-                            guard.local_host_unbound = false;
-                        }
-                        current
+                    let Ok(view_endpoint) = EndpointIdentity::parse(&view.endpoint_id) else {
+                        return Err("服务器返回了无效的注册端点，未确认本机绑定".to_string());
                     };
-                    if !committed {
-                        if force_rebind {
-                            return Err("账号会话已切换，操作已取消".to_owned());
-                        }
+                    if view_endpoint != local_id {
+                        return Err("服务器返回的注册端点与本机不一致，未确认本机绑定".to_string());
+                    }
+                    if !self.ensure_register_context(expected_gen, expected_target, force_rebind)? {
                         return Ok((0, expected_gen));
+                    }
+                    if force_rebind {
+                        self.set_local_host_unbound_if_generation(expected_gen, false)?;
                     }
                     self.apply_pulled_host_name_if_generation(&view.name, expected_gen);
                 }
                 Err(err) if is_device_unbound_error(&err) => {
-                    let still_current = {
-                        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                        let current = self.session_generation.load(Ordering::SeqCst)
-                            == expected_gen
-                            && guard.session.is_some();
-                        if current {
-                            guard.local_host_unbound = true;
-                        }
-                        current
-                    };
+                    let still_current = self.session_generation_matches(expected_gen);
+                    if still_current {
+                        self.set_local_host_unbound_if_generation(expected_gen, true)?;
+                    }
                     if !still_current && force_rebind {
                         return Err("账号会话已切换，操作已取消".to_owned());
                     }
@@ -675,6 +732,9 @@ impl HostCloudSyncManager {
                     return Err(err);
                 }
             }
+        }
+        if !self.ensure_register_context(expected_gen, expected_target, force_rebind)? {
+            return Ok((0, expected_gen));
         }
         let list = match self
             .api
@@ -696,10 +756,66 @@ impl HostCloudSyncManager {
             }
             return Ok((0, expected_gen));
         }
-        if self.session_generation.load(Ordering::SeqCst) == expected_gen {
+        if !self.ensure_register_context(expected_gen, expected_target, force_rebind)? {
+            return Ok((0, expected_gen));
+        }
+        self.apply_effective_access_policy()?;
+        Ok((list.devices.len(), expected_gen))
+    }
+
+    /// 在 HTTP 前与提交前统一核验代次、已确认身份及显式重绑目标。
+    fn ensure_register_context(
+        &self,
+        expected_gen: u64,
+        expected_target: Option<(&str, Option<&str>)>,
+        force_rebind: bool,
+    ) -> Result<bool, String> {
+        let validation = (|| {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if self.session_generation.load(Ordering::SeqCst) != expected_gen {
+                return Err("账号会话已切换，操作已取消".to_string());
+            }
+            let session = guard
+                .session
+                .as_ref()
+                .ok_or_else(|| "账号会话已切换，操作已取消".to_string())?;
+            if confirmed_user_id(session).is_none() {
+                return Err("账号身份尚未确认，请联网同步后重试".to_string());
+            }
+            if let Some((server_url, user_id)) = expected_target {
+                Self::validate_rebind_target_for_session(session, server_url, user_id)?;
+            }
+            Ok(())
+        })();
+        match validation {
+            Ok(()) => Ok(true),
+            Err(err) if force_rebind || expected_target.is_some() => Err(err),
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// 在代次匹配时变更绑定状态，并立即重算绑定派生的动态信任。
+    fn set_local_host_unbound_if_generation(
+        &self,
+        expected_gen: u64,
+        unbound: bool,
+    ) -> Result<(), String> {
+        let changed = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if self.session_generation.load(Ordering::SeqCst) != expected_gen
+                || guard.session.is_none()
+                || guard.local_host_unbound == unbound
+            {
+                false
+            } else {
+                guard.local_host_unbound = unbound;
+                true
+            }
+        };
+        if changed {
             self.apply_effective_access_policy()?;
         }
-        Ok((list.devices.len(), expected_gen))
+        Ok(())
     }
 
     /// 核验当前登录会话仍存在且代次等于 `expected_gen`，避免旧账号响应污染新会话。
@@ -814,16 +930,26 @@ impl HostCloudSyncManager {
                 tokio::select! {
                     _ = next_cancel.cancelled() => break,
                     _ = interval.tick() => {
-                        let (expected_gen, sess, local_unbound) = {
+                        let expected_gen = {
+                            let guard = mgr.state.lock().unwrap_or_else(|p| p.into_inner());
+                            if guard.session.is_none() {
+                                break;
+                            }
+                            mgr.session_generation.load(Ordering::SeqCst)
+                        };
+                        if let Err(err) = mgr.ensure_account_identity(expected_gen).await {
+                            if mgr.session_generation.load(Ordering::SeqCst) != expected_gen {
+                                break;
+                            }
+                            debug!("服务心跳身份确认暂未完成，下轮重试：{err}");
+                            continue;
+                        }
+                        let (sess, local_unbound) = {
                             let guard = mgr.state.lock().unwrap_or_else(|p| p.into_inner());
                             let Some(sess) = guard.session.clone() else {
                                 break;
                             };
-                            (
-                                mgr.session_generation.load(Ordering::SeqCst),
-                                sess,
-                                guard.local_host_unbound,
-                            )
+                            (sess, guard.local_host_unbound)
                         };
                         let local_id = mgr.endpoint.local_endpoint_id();
                         let local_addr = mgr.endpoint.local_peer_address().ok();
@@ -851,11 +977,10 @@ impl HostCloudSyncManager {
                                 }
                                 Err(err) if is_device_unbound_error(&err) => {
                                     warn!("服务心跳发现本机主机已被账号解绑，停止自动重绑：{err}");
-                                    if mgr.session_generation.load(Ordering::SeqCst) == expected_gen {
-                                        let mut guard = mgr.state.lock().unwrap_or_else(|p| p.into_inner());
-                                        if mgr.session_generation.load(Ordering::SeqCst) == expected_gen {
-                                            guard.local_host_unbound = true;
-                                        }
+                                    if let Err(policy_err) =
+                                        mgr.set_local_host_unbound_if_generation(expected_gen, true)
+                                    {
+                                        warn!("服务解绑后立即撤销动态信任失败：{policy_err}");
                                     }
                                 }
                                 Err(err) if err.contains("not_found") => {
@@ -874,13 +999,20 @@ impl HostCloudSyncManager {
                             continue;
                         }
                         let _guard = mgr.sync_lock.lock().await;
-                        if mgr.session_generation.load(Ordering::SeqCst) != expected_gen {
-                            continue;
+                        match mgr.ensure_register_context(expected_gen, None, false) {
+                            Ok(true) => {}
+                            Ok(false) => continue,
+                            Err(err) => {
+                                debug!("服务心跳同步上下文已失效：{err}");
+                                continue;
+                            }
                         }
                         match mgr.api.list_devices_full(&sess.server_url, &sess.token).await {
                             Ok(list) => {
-                                if mgr.update_cloud_endpoints_if_generation(expected_gen, &list) {
-                                    let _ = mgr.apply_effective_access_policy();
+                                if mgr.update_cloud_endpoints_if_generation(expected_gen, &list)
+                                    && let Err(err) = mgr.apply_effective_access_policy()
+                                {
+                                    warn!("服务心跳后发布有效访问策略失败：{err}");
                                 }
                             }
                             Err(err) if err.contains("unauthorized") => {
@@ -908,7 +1040,10 @@ impl HostCloudSyncManager {
         {
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if self.session_generation.load(Ordering::SeqCst) != expected_gen
-                || guard.session.is_none()
+                || !guard
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| confirmed_user_id(session).is_some())
             {
                 return false;
             }
@@ -946,7 +1081,10 @@ impl HostCloudSyncManager {
         {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if self.session_generation.load(Ordering::SeqCst) != expected_gen
-                || guard.session.is_none()
+                || !guard
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| confirmed_user_id(session).is_some())
             {
                 return false;
             }
@@ -980,21 +1118,17 @@ impl HostCloudSyncManager {
         if normalize(&session.server_url) != normalize(server_url) {
             return Err("重新绑定目标服务器与当前登录服务器不一致".to_owned());
         }
-        if let (Some(requested_user), Some(current_user)) = (
-            user_id.map(str::trim).filter(|value| !value.is_empty()),
-            session
-                .user_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty()),
-        ) && requested_user != current_user
-        {
-            return Err("重新绑定目标账号与当前登录账号不一致".to_owned());
+        let requested_user = user_id.map(str::trim).filter(|value| !value.is_empty());
+        let current_user = confirmed_user_id(session);
+        match (requested_user, current_user) {
+            (Some(requested), Some(current)) if requested == current => Ok(()),
+            (Some(_), Some(_)) => Err("重新绑定目标账号与当前登录账号不一致".to_string()),
+            (_, None) => Err("当前账号身份尚未确认，请联网同步后重试".to_string()),
+            (None, Some(_)) => Err("重新绑定请求缺少 user_id，无法确认目标账号".to_string()),
         }
-        Ok(())
     }
 
-    /// 校验当前活跃会话是否与显式重绑定目标一致；仅在服务器地址（忽略尾部斜杠）及双方均已知用户 ID 匹配时放行。
+    /// 校验当前活跃会话与显式重绑定目标；双方 user_id 必须同时存在且完全匹配，缺失任一方都失败。
     pub fn ensure_rebind_target(
         &self,
         server_url: &str,
@@ -1018,38 +1152,41 @@ impl HostCloudSyncManager {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
+        policy
+            .trusted_peers
+            .retain(|tp| tp.revoked || !is_dynamic_same_account_trust_label(&tp.display_name));
         let allow_same = *self
             .allow_same_account
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let local_id = self.endpoint.local_endpoint_id();
-        let (signed_in, synced_eps, controller_eps) = {
+        let (identity_confirmed, local_unbound, synced_eps, controller_eps) = {
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             (
-                guard.session.is_some(),
+                guard
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| confirmed_user_id(session).is_some()),
+                guard.local_host_unbound,
                 guard.synced_endpoints.clone(),
                 guard.controller_endpoints.clone(),
             )
         };
-        if signed_in && allow_same {
+        if identity_confirmed && allow_same && !local_unbound {
             let now = Utc::now();
             for (ep, label) in synced_eps
                 .into_iter()
-                .map(|ep| (ep, "同账号信任设备"))
+                .map(|ep| (ep, SAME_ACCOUNT_HOST_TRUST_LABEL))
                 .chain(
                     controller_eps
                         .into_iter()
-                        .map(|ep| (ep, "同账号信任主控端")),
+                        .map(|ep| (ep, SAME_ACCOUNT_HOST_CONTROLLER_TRUST_LABEL)),
                 )
             {
                 if ep == local_id {
                     continue;
                 }
-                if !policy
-                    .trusted_peers
-                    .iter()
-                    .any(|tp| tp.peer_endpoint == ep && !tp.revoked)
-                {
+                if !policy.trusted_peers.iter().any(|tp| tp.peer_endpoint == ep) {
                     policy.trusted_peers.push(TrustRecord {
                         peer_endpoint: ep,
                         display_name: label.to_owned(),

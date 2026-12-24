@@ -29,6 +29,9 @@ use tokio::{
     sync::{Notify, oneshot},
 };
 
+#[path = "suites/identity_mismatch_regression.rs"]
+mod identity_mismatch_regression;
+
 /// 构造测试 `AccountSyncManager` 及可观测其策略的 `HostSessionOrchestrator`。
 async fn build_account_manager_with_orchestrator(
     dir: &std::path::Path,
@@ -167,6 +170,7 @@ fn spawn_account_http_server(
     listener: TcpListener,
     username: String,
     token: String,
+    registering_endpoint: String,
     devices_json: String,
     delete_gate: Option<(oneshot::Sender<()>, Arc<Notify>)>,
 ) -> tokio::task::JoinHandle<()> {
@@ -193,7 +197,7 @@ fn spawn_account_http_server(
                 write_json(
                     &mut stream,
                     "200 OK",
-                    &device_view_json("register-http", "Desktop-Test"),
+                    &device_view_json(&registering_endpoint, "Desktop-Test"),
                 )
                 .await;
             } else if line.starts_with("GET /api/v1/devices") {
@@ -404,6 +408,7 @@ async fn stale_restore_unauthorized_cannot_wipe_newer_logged_in_session() {
     // 2. 启动服务器 B 并完成新账号 bob 登录（含纯 STUN v2 发现元信息）。
     let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind B");
     let url_b = format!("http://{}", listener_b.local_addr().expect("addr B"));
+    let registering_endpoint = mgr.registering_endpoint_id_for_test().as_str().to_string();
     let srv_b = tokio::spawn(async move {
         for _ in 0..5 {
             let (mut stream, _) = listener_b.accept().await.expect("accept B");
@@ -426,7 +431,7 @@ async fn stale_restore_unauthorized_cannot_wipe_newer_logged_in_session() {
                 write_json(
                     &mut stream,
                     "200 OK",
-                    r#"{"endpoint_id":"b","name":"Desktop-Test","os":"windows","favorite":false,"wol_mac":null,"wol_broadcast":null,"relay_url":null,"direct_addrs":[],"last_seen_at":"2026-01-01T00:00:00Z","online":true}"#,
+                    &device_view_json(&registering_endpoint, "Desktop-Test"),
                 )
                 .await;
             } else if line.starts_with("GET /api/v1/devices") {
@@ -494,6 +499,7 @@ async fn stale_successful_cloud_response_cannot_leak_previous_account_trust() {
     let release_stale = Arc::new(Notify::new());
     let release_stale_srv = Arc::clone(&release_stale);
     let a_devices_srv = a_devices.clone();
+    let registering_endpoint_a = mgr.registering_endpoint_id_for_test().as_str().to_string();
     let srv_a = tokio::spawn(async move {
         let mut stale_list_entered_tx = Some(stale_list_entered_tx);
         let mut request_index = 0usize;
@@ -519,7 +525,7 @@ async fn stale_successful_cloud_response_cannot_leak_previous_account_trust() {
                 write_json(
                     &mut stream,
                     "200 OK",
-                    &device_view_json("register0001", "Desktop-Test"),
+                    &device_view_json(&registering_endpoint_a, "Desktop-Test"),
                 )
                 .await;
             } else if line.starts_with("GET /api/v1/devices") {
@@ -563,6 +569,7 @@ async fn stale_successful_cloud_response_cannot_leak_previous_account_trust() {
     let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind B");
     let url_b = format!("http://{}", listener_b.local_addr().expect("addr B"));
     let b_devices_srv = b_devices.clone();
+    let registering_endpoint_b = mgr.registering_endpoint_id_for_test().as_str().to_string();
     let srv_b = tokio::spawn(async move {
         for _ in 0..5 {
             let (mut stream, _) = listener_b.accept().await.expect("accept B");
@@ -585,7 +592,7 @@ async fn stale_successful_cloud_response_cannot_leak_previous_account_trust() {
                 write_json(
                     &mut stream,
                     "200 OK",
-                    &device_view_json("register0002", "Desktop-Test"),
+                    &device_view_json(&registering_endpoint_b, "Desktop-Test"),
                 )
                 .await;
             } else if line.starts_with("GET /api/v1/devices") {
@@ -682,6 +689,7 @@ async fn logout_surfaces_vault_delete_failure_after_revoking_memory_trust() {
         "http://{}",
         listener.local_addr().expect("addr logout server")
     );
+    let registering_endpoint = mgr.registering_endpoint_id_for_test().as_str().to_string();
     let srv = tokio::spawn(async move {
         for _ in 0..6 {
             let (mut stream, _) = listener.accept().await.expect("accept logout server");
@@ -704,7 +712,7 @@ async fn logout_surfaces_vault_delete_failure_after_revoking_memory_trust() {
                 write_json(
                     &mut stream,
                     "200 OK",
-                    &device_view_json("register0003", "Desktop-Test"),
+                    &device_view_json(&registering_endpoint, "Desktop-Test"),
                 )
                 .await;
             } else if line.starts_with("GET /api/v1/devices") {
@@ -830,6 +838,7 @@ async fn slow_remote_logout_cannot_clear_newer_login() {
         listener_a,
         "alice".to_owned(),
         "alice-token".to_owned(),
+        mgr.registering_endpoint_id_for_test().as_str().to_string(),
         devices_response_json(&[]),
         Some((delete_entered_tx, Arc::clone(&release_delete))),
     );
@@ -855,6 +864,7 @@ async fn slow_remote_logout_cannot_clear_newer_login() {
         listener_b,
         "bob".to_owned(),
         "bob-token".to_owned(),
+        mgr.registering_endpoint_id_for_test().as_str().to_string(),
         devices_response_json(&[]),
         None,
     );

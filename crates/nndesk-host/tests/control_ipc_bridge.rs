@@ -4,6 +4,8 @@
 //! @author kongweiguang
 
 mod control_ipc_wire;
+#[path = "suites/host_cloud_account_regressions.rs"]
+mod host_cloud_account_regressions;
 
 use std::{
     sync::{Arc, LazyLock},
@@ -1596,6 +1598,8 @@ async fn relay_policy_switch_acks_within_ipc_budget_without_blocking_on_old_endp
 struct HostCloudMockState {
     register_requests: Vec<serde_json::Value>,
     list_requests: usize,
+    fail_me: bool,
+    me_requests: usize,
     unbound_register: bool,
     fail_register: bool,
     register_name: String,
@@ -1691,7 +1695,47 @@ async fn spawn_host_cloud_mock(
             tokio::spawn(async move {
                 let mut stream = stream;
                 let (line, body) = read_request(&mut stream).await;
-                if line.starts_with("POST /api/v1/devices/register") {
+                if line.starts_with("GET /api/v1/auth/me") {
+                    let fail = {
+                        let mut guard = state_conn.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.me_requests += 1;
+                        guard.fail_me
+                    };
+                    if fail {
+                        write_json(
+                            &mut stream,
+                            "500 Internal Server Error",
+                            &serde_json::json!({
+                                "error": { "code": "internal", "message": "模拟身份接口离线" }
+                            }),
+                        )
+                        .await;
+                    } else {
+                        write_json(
+                            &mut stream,
+                            "200 OK",
+                            &serde_json::json!({
+                                "id": "user-1",
+                                "username": "legacy-user",
+                                "device_count": 0
+                            }),
+                        )
+                        .await;
+                    }
+                } else if line.starts_with("GET /api/v1/health") {
+                    write_json(
+                        &mut stream,
+                        "200 OK",
+                        &serde_json::json!({
+                            "status": "ok",
+                            "version": "0.2.0-test",
+                            "relay_url": null,
+                            "embedded_relay_enabled": false,
+                            "registration_mode": "open"
+                        }),
+                    )
+                    .await;
+                } else if line.starts_with("POST /api/v1/devices/register") {
                     let request: serde_json::Value =
                         serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
                     let (unbound, fail, name, endpoint_id, role, gate) = {

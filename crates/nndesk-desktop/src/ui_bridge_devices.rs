@@ -16,7 +16,8 @@ use nndesk_application::{
     },
 };
 use nndesk_domain::{
-    AccessMode, Device, DeviceId, LocalDeviceProvenance, QuickLaunchPreset, WakeOnLanConfig,
+    AccessMode, AccountScope, Device, DeviceId, LocalDeviceProvenance, QuickLaunchPreset,
+    WakeOnLanConfig,
 };
 use nndesk_ui::LocalNodeStatus;
 use tracing::warn;
@@ -27,27 +28,31 @@ use crate::{
     session_bridge::is_real_gui_thread,
 };
 
-/// 按当前账号作用域解析目标设备：已登录时只读账号关联投影，绝不回退全局本地设备行。
-async fn resolve_device_for_action(
+/// 在操作入口一次性捕获身份三态、Scope 与代次，再按该快照解析目标，绝不回退隐藏账号行。
+pub(super) async fn resolve_device_for_action(
     rt: &Arc<DesktopRuntime>,
     device_id: DeviceId,
-) -> Result<(Device, bool), String> {
-    if let Some(scope) = rt.account_sync.active_account_scope() {
+) -> Result<(Device, Option<AccountScope>, u64), String> {
+    let (scope, generation) = rt.account_sync.device_mutation_context()?;
+    if let Some(scope) = &scope {
         let device = rt
             .device_repo
-            .get_account_device(&scope, device_id)
+            .get_account_device(scope, device_id)
             .await
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "未找到目标设备".to_string())?;
-        Ok((device, true))
+        Ok((device, Some(scope.clone()), generation))
     } else {
+        // 本地操作同样只认可见本地投影；旧弹窗或直接传入的隐藏账号行主键不得成为写入入口。
         let device = rt
             .device_repo
-            .get_device(device_id)
+            .list_local_devices()
             .await
             .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|device| device.id == device_id)
             .ok_or_else(|| "未找到目标设备".to_string())?;
-        Ok((device, false))
+        Ok((device, None, generation))
     }
 }
 
@@ -314,7 +319,7 @@ impl DesktopUiBridge {
             &self.runtime.runtime_handle,
             Duration::from_secs(5),
             async move {
-                let (device, _) = resolve_device_for_action(&rt, device_id).await?;
+                let (device, _, _) = resolve_device_for_action(&rt, device_id).await?;
                 let wol = device.wol.as_ref().ok_or_else(|| {
                     "该设备尚未记录 WoL MAC 地址，无法发送局域网唤醒包".to_string()
                 })?;
@@ -337,21 +342,25 @@ impl DesktopUiBridge {
             &self.runtime.runtime_handle,
             Duration::from_secs(8),
             async move {
-                let (device, scoped) = resolve_device_for_action(&rt, device_id).await?;
+                let (device, scope, generation) = resolve_device_for_action(&rt, device_id).await?;
                 let endpoint = device.endpoint_id.clone();
-                let updated = if scoped {
+                let updated = if let Some(scope) = scope {
                     rt.account_sync
-                        .rename_synced_device(&endpoint, new_name)
+                        .rename_synced_device_for_scope(&endpoint, new_name, &scope, generation)
                         .await?
                 } else {
+                    let _guards = rt.account_sync.lock_local_device_mutation().await;
+                    let (current, _, _) = resolve_device_for_action(&rt, device_id).await?;
+                    rt.account_sync
+                        .ensure_device_mutation_context(None, generation)?;
                     let updated = rt
                         .directory
-                        .rename_device(device_id, new_name)
+                        .rename_device(current.id, new_name)
                         .await
                         .map_err(|e| e.to_string())?;
                     let _ = rt
                         .device_repo
-                        .set_device_provenance(device_id, LocalDeviceProvenance::ExplicitLocal)
+                        .set_device_provenance(current.id, LocalDeviceProvenance::ExplicitLocal)
                         .await;
                     rt.bump_devices_data_version();
                     updated
@@ -372,36 +381,28 @@ impl DesktopUiBridge {
             &self.runtime.runtime_handle,
             Duration::from_secs(8),
             async move {
-                let (expected_scope, expected_gen) = rt.account_sync.current_scope_and_generation();
-                let updated = if let Some(scope) = expected_scope {
-                    let current = rt
-                        .device_repo
-                        .get_account_device(&scope, device_id)
-                        .await
-                        .map_err(|e| e.to_string())?
-                        .ok_or_else(|| "未找到目标设备".to_owned())?;
+                let (device, scope, generation) = resolve_device_for_action(&rt, device_id).await?;
+                let updated = if let Some(scope) = scope {
                     rt.account_sync
                         .toggle_synced_device_favorite_for_scope(
-                            &current.endpoint_id,
+                            &device.endpoint_id,
                             &scope,
-                            expected_gen,
+                            generation,
                         )
                         .await?
                 } else {
-                    let current = rt
-                        .device_repo
-                        .get_device(device_id)
-                        .await
-                        .map_err(|e| e.to_string())?
-                        .ok_or_else(|| "未找到目标设备".to_owned())?;
+                    let _guards = rt.account_sync.lock_local_device_mutation().await;
+                    let (current, _, _) = resolve_device_for_action(&rt, device_id).await?;
+                    rt.account_sync
+                        .ensure_device_mutation_context(None, generation)?;
                     let updated = rt
                         .directory
-                        .set_favorite(device_id, !current.favorite)
+                        .set_favorite(current.id, !current.favorite)
                         .await
                         .map_err(|e| e.to_string())?;
                     let _ = rt
                         .device_repo
-                        .set_device_provenance(device_id, LocalDeviceProvenance::ExplicitLocal)
+                        .set_device_provenance(current.id, LocalDeviceProvenance::ExplicitLocal)
                         .await;
                     rt.bump_devices_data_version();
                     updated
@@ -422,26 +423,18 @@ impl DesktopUiBridge {
             &self.runtime.runtime_handle,
             Duration::from_secs(8),
             async move {
-                if let Some(scope) = rt.account_sync.active_account_scope() {
-                    if let Some(device) = rt
-                        .device_repo
-                        .get_account_device(&scope, device_id)
-                        .await
-                        .map_err(|e| e.to_string())?
-                    {
-                        rt.account_sync
-                            .delete_synced_device(&device.endpoint_id)
-                            .await?;
-                    }
-                } else if rt
-                    .device_repo
-                    .get_device(device_id)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .is_some()
-                {
+                let (device, scope, generation) = resolve_device_for_action(&rt, device_id).await?;
+                if let Some(scope) = scope {
+                    rt.account_sync
+                        .delete_synced_device_for_scope(&device.endpoint_id, &scope, generation)
+                        .await?;
+                } else {
+                    let _guards = rt.account_sync.lock_local_device_mutation().await;
+                    let (current, _, _) = resolve_device_for_action(&rt, device_id).await?;
+                    rt.account_sync
+                        .ensure_device_mutation_context(None, generation)?;
                     rt.directory
-                        .delete_device(device_id)
+                        .delete_device(current.id)
                         .await
                         .map_err(|e| e.to_string())?;
                     rt.bump_devices_data_version();
@@ -466,20 +459,29 @@ impl DesktopUiBridge {
             &self.runtime.runtime_handle,
             Duration::from_secs(8),
             async move {
-                let (device, scoped) = resolve_device_for_action(&rt, device_id).await?;
-                let updated = if scoped {
+                let (device, scope, generation) = resolve_device_for_action(&rt, device_id).await?;
+                let updated = if let Some(scope) = scope {
                     rt.account_sync
-                        .configure_synced_device_wol(&device.endpoint_id, wol)
+                        .configure_synced_device_wol_for_scope(
+                            &device.endpoint_id,
+                            wol,
+                            &scope,
+                            generation,
+                        )
                         .await?
                 } else {
+                    let _guards = rt.account_sync.lock_local_device_mutation().await;
+                    let (current, _, _) = resolve_device_for_action(&rt, device_id).await?;
+                    rt.account_sync
+                        .ensure_device_mutation_context(None, generation)?;
                     let updated = rt
                         .directory
-                        .configure_wol(device_id, wol)
+                        .configure_wol(current.id, wol)
                         .await
                         .map_err(|e| e.to_string())?;
                     let _ = rt
                         .device_repo
-                        .set_device_provenance(device_id, LocalDeviceProvenance::ExplicitLocal)
+                        .set_device_provenance(current.id, LocalDeviceProvenance::ExplicitLocal)
                         .await;
                     rt.bump_devices_data_version();
                     updated
@@ -511,37 +513,24 @@ impl DesktopUiBridge {
         preset: QuickLaunchPreset,
     ) -> Result<Device, String> {
         if is_real_gui_thread() {
-            let mut list = self.runtime.cached_devices();
-            let dev = list
-                .iter_mut()
-                .find(|d| d.id == device_id)
-                .ok_or_else(|| "未找到目标设备".to_owned())?;
-            dev.upsert_preset(preset.clone(), chrono::Utc::now())
-                .map_err(|e| e.to_string())?;
-            let updated = dev.clone();
-            self.runtime.set_cached_devices(list);
-            let rt = Arc::clone(&self.runtime);
-            self.runtime.runtime_handle.spawn(async move {
-                let _ = rt
-                    .directory
-                    .upsert_quick_launch_preset(device_id, preset)
-                    .await;
-                let _ = rt
-                    .window_cmd_tx
-                    .send(WindowCommand::RefreshConsoleSnapshots);
-            });
-            return Ok(updated);
+            return Err("设备预设修改需在后台执行器中运行，请稍后重试".to_owned());
         }
         let rt = Arc::clone(&self.runtime);
         await_off_gui(
             &self.runtime.runtime_handle,
             Duration::from_secs(6),
             async move {
-                let updated = rt
-                    .directory
-                    .upsert_quick_launch_preset(device_id, preset)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let (_, scope, generation) = resolve_device_for_action(&rt, device_id).await?;
+                let updated = {
+                    let _guards = rt.account_sync.lock_local_device_mutation().await;
+                    let (current, _, _) = resolve_device_for_action(&rt, device_id).await?;
+                    rt.account_sync
+                        .ensure_device_mutation_context(scope.as_ref(), generation)?;
+                    rt.directory
+                        .upsert_quick_launch_preset(current.id, preset)
+                        .await
+                        .map_err(|e| e.to_string())?
+                };
                 rt.bump_devices_data_version();
                 rt.refresh_devices_cache_from_source().await?;
                 Ok(updated)

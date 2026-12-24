@@ -104,11 +104,23 @@ pub(super) fn migrate_schema(conn: &mut Connection, path: &Path) -> Result<(), I
     if read_schema_version(conn)? < 4 {
         migrate_v4(conn)?;
     }
-    validate_schema_tables(conn)?;
+    // 最终校验也必须等待其他连接的迁移写事务结束；否则 WAL 读视图可能先看到新 user_version、
+    // 尚未看到同一迁移中的 account_devices DDL，从而把进行中的合法升级误报为损坏数据库。
+    let validation_tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(migration_error)?;
+    validate_schema_tables(&validation_tx)?;
+    validation_tx.commit().map_err(migration_error)?;
     conn.prepare("SELECT last_app_tab, local_provenance FROM devices")
         .map_err(migration_error)?;
     conn.prepare("SELECT launch_mode,app_id FROM device_quick_apps")
         .map_err(migration_error)?;
+    conn.prepare(
+        "SELECT server_url,user_id,endpoint_id,device_id,name,os,favorite,
+                wol_mac,wol_broadcast_addr,wol_port,relay_url,direct_addrs_json,
+                last_seen_at,online,synced_at FROM account_devices",
+    )
+    .map_err(migration_error)?;
     Ok(())
 }
 
@@ -188,7 +200,17 @@ fn validate_schema_tables(conn: &Connection) -> Result<(), InfraError> {
         tables.push("account_devices");
     }
     for table in tables {
-        if !conn.table_exists(None, table).map_err(migration_error)? {
+        // 直接查询 sqlite_master，避免 `table_exists` 把元数据 API 的瞬时 SQLITE_ERROR 全部映射成“表不存在”。
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1
+                 )",
+                [table],
+                |row| row.get(0),
+            )
+            .map_err(migration_error)?;
+        if !exists {
             return Err(InfraError::database(
                 "核验数据表结构",
                 format!("缺少核心表 {table}"),
@@ -240,7 +262,8 @@ fn migrate(conn: &mut Connection, path: Option<&Path>) -> Result<(), InfraError>
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(migration_error)?;
-    if read_schema_version(&tx)? == 3 {
+    // 写锁等待期间其他连接可能已把同一库升到 v3 或更高；按目标版本幂等跳过，绝不能重放旧 DDL。
+    if read_schema_version(&tx)? >= 3 {
         return Ok(());
     }
     validate_schema_tables(&tx)?;

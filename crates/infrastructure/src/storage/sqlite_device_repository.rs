@@ -72,6 +72,16 @@ impl DeviceRepository for SqliteDeviceRepository {
             .map(|_| ())
     }
 
+    /// 在同一写事务内插入本地设备或提升隐藏账号行，提交后回读完整本地扩展资料。
+    async fn save_explicit_local_device(&self, device: &Device) -> Result<Device, AppError> {
+        let id = self
+            .save_scoped(device, super::SaveScope::ExplicitLocal)
+            .await?;
+        self.get_device(id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("保存后读取显式本地设备失败".into()))
+    }
+
     /// 按节点幂等认领临时发现设备，避免并发首次保存产生重复项。
     async fn ensure_device_persisted(&self, device: &Device) -> Result<DeviceId, AppError> {
         self.save_scoped(device, super::SaveScope::Ensure).await

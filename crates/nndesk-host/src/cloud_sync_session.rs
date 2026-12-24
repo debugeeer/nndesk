@@ -2,7 +2,10 @@
 //!
 //! @author kongweiguang
 
-use super::{HOST_ACCOUNT_SESSION_VAULT_KEY, HostCloudSyncManager};
+use super::{
+    HOST_ACCOUNT_SESSION_VAULT_KEY, HostAccountIdentityState, HostCloudSyncManager,
+    confirmed_user_id,
+};
 use nndesk_application::ports::{storage::SecretVault, transport::RelayPolicy};
 use nndesk_infrastructure::cloud::server_client::parse_pem_certs_to_der;
 use nndesk_transport::CustomRelayHint;
@@ -135,32 +138,131 @@ impl HostCloudSyncManager {
             .unwrap_or_default()
     }
 
+    /// 通过 `/auth/me` 补全并确认 Host 会话身份，Vault 成功且代次匹配后才更新内存会话。
+    pub(crate) async fn recover_account_identity(
+        &self,
+        expected_gen: u64,
+    ) -> Result<String, String> {
+        let sess = {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if self.session_generation.load(Ordering::SeqCst) != expected_gen {
+                return Err("账号会话已切换，操作已取消".to_string());
+            }
+            guard
+                .session
+                .clone()
+                .ok_or_else(|| "账号会话已切换，操作已取消".to_string())?
+        };
+        let me = match self.api.me(&sess.server_url, &sess.token).await {
+            Ok(me) => me,
+            Err(err) if err.contains("unauthorized") => {
+                let _ = self.clear_session_if_generation(expected_gen).await;
+                return Err(err);
+            }
+            Err(err) => {
+                return Err(format!("账号身份尚未确认，请联网同步后重试：{err}"));
+            }
+        };
+        let user_id = me.id.trim();
+        if user_id.is_empty() {
+            return Err("账号身份尚未确认：服务器返回了空用户 ID".to_string());
+        }
+
+        let _op_guard = self.session_op_lock.lock().await;
+        let resolution = {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if self.session_generation.load(Ordering::SeqCst) != expected_gen {
+                return Err("账号会话已切换，操作已取消".to_string());
+            }
+            let current = guard
+                .session
+                .clone()
+                .ok_or_else(|| "账号会话已切换，操作已取消".to_string())?;
+            if let Some(existing) = confirmed_user_id(&current) {
+                if existing == user_id {
+                    return Ok(existing.to_string());
+                }
+                None
+            } else {
+                let mut updated = current;
+                updated.user_id = Some(user_id.to_string());
+                Some(updated)
+            }
+        };
+        let Some(updated) = resolution else {
+            let clear_result = self.clear_session_locked().await;
+            drop(_op_guard);
+            if let Err(clear_err) = clear_result {
+                warn!("服务账号身份不匹配，但清理旧会话失败：{clear_err}");
+            }
+            return Err("账号身份已变化，请重新登录".to_string());
+        };
+        let encoded = serde_json::to_vec(&updated)
+            .map_err(|err| format!("编码回填服务用户 ID 失败：{err}"))?;
+        self.vault
+            .store_secret(HOST_ACCOUNT_SESSION_VAULT_KEY, &encoded)
+            .await
+            .map_err(|err| format!("持久化回填服务用户 ID 失败：{err}"))?;
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if self.session_generation.load(Ordering::SeqCst) != expected_gen
+                || guard.session.is_none()
+            {
+                return Err("账号会话已切换，身份恢复结果已丢弃".to_string());
+            }
+            guard.session = Some(updated);
+        }
+        drop(_op_guard);
+        self.apply_effective_access_policy()?;
+        Ok(user_id.to_string())
+    }
+
+    /// 已确认身份直接复用；仅待确认会话进入共享恢复路径。
+    pub(crate) async fn ensure_account_identity(
+        &self,
+        expected_gen: u64,
+    ) -> Result<String, String> {
+        if self.identity_state() == HostAccountIdentityState::Confirmed {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if self.session_generation.load(Ordering::SeqCst) == expected_gen
+                && let Some(session) = guard.session.as_ref()
+                && let Some(user_id) = confirmed_user_id(session)
+            {
+                return Ok(user_id.to_string());
+            }
+        }
+        self.recover_account_identity(expected_gen).await
+    }
+
     /// 先刷新并恢复中继提示再注册设备，确保首次心跳上报最终绑定的端口；
     /// `health()` 放在 `session_op_lock` 之外避免阻塞并发注销，其余 Vault 读写、内存提交与重启心跳均在锁内核对 `session_generation`（DEFECT-08 / Codex M02）。
     pub async fn restore_saved_session(self: &Arc<Self>) {
-        let initial_gen;
-        let mut stored = {
+        let (mut stored, initial_gen) = {
             let _op_guard = self.session_op_lock.lock().await;
-            initial_gen = self.session_generation.load(Ordering::SeqCst);
-            if initial_gen != 0 {
+            let previous_gen = self.session_generation.load(Ordering::SeqCst);
+            if previous_gen != 0 {
                 return;
             }
             let Ok(Some(raw)) = self.vault.load_secret(HOST_ACCOUNT_SESSION_VAULT_KEY).await else {
                 return;
             };
-            if self.session_generation.load(Ordering::SeqCst) != initial_gen {
+            if self.session_generation.load(Ordering::SeqCst) != previous_gen {
                 return;
             }
             let Ok(parsed) = serde_json::from_slice::<StoredHostAccountSession>(&raw) else {
                 warn!("服务 Vault 中的云端账号会话 JSON 损坏，已忽略");
                 return;
             };
-            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if self.session_generation.load(Ordering::SeqCst) != initial_gen {
-                return;
-            }
-            guard.install(parsed.clone());
-            parsed
+            let next_gen = {
+                let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                if self.session_generation.load(Ordering::SeqCst) != previous_gen {
+                    return;
+                }
+                guard.install(parsed.clone());
+                // 安装恢复会话也推进代次，既阻止重入恢复，也让后续迟到响应有明确的过期边界。
+                self.session_generation.fetch_add(1, Ordering::SeqCst) + 1
+            };
+            (parsed, next_gen)
         };
         if let Ok((health, _)) = self.api.health(&stored.server_url).await {
             let changed = stored.relay_url != health.relay_url
@@ -202,40 +304,12 @@ impl HostCloudSyncManager {
         if self.session_generation.load(Ordering::SeqCst) != initial_gen {
             return;
         }
-        if stored.user_id.is_none() {
-            match self.api.me(&stored.server_url, &stored.token).await {
-                Ok(me) => {
-                    stored.user_id = Some(me.id);
-                    let _op_guard = self.session_op_lock.lock().await;
-                    if self.session_generation.load(Ordering::SeqCst) != initial_gen {
-                        return;
-                    }
-                    {
-                        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                        if let Some(session) = guard.session.as_mut() {
-                            session.user_id = stored.user_id.clone();
-                        }
-                    }
-                    match serde_json::to_vec(&stored) {
-                        Ok(encoded) => {
-                            if let Err(err) = self
-                                .vault
-                                .store_secret(HOST_ACCOUNT_SESSION_VAULT_KEY, &encoded)
-                                .await
-                            {
-                                warn!("回填服务会话用户 ID 持久化失败：{err}");
-                            }
-                        }
-                        Err(err) => warn!("编码回填用户 ID 的服务会话失败：{err}"),
-                    }
-                }
-                Err(err) if err.contains("unauthorized") => {
-                    warn!("服务恢复会话校验用户身份时令牌失效，清理：{err}");
-                    let _ = self.clear_session_if_generation(initial_gen).await;
-                    return;
-                }
-                Err(err) => warn!("服务恢复会话暂无法取得用户身份，保留会话后台重试：{err}"),
+        // 启动恢复统一走身份 helper；已确认会话保留原有 /auth/me 令牌校验，旧会话离线则保持待确认。
+        if let Err(err) = self.recover_account_identity(initial_gen).await {
+            if self.session_generation.load(Ordering::SeqCst) != initial_gen {
+                return;
             }
+            warn!("服务恢复会话暂无法确认用户身份，保留会话后台重试：{err}");
         }
         if self.session_generation.load(Ordering::SeqCst) != initial_gen {
             return;
@@ -245,16 +319,22 @@ impl HostCloudSyncManager {
         if self.session_generation.load(Ordering::SeqCst) != initial_gen {
             return;
         }
-        match self.register_and_sync_once().await {
-            Ok(count) => {
-                info!(username = %stored.username, devices = count, "系统服务已恢复云端账号登录态并完成本机上线注册")
+        if self.identity_state() == HostAccountIdentityState::Confirmed {
+            match self.register_and_sync_once().await {
+                Ok(count) => {
+                    info!(username = %stored.username, devices = count, "系统服务已恢复云端账号登录态并完成本机上线注册")
+                }
+                Err(err) if err.contains("unauthorized") => {
+                    warn!("服务已保存的云端令牌失效，自动清理：{err}");
+                    let _ = self.clear_session_if_generation(initial_gen).await;
+                    return;
+                }
+                Err(err) => {
+                    warn!("服务启动同步云端暂不可达，已保留会话由后台 30s 心跳自动重连：{err}")
+                }
             }
-            Err(err) if err.contains("unauthorized") => {
-                warn!("服务已保存的云端令牌失效，自动清理：{err}");
-                let _ = self.clear_session_if_generation(initial_gen).await;
-                return;
-            }
-            Err(err) => warn!("服务启动同步云端暂不可达，已保留会话由后台 30s 心跳自动重连：{err}"),
+        } else {
+            warn!("服务会话身份尚未确认，跳过本次注册，等待手动同步或心跳恢复");
         }
         let _op_guard = self.session_op_lock.lock().await;
         if self.session_generation.load(Ordering::SeqCst) != initial_gen {

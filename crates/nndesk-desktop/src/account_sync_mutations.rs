@@ -2,25 +2,24 @@
 //!
 //! 设计约束：所有账号设备的改名、收藏、WoL 与删除必须先等待服务端成功，再提交本地 SQLite 与缓存；
 //! 服务端失败时本地保持不变。动作与同步共用 `sync_lock` 并在提交前后校验会话代次。
+//!
+//! @author kongweiguang
 
 use std::sync::{Arc, atomic::Ordering};
 
 use chrono::Utc;
-use nndesk_application::ports::{storage::DeviceRepository, transport::LanDiscovery};
-use nndesk_domain::{
-    AccountScope, Device, DeviceDiscoverySource, DeviceStatus, EndpointIdentity, WakeOnLanConfig,
-};
+use nndesk_application::ports::storage::DeviceRepository;
+use nndesk_domain::{AccountScope, Device, EndpointIdentity, WakeOnLanConfig};
 use tracing::warn;
-use uuid::Uuid;
 
-use super::{AccountSyncManager, StoredAccountSession};
+use super::{AccountSyncManager, StoredAccountSession, account_scope_from_session};
 use crate::{
     runtime::WindowCommand,
     server_client::{PatchDeviceRequest, ServerDeviceView, server_device_to_host_snapshot},
 };
 
 impl AccountSyncManager {
-    /// 获取当前账号会话、范围与代次，缺少用户 ID 时拒绝服务端优先变更以避免跨账号误写。
+    /// 获取当前账号会话、范围与代次；身份待确认是可恢复错误，不再歧义为未登录。
     async fn mutation_context(&self) -> Result<(StoredAccountSession, AccountScope, u64), String> {
         let (sess, scope, generation) = {
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -33,20 +32,43 @@ impl AccountSyncManager {
                 .as_deref()
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
-                .ok_or_else(|| "当前账号会话缺少账号范围信息，请重新同步后再试".to_owned())?;
+                .ok_or_else(|| "账号身份尚未确认，请联网同步后重试".to_owned())?;
             let scope = AccountScope::new(&sess.server_url, user_id);
             (sess, scope, self.session_generation.load(Ordering::SeqCst))
         };
-        if !self.session_generation_matches_for_mutation(generation) {
+        if !self.session_generation_matches_for_mutation(&scope, generation) {
             return Err("账号会话已切换，请重试".to_owned());
         }
         Ok((sess, scope, generation))
     }
 
-    /// 账号代次与登录态校验；与信任合并共享同一判定语义。
-    fn session_generation_matches_for_mutation(&self, expected_gen: u64) -> bool {
+    /// 在锁内核验操作入口捕获的 Scope 与代次，并仅返回仍属于该上下文的会话。
+    pub(super) async fn mutation_context_for_scope(
+        &self,
+        expected_scope: &AccountScope,
+        expected_gen: u64,
+    ) -> Result<(StoredAccountSession, AccountScope, u64), String> {
+        let (sess, scope, generation) = self.mutation_context().await?;
+        if generation != expected_gen || scope != *expected_scope {
+            return Err("账号会话已切换，请重试".to_owned());
+        }
+        Ok((sess, scope, generation))
+    }
+
+    /// 在同一状态锁内同时校验账号范围、代次与登录态，供 HTTP 前和本地提交前复用。
+    fn session_generation_matches_for_mutation(
+        &self,
+        expected_scope: &AccountScope,
+        expected_gen: u64,
+    ) -> bool {
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        self.session_generation.load(Ordering::SeqCst) == expected_gen && guard.session.is_some()
+        self.session_generation.load(Ordering::SeqCst) == expected_gen
+            && guard
+                .session
+                .as_ref()
+                .and_then(account_scope_from_session)
+                .as_ref()
+                == Some(expected_scope)
     }
 
     /// 确认目标端点确在当前账号范围中，否则拒绝向服务端发起跨账号 PATCH/DELETE。
@@ -84,18 +106,19 @@ impl AccountSyncManager {
             self.schedule_background_reconcile();
             return Err("服务器返回的设备端点与请求不一致；已安排后台重新同步".to_owned());
         }
-        if self.session_generation.load(Ordering::SeqCst) != expected_gen
-            || !self.session_generation_matches_for_mutation(expected_gen)
-        {
-            return Err(
-                "账号会话已切换，服务器已接受变更但未写入本地；请刷新当前账号设备".to_owned(),
-            );
-        }
-        match self
-            .device_repo
-            .upsert_single_account_host(scope, &snapshot, Utc::now())
-            .await
-        {
+        let write_result = {
+            // 与会话安装/注销共用 session_op_lock，保证检查和 SQLite 提交之间不能插入切号。
+            let _op_guard = self.session_op_lock.lock().await;
+            if !self.session_generation_matches_for_mutation(scope, expected_gen) {
+                return Err(
+                    "账号会话已切换，服务器已接受变更但未写入本地；请刷新当前账号设备".to_owned(),
+                );
+            }
+            self.device_repo
+                .upsert_single_account_host(scope, &snapshot, Utc::now())
+                .await
+        };
+        match write_result {
             Ok(device) => {
                 self.refresh_account_cache(scope, device.clone(), expected_gen)
                     .await;
@@ -142,20 +165,36 @@ impl AccountSyncManager {
         });
     }
 
-    /// 服务端优先重命名账号主机：仅发送 `name`，成功后以服务端规范记录更新本地。
+    /// 服务端优先重命名账号主机；兼容入口在调用时捕获上下文，再进入统一的 Scope 约束路径。
     pub async fn rename_synced_device(
         self: &Arc<Self>,
         endpoint_id: &EndpointIdentity,
         new_name: String,
+    ) -> Result<Device, String> {
+        let (_, scope, generation) = self.mutation_context().await?;
+        self.rename_synced_device_for_scope(endpoint_id, new_name, &scope, generation)
+            .await
+    }
+
+    /// 在调用方捕获的 Scope/代次约束下重命名，排队切号后不得重读新会话并发出旧请求。
+    pub async fn rename_synced_device_for_scope(
+        self: &Arc<Self>,
+        endpoint_id: &EndpointIdentity,
+        new_name: String,
+        expected_scope: &AccountScope,
+        expected_gen: u64,
     ) -> Result<Device, String> {
         let trimmed = new_name.trim();
         if trimmed.is_empty() {
             return Err("设备名称不能为空".to_owned());
         }
         let name: String = trimmed.chars().take(64).collect();
-        let _guard = self.sync_lock.lock().await;
-        let (sess, scope, expected_gen) = self.mutation_context().await?;
+        let _guard = self.lock_sync().await;
+        let (sess, scope, generation) = self
+            .mutation_context_for_scope(expected_scope, expected_gen)
+            .await?;
         self.ensure_device_in_scope(&scope, endpoint_id).await?;
+        self.ensure_device_mutation_context(Some(expected_scope), expected_gen)?;
         let req = PatchDeviceRequest {
             name: Some(name),
             ..PatchDeviceRequest::default()
@@ -164,19 +203,35 @@ impl AccountSyncManager {
             .api
             .patch_device(&sess.server_url, &sess.token, endpoint_id.as_str(), &req)
             .await?;
-        self.commit_server_host_view(&scope, endpoint_id, &view, expected_gen)
+        self.commit_server_host_view(&scope, endpoint_id, &view, generation)
             .await
     }
 
-    /// 服务端优先切换收藏状态：仅发送 `favorite`，绝不携带设备名。
+    /// 服务端优先切换收藏状态；兼容入口同样在排队前捕获账号上下文。
     pub async fn set_synced_device_favorite(
         self: &Arc<Self>,
         endpoint_id: &EndpointIdentity,
         favorite: bool,
     ) -> Result<Device, String> {
-        let _guard = self.sync_lock.lock().await;
-        let (sess, scope, expected_gen) = self.mutation_context().await?;
+        let (_, scope, generation) = self.mutation_context().await?;
+        self.set_synced_device_favorite_for_scope(endpoint_id, favorite, &scope, generation)
+            .await
+    }
+
+    /// 仅发送 `favorite`，并在锁内及 HTTP 前复核原始 Scope/代次，绝不携带设备名。
+    pub async fn set_synced_device_favorite_for_scope(
+        self: &Arc<Self>,
+        endpoint_id: &EndpointIdentity,
+        favorite: bool,
+        expected_scope: &AccountScope,
+        expected_gen: u64,
+    ) -> Result<Device, String> {
+        let _guard = self.lock_sync().await;
+        let (sess, scope, generation) = self
+            .mutation_context_for_scope(expected_scope, expected_gen)
+            .await?;
         self.ensure_device_in_scope(&scope, endpoint_id).await?;
+        self.ensure_device_mutation_context(Some(expected_scope), expected_gen)?;
         let req = PatchDeviceRequest {
             favorite: Some(favorite),
             ..PatchDeviceRequest::default()
@@ -185,7 +240,7 @@ impl AccountSyncManager {
             .api
             .patch_device(&sess.server_url, &sess.token, endpoint_id.as_str(), &req)
             .await?;
-        self.commit_server_host_view(&scope, endpoint_id, &view, expected_gen)
+        self.commit_server_host_view(&scope, endpoint_id, &view, generation)
             .await
     }
 
@@ -197,28 +252,10 @@ impl AccountSyncManager {
         expected_scope: &AccountScope,
         expected_gen: u64,
     ) -> Result<Device, String> {
-        let _guard = self.sync_lock.lock().await;
-        let (sess, scope, expected_gen) = {
-            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if self.session_generation.load(Ordering::SeqCst) != expected_gen {
-                return Err("账号会话已切换，请重试".to_owned());
-            }
-            let sess = guard
-                .session
-                .clone()
-                .ok_or_else(|| "请先登录自建服务器账号后再修改账号设备".to_owned())?;
-            let user_id = sess
-                .user_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| "当前账号会话缺少账号范围信息，请重新同步后再试".to_owned())?;
-            let scope = AccountScope::new(&sess.server_url, user_id);
-            if &scope != expected_scope {
-                return Err("账号会话已切换，请重试".to_owned());
-            }
-            (sess, scope, self.session_generation.load(Ordering::SeqCst))
-        };
+        let _guard = self.lock_sync().await;
+        let (sess, scope, generation) = self
+            .mutation_context_for_scope(expected_scope, expected_gen)
+            .await?;
         let current = self
             .device_repo
             .list_account_devices(expected_scope)
@@ -228,6 +265,7 @@ impl AccountSyncManager {
             .find(|device| device.endpoint_id == *endpoint_id)
             .ok_or_else(|| "目标设备不在当前账号的设备范围内，无法切换收藏".to_owned())?;
         let next_favorite = !current.favorite;
+        self.ensure_device_mutation_context(Some(expected_scope), expected_gen)?;
         let req = PatchDeviceRequest {
             favorite: Some(next_favorite),
             ..PatchDeviceRequest::default()
@@ -236,22 +274,33 @@ impl AccountSyncManager {
             .api
             .patch_device(&sess.server_url, &sess.token, endpoint_id.as_str(), &req)
             .await?;
-        if self.session_generation.load(Ordering::SeqCst) != expected_gen
-            || !self.session_generation_matches_for_mutation(expected_gen)
-        {
+        if !self.session_generation_matches_for_mutation(&scope, expected_gen) {
             return Err(
                 "账号会话已切换，服务器已接受变更但未写入本地；请刷新当前账号设备".to_owned(),
             );
         }
-        self.commit_server_host_view(&scope, endpoint_id, &view, expected_gen)
+        self.commit_server_host_view(&scope, endpoint_id, &view, generation)
             .await
     }
 
-    /// 服务端优先设置或清除 WoL：显式三态发送 MAC、广播与端口，避免清除时保留旧端口。
+    /// 服务端优先设置或清除 WoL；兼容入口在排队前捕获 Scope 与代次。
     pub async fn configure_synced_device_wol(
         self: &Arc<Self>,
         endpoint_id: &EndpointIdentity,
         wol: Option<WakeOnLanConfig>,
+    ) -> Result<Device, String> {
+        let (_, scope, generation) = self.mutation_context().await?;
+        self.configure_synced_device_wol_for_scope(endpoint_id, wol, &scope, generation)
+            .await
+    }
+
+    /// 显式三态发送 MAC、广播与端口，并在原始账号约束下执行，避免清除时保留旧端口或跨账号误写。
+    pub async fn configure_synced_device_wol_for_scope(
+        self: &Arc<Self>,
+        endpoint_id: &EndpointIdentity,
+        wol: Option<WakeOnLanConfig>,
+        expected_scope: &AccountScope,
+        expected_gen: u64,
     ) -> Result<Device, String> {
         let req = match &wol {
             Some(config) => {
@@ -270,31 +319,48 @@ impl AccountSyncManager {
                 ..PatchDeviceRequest::default()
             },
         };
-        let _guard = self.sync_lock.lock().await;
-        let (sess, scope, expected_gen) = self.mutation_context().await?;
+        let _guard = self.lock_sync().await;
+        let (sess, scope, generation) = self
+            .mutation_context_for_scope(expected_scope, expected_gen)
+            .await?;
         self.ensure_device_in_scope(&scope, endpoint_id).await?;
+        self.ensure_device_mutation_context(Some(expected_scope), expected_gen)?;
         let view = self
             .api
             .patch_device(&sess.server_url, &sess.token, endpoint_id.as_str(), &req)
             .await?;
-        self.commit_server_host_view(&scope, endpoint_id, &view, expected_gen)
+        self.commit_server_host_view(&scope, endpoint_id, &view, generation)
             .await
     }
 
-    /// 服务端优先解绑删除账号主机：成功后移除账号关联并立即撤销动态同账号信任。
+    /// 服务端优先解绑删除账号主机；兼容入口同样使用调用时的账号上下文。
     pub async fn delete_synced_device(
         self: &Arc<Self>,
         endpoint_id: &EndpointIdentity,
     ) -> Result<(), String> {
-        let _guard = self.sync_lock.lock().await;
-        let (sess, scope, expected_gen) = self.mutation_context().await?;
+        let (_, scope, generation) = self.mutation_context().await?;
+        self.delete_synced_device_for_scope(endpoint_id, &scope, generation)
+            .await
+    }
+
+    /// 成功后移除原始 Scope 的账号关联并立即撤销动态信任；过期上下文不得向新账号发 DELETE。
+    pub async fn delete_synced_device_for_scope(
+        self: &Arc<Self>,
+        endpoint_id: &EndpointIdentity,
+        expected_scope: &AccountScope,
+        expected_gen: u64,
+    ) -> Result<(), String> {
+        let _guard = self.lock_sync().await;
+        let (sess, scope, generation) = self
+            .mutation_context_for_scope(expected_scope, expected_gen)
+            .await?;
         self.ensure_device_in_scope(&scope, endpoint_id).await?;
+        self.ensure_device_mutation_context(Some(expected_scope), expected_gen)?;
         self.api
             .delete_device(&sess.server_url, &sess.token, endpoint_id.as_str())
             .await?;
-        if self.session_generation.load(Ordering::SeqCst) != expected_gen
-            || !self.session_generation_matches_for_mutation(expected_gen)
-        {
+        let _op_guard = self.session_op_lock.lock().await;
+        if !self.session_generation_matches_for_mutation(&scope, generation) {
             return Err("账号会话已切换，服务器已接受删除但未修改当前设备簿".to_owned());
         }
         if let Err(err) = self
@@ -302,25 +368,35 @@ impl AccountSyncManager {
             .remove_single_account_host(&scope, endpoint_id)
             .await
         {
+            drop(_op_guard);
             self.schedule_background_reconcile();
             return Err(format!(
                 "服务器已接受删除，但移除本地关联失败：{err}；已安排后台重新同步"
             ));
         }
         {
+            // 内存清理与代次/Scope 核验必须位于同一状态锁内，避免旧 DELETE 清掉新账号的信任端点。
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let current_scope = guard.session.as_ref().and_then(account_scope_from_session);
+            if self.session_generation.load(Ordering::SeqCst) != generation
+                || current_scope.as_ref() != Some(&scope)
+            {
+                drop(_op_guard);
+                self.schedule_background_reconcile();
+                return Err("账号会话已切换，旧删除已完成但未清理当前会话状态".to_string());
+            }
             guard.synced_endpoints.retain(|ep| ep != endpoint_id);
             guard.peer_hints.remove(endpoint_id.as_str());
         }
-        let _ = self.apply_effective_access_policy();
+        drop(_op_guard);
+        self.apply_effective_access_policy()?;
         if let Some(rt) = self.runtime_weak.get().and_then(std::sync::Weak::upgrade) {
             let devices = self
                 .device_repo
                 .list_account_devices(&scope)
                 .await
                 .unwrap_or_default();
-            if rt.set_cached_devices_for_current_session(Some(scope.clone()), expected_gen, devices)
-            {
+            if rt.set_cached_devices_for_current_session(Some(scope.clone()), generation, devices) {
                 let _ = rt
                     .window_cmd_tx
                     .send(WindowCommand::RefreshConsoleSnapshots);
@@ -332,136 +408,41 @@ impl AccountSyncManager {
     /// 用户显式触发本机主机重新绑定：独立桌面直接 `rebind: true` 注册；
     /// 委派桌面通过显式 `RebindLocalHost` IPC 由系统服务 `H` 完成并等待真实确认快照。
     pub async fn rebind_local_host(self: &Arc<Self>) -> Result<(), String> {
-        let expected_gen = self.session_generation.load(Ordering::SeqCst);
-        let sess = {
-            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            guard
-                .session
-                .clone()
-                .ok_or_else(|| "请先登录自建服务器账号后再重新绑定本机".to_owned())?
-        };
+        // 在任何等待前捕获目标账号与代次；独立模式与委派模式共用同一约束。
+        let (sess, scope, expected_gen) = self.mutation_context().await?;
         if let Some(svc) = &self.service_host {
             let fresh_result = svc
                 .rebind_local_host(&sess.server_url, sess.user_id.as_deref())
                 .await;
-            if self.session_generation.load(Ordering::SeqCst) != expected_gen
-                || !self.session_generation_matches_for_mutation(expected_gen)
-            {
+            let fresh_snapshot = fresh_result?;
+            if !self.session_generation_matches_for_mutation(&scope, expected_gen) {
                 return Err("账号会话已切换，重绑定已取消".to_owned());
             }
-            let fresh_snapshot = fresh_result?;
             if fresh_snapshot.local_host_binding_state
                 != Some(nndesk_infrastructure::HostCloudBindingStateDto::Bound)
             {
                 return Err("系统服务尚未确认本机已恢复账号绑定状态，请稍后重试".to_owned());
             }
-            self.set_local_host_unbound(false);
-            let _ = self.register_local_and_sync_with_rebind(false).await;
+            self.ensure_device_mutation_context(Some(&scope), expected_gen)
+                .map_err(|_| "账号会话已切换，重绑定已取消".to_string())?;
+            self.set_local_host_unbound_if_generation(expected_gen, false)?;
+            self.register_local_and_sync_with_rebind_for_scope(false, &scope, expected_gen)
+                .await?;
+            self.ensure_device_mutation_context(Some(&scope), expected_gen)
+                .map_err(|_| "账号会话已切换，重绑定已取消".to_string())?;
             if let Some(rt) = self.runtime_weak.get().and_then(std::sync::Weak::upgrade) {
                 let _ = rt.refresh_devices_cache_from_source().await;
             }
             return Ok(());
         }
-        self.register_local_and_sync_with_rebind(true).await?;
-        self.set_local_host_unbound(false);
+        // 注册事务内部双重核验并仅在真实成功后清解绑标记；此处绝不能把 Ok(0) 再清成成功。
+        self.register_local_and_sync_with_rebind_for_scope(true, &scope, expected_gen)
+            .await?;
+        self.ensure_device_mutation_context(Some(&scope), expected_gen)
+            .map_err(|_| "账号会话已切换，重绑定已取消".to_string())?;
         if let Some(rt) = self.runtime_weak.get().and_then(std::sync::Weak::upgrade) {
             let _ = rt.refresh_devices_cache_from_source().await;
         }
         Ok(())
     }
-
-    /// 读取当前账号（已登录且有账号范围）或本地来源的可操作设备投影；
-    /// 账号态仅以 mDNS 补全匹配端点的在线与直连地址，不改写服务端名称/收藏/WoL，也不注入无关局域网节点。
-    pub(crate) async fn load_actionable_devices(&self) -> Result<Vec<Device>, String> {
-        let runtime = self.runtime_weak.get().and_then(std::sync::Weak::upgrade);
-        if let Some(scope) = self.active_account_scope() {
-            let mut devices = self
-                .device_repo
-                .list_account_devices(&scope)
-                .await
-                .map_err(|err| format!("读取账号设备列表失败：{err}"))?;
-            if let Some(rt) = &runtime
-                && let Some(mdns) = &rt.lan_discovery
-            {
-                let discovery: &dyn LanDiscovery = mdns.as_ref();
-                if let Ok(peers) = discovery.discovered_peers().await {
-                    for peer in peers {
-                        if let Some(dev) = devices
-                            .iter_mut()
-                            .find(|dev| dev.endpoint_id == peer.endpoint_id)
-                        {
-                            dev.mark_online(peer.addresses, peer.discovered_at);
-                        }
-                    }
-                }
-            }
-            sort_actionable_devices(&mut devices);
-            return Ok(devices);
-        }
-
-        // 未登录时只读取显式本地/旧版本地来源，再与实时 mDNS 局域网节点合并；
-        // 绝不把账号隔离的 `account_only` 设备泄漏到离线列表。
-        let mut devices = self
-            .device_repo
-            .list_local_devices()
-            .await
-            .map_err(|err| format!("读取本地设备列表失败：{err}"))?;
-        if let Some(rt) = &runtime
-            && let Some(mdns) = &rt.lan_discovery
-        {
-            let discovery: &dyn LanDiscovery = mdns.as_ref();
-            if let Ok(peers) = discovery.discovered_peers().await {
-                for peer in peers {
-                    let clean_lan_name = nndesk_application::clean_peer_display_name_for_os(
-                        &peer.device_name,
-                        peer.os,
-                    );
-                    if let Some(existing) = devices
-                        .iter_mut()
-                        .find(|dev| dev.endpoint_id == peer.endpoint_id)
-                    {
-                        existing.mark_online(peer.addresses, peer.discovered_at);
-                        if nndesk_application::is_placeholder_device_name(&existing.name)
-                            && !nndesk_application::is_placeholder_device_name(&peer.device_name)
-                            && existing.name != clean_lan_name
-                        {
-                            existing.name = clean_lan_name;
-                        }
-                    } else if let Ok(mut discovered) = Device::new(
-                        clean_lan_name,
-                        peer.endpoint_id.clone(),
-                        peer.os,
-                        peer.discovered_at,
-                    ) {
-                        let identity = blake3::hash(peer.endpoint_id.as_str().as_bytes());
-                        discovered.id = nndesk_domain::DeviceId(Uuid::from_bytes(
-                            *identity
-                                .as_bytes()
-                                .first_chunk::<16>()
-                                .expect("BLAKE3 固定 32 字节"),
-                        ));
-                        discovered.discovery_source = DeviceDiscoverySource::LanMdns;
-                        discovered.status = DeviceStatus::Online;
-                        discovered.lan_addresses = peer.addresses;
-                        discovered.last_seen_at = Some(peer.discovered_at);
-                        devices.push(discovered);
-                    }
-                }
-            }
-        }
-        sort_actionable_devices(&mut devices);
-        Ok(devices)
-    }
-}
-
-/// 设备列表统一排序：收藏置顶、在线优先、名称不区分大小写。
-fn sort_actionable_devices(devices: &mut [Device]) {
-    devices.sort_by(|lhs, rhs| {
-        rhs.favorite
-            .cmp(&lhs.favorite)
-            .then_with(|| {
-                (rhs.status == DeviceStatus::Online).cmp(&(lhs.status == DeviceStatus::Online))
-            })
-            .then_with(|| lhs.name.to_lowercase().cmp(&rhs.name.to_lowercase()))
-    });
 }

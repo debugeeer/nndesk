@@ -4,10 +4,14 @@
 //!
 //! @author kongweiguang
 
+#[path = "account_sync_identity.rs"]
+mod identity;
 #[path = "account_sync_mutations.rs"]
 mod mutations;
 #[path = "account_sync_names.rs"]
 mod names;
+#[path = "account_sync_projection.rs"]
+mod projection;
 #[path = "account_sync_registration.rs"]
 mod registration;
 #[path = "account_sync_relay.rs"]
@@ -55,6 +59,9 @@ pub(crate) const ACCOUNT_SESSION_VAULT_KEY: &str = "nndesk/account/session/v1";
 /// 显式注销后若无法删除 Vault 条目，则回写该墓碑标记覆盖旧凭据，确保下次启动不会静默恢复已注销会话。
 pub(crate) const ACCOUNT_SESSION_LOGOUT_MARKER_JSON: &[u8] = br#"{"state":"logged_out"}"#;
 pub(crate) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+
+/// 同步锁获取前的一次性测试门控；生产路径始终为 `None`，不改变锁语义。
+type SyncLockTestHook = Arc<dyn Fn() + Send + Sync + 'static>;
 
 /// 判断 Vault 原始字节是否为显式注销墓碑标记；仅接受固定 state 字符串，避免误判正常会话 JSON。
 fn is_logged_out_session_marker(raw: &[u8]) -> bool {
@@ -119,6 +126,27 @@ pub(crate) struct DiscoveredRelayInfo {
     pub(crate) nat_discovery: Option<nndesk_infrastructure::cloud::server_client::NatDiscovery>,
 }
 
+/// 账号身份的显式三态；缺少 `user_id` 的旧会话不得被降级成未登录本地分支。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum AccountIdentityState {
+    SignedOut {
+        generation: u64,
+    },
+    PendingIdentity {
+        generation: u64,
+    },
+    Confirmed {
+        scope: AccountScope,
+        generation: u64,
+    },
+}
+
+/// 本地设备写的双锁守卫；字段仅用于在调用方作用域结束时按相反顺序释放。
+pub(crate) struct LocalDeviceMutationGuards<'a> {
+    _sync_guard: tokio::sync::MutexGuard<'a, ()>,
+    _session_op_guard: tokio::sync::MutexGuard<'a, ()>,
+}
+
 /// 账号同步运行时共享内存状态。
 #[derive(Default)]
 pub(crate) struct AccountRuntimeState {
@@ -150,6 +178,10 @@ pub struct AccountSyncManager {
     pub(crate) allow_same_account: Mutex<bool>,
     pub(crate) device_name: Mutex<String>,
     pub(crate) sync_lock: AsyncMutex<()>,
+    /// 仅供并发回归测试在锁获取前确定性暂停一次操作，避免依赖定时睡眠猜测排队时序。
+    next_sync_lock_hook: Mutex<Option<SyncLockTestHook>>,
+    /// 离线恢复完成观察点，仅供测试以通知代替状态轮询。
+    next_offline_restore_hook: Mutex<Option<SyncLockTestHook>>,
     /// 串行化 `base_policy` / `allow_same_account` 更新与向 `host_orchestrator` 发布有效策略，
     /// 避免并发云端同步与本地开关竞态导致已关闭的 `allow_incoming` 被旧策略覆盖。
     pub(crate) policy_apply_lock: Mutex<()>,
@@ -199,6 +231,8 @@ impl AccountSyncManager {
             allow_same_account: Mutex::new(init.allow_same_account),
             device_name: Mutex::new(clean_name),
             sync_lock: AsyncMutex::new(()),
+            next_sync_lock_hook: Mutex::new(None),
+            next_offline_restore_hook: Mutex::new(None),
             policy_apply_lock: Mutex::new(()),
             settings_save_lock: OnceLock::new(),
             runtime_weak: OnceLock::new(),
@@ -206,6 +240,62 @@ impl AccountSyncManager {
             session_generation: AtomicU64::new(0),
             session_op_lock: AsyncMutex::new(()),
         }))
+    }
+
+    /// 安装下一次同步锁获取前的测试门控；门控取出后自动失效，避免影响后续登录或心跳。
+    #[doc(hidden)]
+    pub fn set_next_sync_lock_hook_for_test(&self, hook: Arc<dyn Fn() + Send + Sync + 'static>) {
+        *self
+            .next_sync_lock_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(hook);
+    }
+
+    /// 安装离线恢复完成的一次性测试通知，避免以墙钟轮询猜测异步恢复是否结束。
+    #[doc(hidden)]
+    pub fn set_next_offline_restore_hook_for_test(
+        &self,
+        hook: Arc<dyn Fn() + Send + Sync + 'static>,
+    ) {
+        *self
+            .next_offline_restore_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(hook);
+    }
+
+    /// 取出并执行离线恢复完成观察点；生产路径无观察点时为空操作。
+    pub(crate) fn run_next_offline_restore_hook_for_test(&self) {
+        let hook = self
+            .next_offline_restore_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// 统一同步锁获取入口，在真实排队前执行一次性测试观察点；生产无观察点时与直接加锁等价。
+    pub(crate) async fn lock_sync(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        let hook = self
+            .next_sync_lock_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        self.sync_lock.lock().await
+    }
+
+    /// 为本地设备写获取 `sync_lock -> session_op_lock`，阻止检查与 SQLite 提交之间发生会话切换。
+    pub(crate) async fn lock_local_device_mutation(&self) -> LocalDeviceMutationGuards<'_> {
+        let sync_guard = self.lock_sync().await;
+        let session_op_guard = self.session_op_lock.lock().await;
+        LocalDeviceMutationGuards {
+            _sync_guard: sync_guard,
+            _session_op_guard: session_op_guard,
+        }
     }
 
     /// 注入桌面端设置持久化串行锁，保证后台中继自动切换与用户设置保存队列互斥不丢修订。
@@ -223,7 +313,7 @@ impl AccountSyncManager {
     /// 设计约束：加载与写入内存会话在 `session_op_lock` 下推进 `session_generation` 并清除旧动态信任；
     /// 显式注销墓碑直接跳过恢复；等待 `api.me`/`health` 后若代次已变化则放弃过期覆盖。
     pub async fn restore_saved_session(self: &Arc<Self>) {
-        let (mut stored, expected_gen) = {
+        let (stored, expected_gen) = {
             let _op_guard = self.session_op_lock.lock().await;
             let Ok(Some(raw)) = self.vault.load_secret(ACCOUNT_SESSION_VAULT_KEY).await else {
                 return;
@@ -275,20 +365,13 @@ impl AccountSyncManager {
             }
             (stored, next_gen)
         };
-        match self.api.me(&stored.server_url, &stored.token).await {
-            Ok(me) => {
+        match self.recover_account_identity(expected_gen).await {
+            Ok(_) => {
                 if !self.session_generation_matches(expected_gen) {
                     debug!("账号会话在启动恢复期间已被新登录或注销替代，忽略过期的恢复响应");
                     return;
                 }
-                if stored.user_id.is_none() {
-                    stored.user_id = Some(me.id.clone());
-                    if let Err(err) = self.persist_restored_user_id(expected_gen, &stored).await {
-                        warn!("回填并持久化账号用户 ID 失败：{err}");
-                        return;
-                    }
-                }
-                info!(username = %me.username, "已自动恢复自建服务器账号登录态");
+                info!(username = %stored.username, "已自动恢复自建服务器账号登录态");
                 if let Ok((health, _)) = self.api.health(&stored.server_url).await {
                     if self.session_generation.load(Ordering::SeqCst) != expected_gen {
                         return;
@@ -338,6 +421,7 @@ impl AccountSyncManager {
                         let _ = rt.refresh_devices_cache_from_source().await;
                     }
                 }
+                self.run_next_offline_restore_hook_for_test();
             }
         }
     }
@@ -362,6 +446,9 @@ impl AccountSyncManager {
                 };
                 if local_host_unbound {
                     sync_summary.push_str(" · 本机已解绑，请重新绑定");
+                }
+                if account_scope_from_session(sess).is_none() {
+                    sync_summary = "账号身份尚未确认，请联网同步后重试".to_string();
                 }
                 let advertised_relay_url = sess
                     .relay_url
@@ -434,6 +521,8 @@ impl AccountSyncManager {
         device_name: String,
         push_to_service: bool,
     ) -> Result<(), String> {
+        // 跨进程保存/推送前剥离可重算的动态记录，避免它们被 Host 持久化成静态授权。
+        let policy = strip_dynamic_same_account_trusted_peers(policy);
         policy
             .validate()
             .map_err(|err| format!("更新被控端访问策略失败：{err}"))?;
@@ -596,6 +685,43 @@ impl AccountSyncManager {
         clear_result.map(|_| ())
     }
 
+    /// 在同一状态锁内读取身份三态与代次，避免会话切换造成 Scope/代次撕裂。
+    pub(crate) fn account_identity_state(&self) -> AccountIdentityState {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let generation = self.session_generation.load(Ordering::SeqCst);
+        match guard.session.as_ref() {
+            None => AccountIdentityState::SignedOut { generation },
+            Some(session) => match account_scope_from_session(session) {
+                Some(scope) => AccountIdentityState::Confirmed { scope, generation },
+                None => AccountIdentityState::PendingIdentity { generation },
+            },
+        }
+    }
+
+    /// 读取设备写操作上下文；身份待确认时返回可恢复提示，绝不回退本地写删分支。
+    pub(crate) fn device_mutation_context(&self) -> Result<(Option<AccountScope>, u64), String> {
+        match self.account_identity_state() {
+            AccountIdentityState::SignedOut { generation } => Ok((None, generation)),
+            AccountIdentityState::Confirmed { scope, generation } => Ok((Some(scope), generation)),
+            AccountIdentityState::PendingIdentity { .. } => {
+                Err("账号身份尚未确认，请联网同步后重试".to_string())
+            }
+        }
+    }
+
+    /// 在本地提交前复核操作入口的身份与代次，未登录与已确认账号之间发生切换时拒绝旧写入。
+    pub(crate) fn ensure_device_mutation_context(
+        &self,
+        expected_scope: Option<&AccountScope>,
+        expected_gen: u64,
+    ) -> Result<(), String> {
+        let (current_scope, current_gen) = self.device_mutation_context()?;
+        if current_gen != expected_gen || current_scope.as_ref() != expected_scope {
+            return Err("账号会话已切换，请重试".to_string());
+        }
+        Ok(())
+    }
+
     /// 返回当前登录会话限定的服务器与用户范围；缺少迁移用户 ID 时不猜测账号归属。
     pub fn active_account_scope(&self) -> Option<AccountScope> {
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -614,6 +740,12 @@ impl AccountSyncManager {
             guard.session.as_ref().and_then(account_scope_from_session),
             self.session_generation.load(Ordering::SeqCst),
         )
+    }
+
+    /// 返回注册请求实际使用的桌面端点，供测试 mock 回显服务端响应，避免写死无关端点。
+    #[doc(hidden)]
+    pub fn registering_endpoint_id_for_test(&self) -> EndpointIdentity {
+        self.endpoint.local_endpoint_id()
     }
 
     /// 返回当前对外主机端点：委派模式使用系统服务 `H`，独立模式使用桌面进程 `V`。

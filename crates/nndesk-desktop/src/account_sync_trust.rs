@@ -20,11 +20,12 @@ use nndesk_application::ports::{
 };
 use nndesk_domain::{
     AccessMode, AccessPolicy, AccountHostSnapshot, AccountScope, CloudControllerEntry,
-    EndpointIdentity, TrustRecord,
+    EndpointIdentity, SAME_ACCOUNT_HOST_TRUST_LABEL, SAME_ACCOUNT_MOBILE_TRUST_LABEL, TrustRecord,
+    is_dynamic_same_account_trust_label,
 };
 use tracing::{debug, warn};
 
-use super::AccountSyncManager;
+use super::{AccountSyncManager, account_scope_from_session};
 use crate::server_client::{
     ServerDevicesListResponse, is_controller_device_view, server_device_to_host_snapshot,
 };
@@ -40,7 +41,8 @@ const KNOWN_PEER_SYNC_DEBOUNCE: Duration = Duration::from_millis(500);
 /// 防止跨进程移交策略时将动态条目污染为静态持久化白名单。
 pub(crate) fn strip_dynamic_same_account_trusted_peers(mut policy: AccessPolicy) -> AccessPolicy {
     policy.trusted_peers.retain(|tp| {
-        tp.display_name != "同账号信任设备" && tp.display_name != "同账号信任移动设备"
+        // 撤销记录是禁止动态补活的墓碑，即使使用保留标签也必须跨进程保留。
+        tp.revoked || !is_dynamic_same_account_trust_label(&tp.display_name)
     });
     policy
 }
@@ -163,6 +165,8 @@ impl AccountSyncManager {
 
         // 原子对账失败必须向上返回，不得发布部分状态或推进 last_synced_instant。
         let reconciled_devices = if let Some(scope) = &scope {
+            // 对账写事务与会话安装/注销串行，避免检查后、提交前插入账号切换。
+            let _op_guard = self.session_op_lock.lock().await;
             if is_stale() {
                 return Ok(None);
             }
@@ -174,6 +178,7 @@ impl AccountSyncManager {
             if is_stale() {
                 return Ok(None);
             }
+            drop(_op_guard);
             Some(devices)
         } else {
             None
@@ -210,9 +215,11 @@ impl AccountSyncManager {
         if !self.session_generation_matches(expected_gen) {
             return Ok(false);
         }
-        let scope = self.active_account_scope();
+        let scope = self
+            .active_account_scope()
+            .ok_or_else(|| "账号身份尚未确认，请联网同步后重试".to_string())?;
         let Some(prepared) = self
-            .prepare_cloud_sync(cloud, scope.clone(), expected_gen, true)
+            .prepare_cloud_sync(cloud, Some(scope.clone()), expected_gen, true)
             .await?
         else {
             return Ok(false);
@@ -249,7 +256,7 @@ impl AccountSyncManager {
         // 使此前已开始但尚未提交的后台刷新被拒绝。
         if let Some(devices) = reconciled_devices
             && let Some(rt) = self.runtime_weak.get().and_then(std::sync::Weak::upgrade)
-            && rt.set_cached_devices_for_current_session(scope, expected_gen, devices)
+            && rt.set_cached_devices_for_current_session(Some(scope), expected_gen, devices)
         {
             let _ = rt
                 .window_cmd_tx
@@ -281,38 +288,39 @@ impl AccountSyncManager {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        policy.trusted_peers.retain(|tp| {
-            tp.display_name != "同账号信任设备" && tp.display_name != "同账号信任移动设备"
-        });
+        policy
+            .trusted_peers
+            .retain(|tp| tp.revoked || !is_dynamic_same_account_trust_label(&tp.display_name));
         let allow_same = *self
             .allow_same_account
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let (signed_in, synced_eps, controller_eps) = {
+        let (identity_confirmed, local_unbound, synced_eps, controller_eps) = {
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             (
-                guard.session.is_some(),
+                guard
+                    .session
+                    .as_ref()
+                    .and_then(account_scope_from_session)
+                    .is_some(),
+                guard.local_host_unbound,
                 guard.synced_endpoints.clone(),
                 guard.controller_endpoints.clone(),
             )
         };
 
-        if signed_in && allow_same {
+        if identity_confirmed && allow_same && !local_unbound {
             let now = Utc::now();
             for (ep, label) in synced_eps
                 .into_iter()
-                .map(|ep| (ep, "同账号信任设备"))
+                .map(|ep| (ep, SAME_ACCOUNT_HOST_TRUST_LABEL))
                 .chain(
                     controller_eps
                         .into_iter()
-                        .map(|ep| (ep, "同账号信任移动设备")),
+                        .map(|ep| (ep, SAME_ACCOUNT_MOBILE_TRUST_LABEL)),
                 )
             {
-                if !policy
-                    .trusted_peers
-                    .iter()
-                    .any(|tp| tp.peer_endpoint == ep && !tp.revoked)
-                {
+                if !policy.trusted_peers.iter().any(|tp| tp.peer_endpoint == ep) {
                     policy.trusted_peers.push(TrustRecord {
                         peer_endpoint: ep,
                         display_name: label.to_owned(),
@@ -353,13 +361,18 @@ impl AccountSyncManager {
         if is_statically_trusted {
             return;
         }
-        let signed_in = self
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .session
-            .is_some();
-        if !signed_in {
+        let (identity_confirmed, local_unbound) = {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                guard
+                    .session
+                    .as_ref()
+                    .and_then(account_scope_from_session)
+                    .is_some(),
+                guard.local_host_unbound,
+            )
+        };
+        if !identity_confirmed || local_unbound {
             return;
         }
 
@@ -374,6 +387,9 @@ impl AccountSyncManager {
             let Some(sess) = guard.session.clone() else {
                 return;
             };
+            if account_scope_from_session(&sess).is_none() || guard.local_host_unbound {
+                return;
+            }
             let known_cloud =
                 guard.synced_endpoints.contains(peer) || guard.controller_endpoints.contains(peer);
             let debounce = if known_cloud {
@@ -399,7 +415,9 @@ impl AccountSyncManager {
         {
             Ok(Ok(cloud_resp)) => match self.merge_cloud_devices(expected_gen, &cloud_resp).await {
                 Ok(true) => {
-                    let _ = self.apply_effective_access_policy();
+                    if let Err(err) = self.apply_effective_access_policy() {
+                        warn!("入站预检后发布有效访问策略失败：{err}");
+                    }
                 }
                 Ok(false) => {
                     debug!("入站预检云端响应属于已过期账号会话代次，已丢弃");

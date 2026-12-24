@@ -20,7 +20,7 @@ use uuid::Uuid;
 #[path = "ui_bridge_app_edit_wait.rs"]
 mod app_edit_wait;
 
-use super::{DesktopUiBridge, await_off_gui};
+use super::{DesktopUiBridge, await_off_gui, devices::resolve_device_for_action};
 use crate::{runtime::WindowCommand, session_bridge::is_real_gui_thread};
 
 impl DesktopUiBridge {
@@ -188,6 +188,7 @@ impl DesktopUiBridge {
         if is_real_gui_thread() {
             return Err("内部安全拦截：禁止在 GPUI 主渲染线程同步等待网络或磁盘 I/O".into());
         }
+        let (expected_scope, expected_gen) = self.runtime.account_sync.device_mutation_context()?;
         let discovered = self
             .runtime
             .resolve_device_record(device_id)
@@ -198,14 +199,31 @@ impl DesktopUiBridge {
             if !app_edit_wait::begin_edit(&state) {
                 return Err("等待后台异步操作响应超时".into());
             }
+            let _mutation_guards = rt.account_sync.lock_local_device_mutation().await;
             let id = match discovered {
-                Some(device) => rt
-                    .directory
-                    .ensure_device_persisted(&device)
-                    .await
-                    .map_err(|err| err.to_string())?,
-                None => device_id,
+                Some(device) => {
+                    if expected_scope.is_some() {
+                        let (visible, _, _) = resolve_device_for_action(&rt, device_id).await?;
+                        visible.id
+                    } else {
+                        rt.account_sync
+                            .ensure_device_mutation_context(None, expected_gen)?;
+                        let persisted_id = rt
+                            .directory
+                            .ensure_device_persisted(&device)
+                            .await
+                            .map_err(|err| err.to_string())?;
+                        let (visible, _, _) = resolve_device_for_action(&rt, persisted_id).await?;
+                        visible.id
+                    }
+                }
+                None => {
+                    let (visible, _, _) = resolve_device_for_action(&rt, device_id).await?;
+                    visible.id
+                }
             };
+            rt.account_sync
+                .ensure_device_mutation_context(expected_scope.as_ref(), expected_gen)?;
             let updated = apply(rt.directory.clone(), id)
                 .await
                 .map_err(|err| err.to_string())?;

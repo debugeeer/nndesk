@@ -34,6 +34,13 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[path = "suites/account_identity_and_trust_regressions.rs"]
+mod account_identity_and_trust_regressions;
+#[path = "suites/local_account_only_favorite_regression.rs"]
+mod local_account_only_favorite_regression;
+#[path = "suites/queued_account_mutation_regressions.rs"]
+mod queued_account_mutation_regressions;
+
 #[derive(Default)]
 struct SyncMockState {
     users: HashMap<String, String>,
@@ -49,9 +56,12 @@ struct SyncMockState {
     canonical_patch_name: Option<String>,
     devices_override: Option<Vec<Value>>,
     fail_list: bool,
+    fail_me: bool,
+    me_requests: usize,
     register_name_override: Option<String>,
     list_gate: Option<(tokio::sync::oneshot::Sender<()>, Arc<tokio::sync::Notify>)>,
     login_gate: Option<(tokio::sync::oneshot::Sender<()>, Arc<tokio::sync::Notify>)>,
+    me_gate: Option<(tokio::sync::oneshot::Sender<()>, Arc<tokio::sync::Notify>)>,
 }
 
 async fn spawn_sync_mock() -> (
@@ -140,6 +150,16 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<Mutex<SyncMockState>>) {
             let _ = entered.send(());
             release.notified().await;
         }
+    } else if method == "GET" && path == "/api/v1/auth/me" {
+        let gate = state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .me_gate
+            .take();
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            release.notified().await;
+        }
     }
     let (status, resp) = route(&method, &path, bearer.as_deref(), &body, &state);
     let payload = serde_json::to_vec(&resp).unwrap_or_default();
@@ -200,6 +220,13 @@ fn route(
             )
         }
         ("GET", "/api/v1/auth/me") => {
+            guard.me_requests += 1;
+            if guard.fail_me {
+                return (
+                    "500 Internal Server Error",
+                    json!({ "error": { "code": "internal", "message": "模拟身份接口离线" } }),
+                );
+            }
             let Some(username) = bearer.and_then(|t| guard.tokens.get(t)).cloned() else {
                 return (
                     "401 Unauthorized",

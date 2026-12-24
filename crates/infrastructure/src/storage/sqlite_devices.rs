@@ -13,7 +13,7 @@ use std::{
 
 use chrono::Utc;
 use nndesk_application::AppError;
-use nndesk_domain::{Device, DeviceId};
+use nndesk_domain::{Device, DeviceId, LocalDeviceProvenance};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use tokio::task;
 use uuid::Uuid;
@@ -46,6 +46,7 @@ enum SaveScope {
     Full,
     Details,
     Ensure,
+    ExplicitLocal,
 }
 
 /// SQLite 设备簿仓储适配器，内部以互斥连接封装并在 Tokio 阻塞池中执行磁盘事务。
@@ -195,6 +196,13 @@ impl SqliteDeviceRepository {
     /// 仅显式完整保存覆盖应用；日常元数据刷新和发现认领均不能回写旧列表。
     async fn save_scoped(&self, device: &Device, scope: SaveScope) -> Result<DeviceId, AppError> {
         validate_device_for_persistence(device)?;
+        if scope == SaveScope::ExplicitLocal && !device.favorite {
+            return Err(InfraError::invalid_input(
+                "device.favorite",
+                "首次显式本地添加必须保持收藏状态",
+            )
+            .into());
+        }
         let repo = self.clone();
         let device = device.clone();
         run_blocking("保存设备聚合", move || {
@@ -216,6 +224,72 @@ impl SqliteDeviceRepository {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| InfraError::database("开启保存设备事务", err.to_string()))?;
 
+            if scope == SaveScope::ExplicitLocal {
+                let existing: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT id, local_provenance FROM devices WHERE endpoint_id = ?1",
+                        [device.endpoint_id.as_str()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|err| InfraError::database("查找显式本地设备", err.to_string()))?;
+                if let Some((saved_id, provenance)) = existing {
+                    if provenance != LocalDeviceProvenance::AccountOnly.as_str() {
+                        return Err(InfraError::Conflict {
+                            reason: "设备已变为本地可见记录，请刷新后重试".to_string(),
+                        });
+                    }
+                    let device_id = Uuid::parse_str(&saved_id)
+                        .map(DeviceId)
+                        .map_err(|err| InfraError::database("解析本地设备主键", err.to_string()))?;
+                    // 只更新本次合法来源的基础字段；主键、创建时间、分组、备注、画质、页签及子表均原样保留。
+                    let affected = tx
+                        .execute(
+                            "UPDATE devices SET
+                                name = ?1, os = ?2, status = ?3, discovery_source = ?4,
+                                favorite = ?5, lan_addresses_json = ?6, last_seen_at = ?7,
+                                updated_at = ?8, wol_mac = ?9, wol_broadcast_addr = ?10,
+                                wol_port = ?11, local_provenance = 'explicit_local'
+                             WHERE id = ?12 AND local_provenance = 'account_only'",
+                            params![
+                                device.name,
+                                encode_device_os(device.os),
+                                encode_device_status(device.status),
+                                encode_discovery_source(device.discovery_source),
+                                i64::from(device.favorite),
+                                lan_addresses_json,
+                                device.last_seen_at.map(|ts| ts.to_rfc3339()),
+                                device.updated_at.to_rfc3339(),
+                                wol_mac,
+                                wol_broadcast,
+                                wol_port,
+                                saved_id,
+                            ],
+                        )
+                        .map_err(|err| map_sqlite_write_error("提升隐藏账号设备", err))?;
+                    if affected != 1 {
+                        return Err(InfraError::Conflict {
+                            reason: "设备来源在事务内发生变化，请刷新后重试".to_string(),
+                        });
+                    }
+                    tx.commit()
+                        .map_err(|err| InfraError::database("提交本地设备提升", err.to_string()))?;
+                    return Ok(device_id);
+                }
+                // endpoint 未命中时也不允许通用 upsert 吞掉主键冲突或保留旧来源标记。
+                let id_conflict: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM devices WHERE id = ?1)",
+                        [device.id.to_string()],
+                        |row| row.get(0),
+                    )
+                    .map_err(|err| InfraError::database("核对本地设备主键", err.to_string()))?;
+                if id_conflict {
+                    return Err(InfraError::Conflict {
+                        reason: "显式本地设备主键已被其他记录占用".to_string(),
+                    });
+                }
+            }
             if scope == SaveScope::Ensure {
                 let saved: Option<String> = tx.query_row("SELECT id FROM devices WHERE endpoint_id=?1", [device.endpoint_id.as_str()], |row| row.get(0)).optional().map_err(|err| InfraError::database("查找已有节点", err.to_string()))?;
                 if let Some(saved) = saved {
@@ -226,11 +300,12 @@ impl SqliteDeviceRepository {
                 "INSERT INTO devices (
                     id, name, endpoint_id, os, status, discovery_source, favorite,
                     lan_addresses_json, last_seen_at, created_at, updated_at,
-                    wol_mac, wol_broadcast_addr, wol_port, default_profile_json, notes, last_app_tab
+                    wol_mac, wol_broadcast_addr, wol_port, default_profile_json, notes,
+                    last_app_tab, local_provenance
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                     ?8, ?9, ?10, ?11,
-                    ?12, ?13, ?14, ?15, ?16, ?17
+                    ?12, ?13, ?14, ?15, ?16, ?17, ?18
                  )
                  ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
@@ -248,7 +323,7 @@ impl SqliteDeviceRepository {
                     wol_port = excluded.wol_port,
                     default_profile_json = excluded.default_profile_json,
                     notes = excluded.notes,
-                    last_app_tab = CASE WHEN ?18 THEN excluded.last_app_tab ELSE devices.last_app_tab END",
+                    last_app_tab = CASE WHEN ?19 THEN excluded.last_app_tab ELSE devices.last_app_tab END",
                 params![
                     device.id.to_string(),
                     device.name,
@@ -267,6 +342,11 @@ impl SqliteDeviceRepository {
                     default_profile_json,
                     device.notes,
                     device.last_app_tab.as_str(),
+                    if scope == SaveScope::ExplicitLocal {
+                        LocalDeviceProvenance::ExplicitLocal.as_str()
+                    } else {
+                        LocalDeviceProvenance::LegacyUnknown.as_str()
+                    },
                     scope == SaveScope::Full,
                 ],
             );

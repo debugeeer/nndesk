@@ -105,6 +105,23 @@ fn constant_time_eq(lhs: &[u8], rhs: &[u8]) -> bool {
     diff == 0
 }
 
+/// 同账号受控主机的动态信任展示标签。
+pub const SAME_ACCOUNT_HOST_TRUST_LABEL: &str = "同账号信任设备";
+/// 桌面端同账号移动主控的动态信任展示标签。
+pub const SAME_ACCOUNT_MOBILE_TRUST_LABEL: &str = "同账号信任移动设备";
+/// Host 侧同账号主控的动态信任展示标签。
+pub const SAME_ACCOUNT_HOST_CONTROLLER_TRUST_LABEL: &str = "同账号信任主控端";
+
+/// 判断展示标签是否属于可重算的动态同账号信任，供跨进程策略边界统一剥离。
+pub fn is_dynamic_same_account_trust_label(label: &str) -> bool {
+    matches!(
+        label,
+        SAME_ACCOUNT_HOST_TRUST_LABEL
+            | SAME_ACCOUNT_MOBILE_TRUST_LABEL
+            | SAME_ACCOUNT_HOST_CONTROLLER_TRUST_LABEL
+    )
+}
+
 /// 受信任远端节点的长期授权记录，支持自动免确认接入、权限上限与撤销。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TrustRecord {

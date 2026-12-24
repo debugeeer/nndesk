@@ -81,7 +81,7 @@ fn make_stored_session(
         server_url,
         username: username.to_owned(),
         token: token.to_owned(),
-        user_id: None,
+        user_id: Some("user-1".to_string()),
         relay_url: None,
         relay_quic_port: None,
         relay_stun_ports: None,
@@ -111,10 +111,16 @@ async fn spawn_target_account_server(
                     let Ok((mut stream, _)) = res else {
                         break;
                     };
-                    let req_line = read_http_request_line(&mut stream).await;
+                    let (req_line, request_body) = read_http_request_with_body(&mut stream).await;
                     if req_line.starts_with("POST /api/v1/devices/register") {
+                        let endpoint_id = serde_json::from_str::<serde_json::Value>(&request_body)
+                            .ok()
+                            .and_then(|body| {
+                                body["endpoint_id"].as_str().map(str::to_owned)
+                            })
+                            .unwrap_or_default();
                         let body = serde_json::json!({
-                            "endpoint_id": "node-self-host-01",
+                            "endpoint_id": endpoint_id,
                             "name": "Target-Host",
                             "os": "windows",
                             "role": "host",
@@ -821,6 +827,12 @@ async fn host_service_registers_desktop_kind_and_stops_auto_register_on_device_u
                     let (status, resp_body) = if line.starts_with("POST /api/v1/devices/register") {
                         let mut st = stats_srv.lock().unwrap_or_else(|p| p.into_inner());
                         st.0 += 1;
+                        let endpoint_id = serde_json::from_str::<serde_json::Value>(&body)
+                            .ok()
+                            .and_then(|request| {
+                                request["endpoint_id"].as_str().map(str::to_owned)
+                            })
+                            .unwrap_or_default();
                         st.2.push(body);
                         if st.4 {
                             (
@@ -837,7 +849,7 @@ async fn host_service_registers_desktop_kind_and_stops_auto_register_on_device_u
                             (
                                 "200 OK",
                                 serde_json::json!({
-                                    "endpoint_id": "node-self-host-01",
+                                    "endpoint_id": endpoint_id,
                                     "name": "Service-Host",
                                     "os": "windows",
                                     "role": "host",
