@@ -297,6 +297,16 @@ impl DeviceDirectoryService {
         self.repository.delete_device(device_id).await
     }
 
+    /// 直接按显式 WoL 配置发送魔术包，供已按账号范围解析目标配置的调用方复用而不回退全局设备查询。
+    pub async fn wake_wol(&self, wol: &WakeOnLanConfig) -> Result<(), AppError> {
+        let wol_port = self
+            .wol
+            .as_ref()
+            .ok_or_else(|| AppError::InvalidState("当前环境未注入 Wake-on-LAN 端口".into()))?;
+        wol.validate()?;
+        wol_port.send_magic_packet(wol).await
+    }
+
     /// 向配置了 WoL 的离线设备发送局域网魔术包。
     pub async fn wake_device(&self, device_id: DeviceId) -> Result<(), AppError> {
         let wol_port = self

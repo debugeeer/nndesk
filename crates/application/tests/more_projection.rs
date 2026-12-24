@@ -16,12 +16,13 @@ use nndesk_application::{
     AppError, DeviceDirectoryService, build_more_device_info_items,
     ports::{
         storage::DeviceRepository,
+        system::WakeOnLanPort,
         transport::{DiscoveredLanPeer, LanDiscovery},
     },
 };
 use nndesk_domain::{
     CloudControllerEntry, Device, DeviceId, DeviceInfoItem, DeviceInfoKind, DeviceOs,
-    EndpointIdentity,
+    EndpointIdentity, MacAddress, WakeOnLanConfig,
 };
 
 /// 构造通过领域格式校验的端点，测试仍沿用生产身份约束。
@@ -286,4 +287,55 @@ async fn merged_lan_name_is_display_only_for_saved_placeholders() {
         repo.get_device(saved.id).await.expect("load").unwrap().name,
         "NNDesk-Host"
     );
+}
+
+/// 记录显式 WoL 配置下发的测试端口，验证 `wake_wol` 不依赖全局设备查询。
+#[derive(Default)]
+struct SpyWolPort {
+    sent: Mutex<Vec<WakeOnLanConfig>>,
+}
+
+#[async_trait]
+impl WakeOnLanPort for SpyWolPort {
+    async fn send_magic_packet(&self, config: &WakeOnLanConfig) -> Result<(), AppError> {
+        config.validate()?;
+        self.sent.lock().expect("wol lock").push(config.clone());
+        Ok(())
+    }
+}
+
+/// 确认 `wake_wol` 发送前拦截非法配置、成功路径原样下发配置、未注入端口时明确报错。
+#[tokio::test]
+async fn wake_wol_validates_and_sends_explicit_config() {
+    let wol = Arc::new(SpyWolPort::default());
+    let directory = DeviceDirectoryService::new(
+        Arc::new(MemoryDeviceRepository::default()),
+        None,
+        Some(wol.clone()),
+    );
+    let config = WakeOnLanConfig {
+        mac_address: MacAddress::parse("AA:BB:CC:DD:EE:FF").expect("mac"),
+        broadcast_addr: "255.255.255.255".into(),
+        port: 9,
+    };
+    directory
+        .wake_wol(&config)
+        .await
+        .expect("send explicit wol");
+    assert_eq!(
+        wol.sent.lock().expect("wol lock").as_slice(),
+        std::slice::from_ref(&config)
+    );
+
+    let invalid = WakeOnLanConfig {
+        mac_address: MacAddress::parse("AA:BB:CC:DD:EE:FF").expect("mac"),
+        broadcast_addr: "".into(),
+        port: 9,
+    };
+    assert!(directory.wake_wol(&invalid).await.is_err());
+    assert_eq!(wol.sent.lock().expect("wol lock").len(), 1);
+
+    let without_wol =
+        DeviceDirectoryService::new(Arc::new(MemoryDeviceRepository::default()), None, None);
+    assert!(without_wol.wake_wol(&config).await.is_err());
 }

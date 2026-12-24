@@ -45,6 +45,15 @@ pub enum HostAssistAuthModeDto {
     Both,
 }
 
+/// 系统服务被控端当前云端绑定状态跨进程 DTO，供桌面端准确决定是否展示「重新绑定本机」。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostCloudBindingStateDto {
+    Unauthenticated,
+    Bound,
+    Unbound,
+}
+
 /// 正在远控本机系统服务的入站主控端会话快照 DTO。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct HostIncomingControllerDto {
@@ -131,6 +140,9 @@ pub struct HostServiceSnapshot {
     /// 服务侧当前是否已配置固定无人值守密码；旧版服务缺失时保持 `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unattended_password_configured: Option<bool>,
+    /// 服务侧当前云端绑定状态；旧版服务缺失时保持 `None`，桌面端不得臆测已绑定或未绑定。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_host_binding_state: Option<HostCloudBindingStateDto>,
 }
 
 /// 配置补丁字段的显式三态模型：
@@ -328,12 +340,22 @@ pub enum HostServiceRequest {
     AdoptAndSync(HostServiceAdoptPayload),
     UpdateConfig(HostServiceConfigPatch),
     RotatePin,
-    KickSession { session_id: SessionId },
+    KickSession {
+        session_id: SessionId,
+    },
     KickAllSessions,
     RefreshDriversAndBroadcast,
     ReprobeHardwareCodecs,
     AwaitHardwareCodecProbe,
     ClearCloudSession,
+    /// 一次性显式重绑定本机云端账号；普通配置同步不得夹带重绑定语义。
+    /// 成功返回最新 `HostServiceResponse::Snapshot`，失败返回 `HostServiceResponse::Error { message }`。
+    RebindLocalHost {
+        server_url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_id: Option<String>,
+        operation_id: String,
+    },
 }
 
 /// 系统服务被控端返回的控制面单次响应枚举。

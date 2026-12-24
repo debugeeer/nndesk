@@ -3,10 +3,10 @@
 //! @author kongweiguang
 
 use nndesk_infrastructure::{
-    HOST_CONTROL_PIPE_SDDL, HostAssistAuthModeDto, HostHardwareCodecDto, HostHardwareCodecModeDto,
-    HostServiceAdoptPayload, HostServiceConfigPatch, HostServiceRequest, HostServiceSnapshot,
-    MAX_HOST_CONTROL_IPC_FRAME_BYTES, PatchValue, decode_host_ipc_frame, decode_host_secret_b64,
-    encode_host_ipc_frame, encode_host_secret_b64,
+    HOST_CONTROL_PIPE_SDDL, HostAssistAuthModeDto, HostCloudBindingStateDto, HostHardwareCodecDto,
+    HostHardwareCodecModeDto, HostServiceAdoptPayload, HostServiceConfigPatch, HostServiceRequest,
+    HostServiceSnapshot, MAX_HOST_CONTROL_IPC_FRAME_BYTES, PatchValue, decode_host_ipc_frame,
+    decode_host_secret_b64, encode_host_ipc_frame, encode_host_secret_b64,
 };
 
 /// P0-04 回归测试：`PatchValue<T>` 三态（Unchanged/Clear/Set）经真实
@@ -201,6 +201,7 @@ fn host_hardware_codec_dto_roundtrip_covers_all_modes_and_legacy_snapshot_compat
         assist_auth_mode: Some(HostAssistAuthModeDto::Both),
         allow_same_account: Some(true),
         unattended_password_configured: Some(false),
+        local_host_binding_state: None,
     };
     let mut value = serde_json::to_value(&snapshot).expect("serialize snapshot");
     let back: HostServiceSnapshot =
@@ -309,6 +310,7 @@ async fn host_control_named_pipe_roundtrip_succeeds_with_self_client_verificatio
         assist_auth_mode: Some(HostAssistAuthModeDto::PinOnly),
         allow_same_account: Some(true),
         unattended_password_configured: Some(true),
+        local_host_binding_state: None,
     };
     let snap_for_server = expected_snap.clone();
 
@@ -365,6 +367,7 @@ fn legacy_host_service_snapshot_missing_new_auth_fields_decodes_as_none_and_keep
         assist_auth_mode: Some(HostAssistAuthModeDto::UnattendedOnly),
         allow_same_account: Some(false),
         unattended_password_configured: Some(true),
+        local_host_binding_state: None,
     };
 
     // 新版快照经 JSON 与完整 IPC 帧往返后，3 个新增字段必须精准保留
@@ -479,6 +482,115 @@ fn legacy_clear_compatible_converts_clear_to_empty_string_and_preserves_set_and_
         ))
     );
     assert!(raw_json.get("preferred_virtual_audio").is_none());
+}
+
+/// P0-02 回归测试：云端绑定状态 DTO 以 snake_case 稳定编码，覆盖全部状态值。
+#[test]
+fn host_cloud_binding_state_dto_roundtrip_covers_all_states() {
+    for (dto, expected) in [
+        (
+            HostCloudBindingStateDto::Unauthenticated,
+            "\"unauthenticated\"",
+        ),
+        (HostCloudBindingStateDto::Bound, "\"bound\""),
+        (HostCloudBindingStateDto::Unbound, "\"unbound\""),
+    ] {
+        let encoded = serde_json::to_string(&dto).expect("serialize binding state");
+        assert_eq!(encoded, expected);
+        let decoded: HostCloudBindingStateDto =
+            serde_json::from_str(expected).expect("deserialize binding state");
+        assert_eq!(decoded, dto);
+    }
+}
+
+/// P0-02 回归测试：旧版服务快照缺少 `local_host_binding_state` 时解码为 `None`，且 `None` 不落线缆。
+#[test]
+fn legacy_host_service_snapshot_missing_binding_state_decodes_as_none() {
+    let snapshot = HostServiceSnapshot {
+        endpoint_id: nndesk_domain::EndpointIdentity::parse("d".repeat(64)).expect("endpoint"),
+        direct_addrs: Vec::new(),
+        relay_url: None,
+        relay_connected: false,
+        observed_public_addrs: 0,
+        relay_last_error: None,
+        host_name: "Binding-Host".into(),
+        current_pin: "135790".into(),
+        allow_incoming: true,
+        allow_file_transfer: true,
+        identity_adopted: true,
+        incoming_controllers: Vec::new(),
+        hardware_codec: None,
+        config_revision: Some(1),
+        assist_auth_mode: Some(HostAssistAuthModeDto::PinOnly),
+        allow_same_account: Some(true),
+        unattended_password_configured: Some(false),
+        local_host_binding_state: Some(HostCloudBindingStateDto::Unbound),
+    };
+    let mut value = serde_json::to_value(&snapshot).expect("serialize snapshot");
+    assert_eq!(
+        value.get("local_host_binding_state"),
+        Some(&serde_json::Value::String("unbound".into()))
+    );
+    value
+        .as_object_mut()
+        .expect("object")
+        .remove("local_host_binding_state");
+    let legacy: HostServiceSnapshot =
+        serde_json::from_value(value).expect("deserialize legacy snapshot");
+    assert_eq!(legacy.local_host_binding_state, None);
+
+    let omitted = HostServiceSnapshot {
+        local_host_binding_state: None,
+        ..snapshot
+    };
+    let serialized = serde_json::to_string(&omitted).expect("serialize omitted binding state");
+    assert!(!serialized.contains("local_host_binding_state"));
+}
+
+/// P0-01 回归测试：一次性 `RebindLocalHost` 请求经真实 IPC 帧往返，`user_id` 可选且 `None` 时省略。
+#[test]
+fn rebind_local_host_request_roundtrips_with_optional_user_id() {
+    let with_user = HostServiceRequest::RebindLocalHost {
+        server_url: "https://cloud.example.test".into(),
+        user_id: Some("user-42".into()),
+        operation_id: "op-0001".into(),
+    };
+    let without_user = HostServiceRequest::RebindLocalHost {
+        server_url: "https://cloud.example.test".into(),
+        user_id: None,
+        operation_id: "op-0002".into(),
+    };
+    for request in [with_user, without_user] {
+        let framed = encode_host_ipc_frame(&request).expect("encode rebind request");
+        let decoded: HostServiceRequest =
+            decode_host_ipc_frame(&framed).expect("decode rebind request");
+        assert_eq!(decoded, request);
+        let raw: serde_json::Value = serde_json::from_slice(&framed[4..]).expect("raw json");
+        assert_eq!(
+            raw.get("op"),
+            Some(&serde_json::Value::String("rebind_local_host".into()))
+        );
+        assert_eq!(
+            raw.get("server_url"),
+            Some(&serde_json::Value::String(
+                "https://cloud.example.test".into()
+            ))
+        );
+        assert!(raw.get("operation_id").is_some());
+        match &request {
+            HostServiceRequest::RebindLocalHost {
+                user_id: Some(user),
+                ..
+            } => assert_eq!(
+                raw.get("user_id"),
+                Some(&serde_json::Value::String(user.clone()))
+            ),
+            HostServiceRequest::RebindLocalHost { user_id: None, .. } => {
+                assert!(raw.get("user_id").is_none());
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+    }
 }
 
 /// P2-03 回归测试：重复以 `first_instance = true` 抢占同一命名管道必须返回错误而不发生双重 `CloseHandle`，

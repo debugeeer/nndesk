@@ -79,6 +79,24 @@ impl SqliteDeviceRepository {
         .await
     }
 
+    /// 按账号范围与主键读取单台账号主机，服务端字段取关联表，本地扩展字段取设备主表。
+    pub(super) async fn get_account_device_impl(
+        &self,
+        scope: &AccountScope,
+        device_id: DeviceId,
+    ) -> Result<Option<Device>, AppError> {
+        let repo = self.clone();
+        let scope = scope.clone();
+        run_blocking("按账号读取设备", move || {
+            let conn = repo.lock_conn()?;
+            let Some(row) = sql::load_account_device_row_by_id(&conn, &scope, device_id)? else {
+                return Ok(None);
+            };
+            Ok(hydrate_devices(&conn, vec![row])?.into_iter().next())
+        })
+        .await
+    }
+
     /// 按来源过滤本机设备，排除仅因账号绑定而创建的设备行。
     pub(super) async fn list_local_devices_impl(&self) -> Result<Vec<Device>, AppError> {
         let repo = self.clone();

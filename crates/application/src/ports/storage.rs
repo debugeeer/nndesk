@@ -232,6 +232,17 @@ pub trait DeviceRepository: Send + Sync {
         Err(AppError::InvalidState("仓储不支持按账号列出设备".into()))
     }
 
+    /// 按账号范围与服务端隔离读取单台账号主机，旧仓储无法可靠推断归属时明确报错。
+    async fn get_account_device(
+        &self,
+        _scope: &AccountScope,
+        _device_id: DeviceId,
+    ) -> Result<Option<Device>, AppError> {
+        Err(AppError::InvalidState(
+            "仓储不支持按账号读取单台设备".into(),
+        ))
+    }
+
     /// 只列出本机来源设备，避免账号解绑后遗留条目重新进入本地设备目录。
     async fn list_local_devices(&self) -> Result<Vec<Device>, AppError> {
         Err(AppError::InvalidState(

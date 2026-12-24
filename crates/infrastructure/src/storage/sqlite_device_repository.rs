@@ -130,6 +130,15 @@ impl DeviceRepository for SqliteDeviceRepository {
         self.list_account_devices_impl(scope).await
     }
 
+    /// 按账号范围与主键读取单台账号主机，避免回退全局设备行泄露其他账号字段。
+    async fn get_account_device(
+        &self,
+        scope: &AccountScope,
+        device_id: DeviceId,
+    ) -> Result<Option<Device>, AppError> {
+        self.get_account_device_impl(scope, device_id).await
+    }
+
     /// 读取显式本地设备与迁移前来源未知的旧设备。
     async fn list_local_devices(&self) -> Result<Vec<Device>, AppError> {
         self.list_local_devices_impl().await

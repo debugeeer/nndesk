@@ -7,9 +7,9 @@ use std::error::Error;
 use chrono::Utc;
 use nndesk_application::ports::storage::DeviceRepository;
 use nndesk_domain::{
-    AccessMode, AccountHostSnapshot, AccountScope, Device, DeviceOs, EndpointIdentity,
-    LocalDeviceProvenance, MacAddress, QuickLaunchApp, QuickLaunchPreset, StreamProfile,
-    WakeOnLanConfig,
+    AccessMode, AccountHostSnapshot, AccountScope, Device, DeviceOs, DeviceStatus,
+    EndpointIdentity, LocalDeviceProvenance, MacAddress, QuickLaunchApp, QuickLaunchPreset,
+    StreamProfile, WakeOnLanConfig,
 };
 use nndesk_infrastructure::{CURRENT_DEVICE_DB_SCHEMA_VERSION, SqliteDeviceRepository};
 use rusqlite::{Connection, params};
@@ -330,5 +330,142 @@ async fn single_host_upsert_and_remove_preserve_device_row() -> TestResult {
     );
     assert!(repo.get_device(created.id).await?.is_some());
     assert!(repo.list_local_devices().await?.is_empty());
+    Ok(())
+}
+
+/// P0-06 回归测试：账号同步只写 `account_devices`，绝不覆盖 `explicit_local` 设备行或跨账号串改。
+#[tokio::test]
+async fn account_sync_never_overwrites_local_device_and_scopes_single_lookup() -> TestResult {
+    let dir = tempdir()?;
+    let repo = SqliteDeviceRepository::open(dir.path().join("p0_06.sqlite"))?;
+    let now = Utc::now();
+    let account_a = AccountScope::new("https://a.example/", "alice");
+    let account_b = AccountScope::new("https://a.example/", "bob");
+    let endpoint_id = endpoint("local-workstation-0001");
+
+    let mac_a = MacAddress::parse("AA:BB:CC:DD:EE:01")?;
+    let mac_b = MacAddress::parse("AA:BB:CC:DD:EE:02")?;
+    let mac_c = MacAddress::parse("AA:BB:CC:DD:EE:03")?;
+    let local_wol = WakeOnLanConfig {
+        mac_address: mac_a,
+        broadcast_addr: "192.168.1.255".into(),
+        port: 9,
+    };
+    let mut local = Device::new("家里电脑", endpoint_id.clone(), DeviceOs::Windows, now)?;
+    local.favorite = false;
+    local.wol = Some(local_wol.clone());
+    local.notes = Some("本地备注".into());
+    local.quick_apps.push(QuickLaunchApp {
+        id: Uuid::new_v4(),
+        launch_mode: Default::default(),
+        app_id: Some("local.app".into()),
+        name: "本地应用".into(),
+        executable_path: "C:/Apps/local.exe".into(),
+        args: vec!["--local".into()],
+        icon_key: None,
+    });
+    local.presets.push(QuickLaunchPreset {
+        id: Uuid::new_v4(),
+        name: "本地预设".into(),
+        description: "账号同步不可覆盖".into(),
+        profile: StreamProfile::office_true_color(),
+        preferred_display_id: Some(0),
+        access_mode: AccessMode::FullControl,
+    });
+    repo.save_device(&local).await?;
+    repo.set_device_provenance(local.id, LocalDeviceProvenance::ExplicitLocal)
+        .await?;
+
+    let host_a = host(
+        endpoint_id.as_str(),
+        "A 的工作站",
+        true,
+        Some(WakeOnLanConfig {
+            mac_address: mac_b,
+            broadcast_addr: "192.168.2.255".into(),
+            port: 9,
+        }),
+        true,
+    );
+    repo.reconcile_account_hosts(&account_a, std::slice::from_ref(&host_a), now)
+        .await?;
+
+    let listed_a = repo.list_account_devices(&account_a).await?;
+    assert_eq!(listed_a.len(), 1);
+    let fetched_a = repo
+        .get_account_device(&account_a, local.id)
+        .await?
+        .expect("account A device by id");
+    for device in [&listed_a[0], &fetched_a] {
+        assert_eq!(device.id, local.id);
+        assert_eq!(device.name, "A 的工作站");
+        assert!(device.favorite);
+        assert_eq!(device.status, DeviceStatus::Online);
+        assert_eq!(
+            device.wol.as_ref().map(|wol| &wol.mac_address),
+            Some(&mac_b)
+        );
+        assert_eq!(device.notes, local.notes);
+        assert_eq!(device.presets, local.presets);
+        assert_eq!(device.quick_apps, local.quick_apps);
+    }
+
+    let host_b = host(
+        endpoint_id.as_str(),
+        "B 的主机",
+        false,
+        Some(WakeOnLanConfig {
+            mac_address: mac_c,
+            broadcast_addr: "192.168.3.255".into(),
+            port: 7,
+        }),
+        false,
+    );
+    repo.reconcile_account_hosts(&account_b, std::slice::from_ref(&host_b), now)
+        .await?;
+
+    // 账号 B 同步不影响账号 A 关联字段。
+    let still_a = repo
+        .get_account_device(&account_a, local.id)
+        .await?
+        .expect("account A still bound");
+    assert_eq!(still_a.name, "A 的工作站");
+    assert!(still_a.favorite);
+    assert_eq!(still_a.status, DeviceStatus::Online);
+    assert_eq!(
+        still_a.wol.as_ref().map(|wol| &wol.mac_address),
+        Some(&mac_b)
+    );
+    let fetched_b = repo
+        .get_account_device(&account_b, local.id)
+        .await?
+        .expect("account B device by id");
+    assert_eq!(fetched_b.name, "B 的主机");
+    assert!(!fetched_b.favorite);
+    assert_eq!(fetched_b.status, DeviceStatus::Offline);
+    assert_eq!(
+        fetched_b.wol.as_ref().map(|wol| &wol.mac_address),
+        Some(&mac_c)
+    );
+
+    // 账号登出后本地设备行必须原封不动。
+    repo.clear_account_scope(&account_a).await?;
+    assert!(repo.list_account_devices(&account_a).await?.is_empty());
+    assert!(
+        repo.get_account_device(&account_a, local.id)
+            .await?
+            .is_none()
+    );
+
+    let locals = repo.list_local_devices().await?;
+    assert_eq!(locals.len(), 1);
+    let local_after = &locals[0];
+    assert_eq!(local_after.id, local.id);
+    assert_eq!(local_after.name, "家里电脑");
+    assert!(!local_after.favorite);
+    assert_eq!(local_after.wol, Some(local_wol));
+    assert_eq!(local_after.notes, local.notes);
+    assert_eq!(local_after.presets, local.presets);
+    assert_eq!(local_after.quick_apps, local.quick_apps);
     Ok(())
 }
