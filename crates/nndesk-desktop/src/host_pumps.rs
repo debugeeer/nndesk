@@ -97,19 +97,27 @@ pub async fn spawn_session_pumps(
         service_adopt_patch_builder,
     } = hooks;
     let session_cancel = parent_cancel.child_token();
-    // 直接调用 `spawn_session_pumps` 的测试或入口同样经过统一硬编能力准入，避免协商钳制、会话原子态与运行器分叉。
+    // 严格分离“原始请求偏好”与“启动时刻实时生效能力”：
+    // 本轮协商钳制与启动运行器使用 `effective_deps`（消除虚假降级提示）；
+    // 传给 `ControlRxContext` 的 `raw_deps` 保留原始 `prefer_hardware_encoder` 与 `prefer_vram_zero_copy`，
+    // 使同宿主后续重测恢复时活跃会话仍可恢复硬编与 VRAM 零拷贝。
+    let raw_deps = deps;
     let (effective_deps, _) =
-        apply_effective_hardware_encoder_deps(deps, deps.prefer_hardware_encoder);
+        apply_effective_hardware_encoder_deps(raw_deps, raw_deps.prefer_hardware_encoder);
     let deps = &effective_deps;
     warm_local_net_env_async(&tokio::runtime::Handle::current());
     let standalone = record.connection_purpose
         == nndesk_application::ports::transport::ConnectionPurpose::StandaloneApp;
     let interactive = record.owns_interactive_slot();
     let video_free = !record.is_desktop_video_session();
-    if interactive && !deps.prefer_hardware_encoder {
+    // 仅当原始配置明确要求软编时才持久化会话请求偏好为 `false`；
+    // 若仅因当前快照无硬编而软启动，只钳制本次启动协商副本，不抹除用户/会话硬编请求偏好。
+    if interactive && !raw_deps.prefer_hardware_encoder {
         let _ = deps
             .orchestrator
             .set_session_hardware_codec(record.session_id, false);
+    }
+    if interactive && !deps.prefer_hardware_encoder {
         let n = &mut record.negotiated;
         let before = (n.selected_codec, n.chroma, n.color_depth);
         enforce_software_codec_clamp(n, false);
@@ -385,7 +393,7 @@ pub async fn spawn_session_pumps(
     });
     tasks.push(spawn_control_rx_task(ControlRxArgs {
         app: app.clone(),
-        deps: deps.clone(),
+        deps: raw_deps.clone(),
         peer_ctrl: Arc::clone(&peer),
         webrtc_slot: webrtc_slot.clone(),
         webrtc_ctrl_rx,

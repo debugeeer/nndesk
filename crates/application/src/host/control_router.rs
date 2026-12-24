@@ -266,6 +266,29 @@ impl HostSessionOrchestrator {
         apply_media_profile_update(entry, profile, &host_caps, &displays, standalone_app)
     }
 
+    /// 预检指定会话是否允许执行 `SetHardwareCodec` 控制操作而不修改任何会话状态。
+    ///
+    /// 设计原因：桌面与无头宿主必须在持有 `runner_op_lock` 完成实时硬编能力校验后才提交
+    /// `prefer_hardware_codec`、`effective_fallback` 与协商结果；先执行无副作用授权检查
+    /// 可避免 `SetHardwareCodec(true)` 被拒时（含 TOCTOU 窗口）提前污染权威会话状态。
+    pub fn authorize_hardware_codec_change(&self, session_id: SessionId) -> Result<(), AppError> {
+        let guard = self.state.lock().expect("host state mutex poisoned");
+        let entry = guard
+            .sessions
+            .get(&session_id)
+            .ok_or_else(|| AppError::NotFound(format!("未找到会话 {session_id}")))?;
+        if !entry
+            .record
+            .connection_purpose
+            .allows_host_control(&ControlMessage::SetHardwareCodec { enabled: true })
+        {
+            return Err(AppError::PermissionDenied(
+                "该连接用途不允许此控制消息".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// 处理已建链会话的可靠控制消息：严格拦截 `ViewOnly` 修改指令，支持受归属表保护的多槽位虚拟屏挂载/单独拔除与多屏订阅。
     /// 批量还原按句柄来源分别回滚，仅本会话已卸载的屏幕可清理尚未出现在拓扑里的临时订阅。
     /// 单应用按用途白名单分流，免视频工具不占交互槽位，不能借完全控制权限注入输入或改变桌面拓扑。

@@ -1181,6 +1181,19 @@ impl HostSessionOrchestrator {
             .map(|entry| entry.prefer_hardware_codec)
     }
 
+    /// 只读查询指定会话当前生效的运行期回退约束快照（外层 `None` 表示会话不存在）。
+    pub fn session_effective_fallback(
+        &self,
+        session_id: SessionId,
+    ) -> Option<Option<EffectiveStreamConstraint>> {
+        self.state
+            .lock()
+            .expect("host state mutex poisoned")
+            .sessions
+            .get(&session_id)
+            .map(|entry| entry.effective_fallback.clone())
+    }
+
     /// 查询指定会话对端上报的扩展能力快照（旧版主控端未上报时为 `None`）。
     pub fn peer_capabilities_ext(&self, session_id: SessionId) -> Option<PeerCapabilitiesExtInfo> {
         self.state

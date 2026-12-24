@@ -23,7 +23,8 @@ use nndesk_host::{
 use nndesk_infrastructure::{DataDirLayout, MemoryMasterKeyProvider};
 use nndesk_media::{
     HardwareCodecGuardState, clear_hardware_codec_probe_unavailable, hardware_codec_block_reason,
-    set_guard_state_snapshot, set_hardware_codec_disabled_by_cli, set_hardware_codec_driver_fault,
+    platform_supports_hardware_codecs, set_guard_state_snapshot,
+    set_hardware_codec_disabled_by_cli, set_hardware_codec_driver_fault,
     set_hardware_codec_user_enabled, software_only_codec_probe_report,
 };
 use nndesk_protocol::SystemControlKind;
@@ -32,6 +33,17 @@ use tempfile::TempDir;
 
 const EXPECTED_NO_HW_ENCODER_REASON: &str =
     "被控端未检测到可用 GPU 硬件编码器，当前使用 OpenH264 软件编码";
+const EXPECTED_PLATFORM_UNSUPPORTED_REASON: &str =
+    "被控端当前平台暂不支持 GPU 硬件编解码，当前使用 OpenH264 软件编解码";
+
+/// 按当前编译目标是否支持 GPU 硬件编解码返回预期的拒绝原因，确保 Linux 与 Windows/macOS 断言均确定性成立。
+fn expected_hw_reject_reason() -> &'static str {
+    if platform_supports_hardware_codecs() {
+        EXPECTED_NO_HW_ENCODER_REASON
+    } else {
+        EXPECTED_PLATFORM_UNSUPPORTED_REASON
+    }
+}
 
 static HOST_HW_REJECT_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
@@ -54,12 +66,14 @@ impl Drop for GuardResetOnDrop {
 struct DummyInjector;
 
 impl InputInjector for DummyInjector {
+    /// 忽略可靠键鼠注入事件，避免无头宿主测试污染真实桌面输入。
     fn inject_reliable(
         &mut self,
         _event: &ReliableInputEvent,
     ) -> Result<(), nndesk_application::AppError> {
         Ok(())
     }
+    /// 忽略绝对鼠标移动事件，避免测试移动真实光标。
     fn inject_mouse_move(
         &mut self,
         _: u16,
@@ -68,6 +82,7 @@ impl InputInjector for DummyInjector {
     ) -> Result<(), nndesk_application::AppError> {
         Ok(())
     }
+    /// 忽略相对鼠标位移事件，保持测试完全无系统副作用。
     fn inject_mouse_relative(
         &mut self,
         _: i16,
@@ -75,6 +90,7 @@ impl InputInjector for DummyInjector {
     ) -> Result<(), nndesk_application::AppError> {
         Ok(())
     }
+    /// 忽略修饰键兜底释放请求，测试不修改真实键盘状态。
     fn release_all_modifiers(&mut self) -> Result<(), nndesk_application::AppError> {
         Ok(())
     }
@@ -86,6 +102,7 @@ struct SyntheticCapturer {
 }
 
 impl ScreenCapturer for SyntheticCapturer {
+    /// 返回固定的单屏测试拓扑，满足无头宿主启动时的显示枚举查询。
     fn displays(&self) -> Result<Vec<DisplayInfo>, nndesk_application::AppError> {
         Ok(vec![DisplayInfo {
             id: 0,
@@ -102,9 +119,11 @@ impl ScreenCapturer for SyntheticCapturer {
             dpi_scale_percent: 100,
         }])
     }
+    /// 忽略测试切屏请求，单屏合成夹具固定采集显示器 0。
     fn select_display(&mut self, _display_id: u16) -> Result<(), nndesk_application::AppError> {
         Ok(())
     }
+    /// 按递增序号生成变化的 BGRA 合成帧，确保 OpenH264 编码线程持续输出有效首帧。
     fn capture_next(
         &mut self,
         _timeout_ms: u32,
@@ -186,13 +205,25 @@ async fn headless_host_rejects_enable_hw_codec_without_gpu_encoder() {
     // 开发机若带真实 GPU，启动期隔离环境探针会返回硬编可用；
     // 启动后再注入纯软编探测报告与无硬编快照，确保精准命中“策略放行但无硬编”的拒绝分支。
     let sw_report = software_only_codec_probe_report();
-    apply_hardware_codec_reprobe_report_for_platform(&host, &sw_report, true);
-    set_guard_state_snapshot(HardwareCodecGuardState::SoftwareOnlyNoHardware);
-    assert_eq!(
-        hardware_codec_block_reason(),
-        None,
-        "本用例必须绕过策略拦截，精准覆盖无硬编能力拒绝分支"
+    apply_hardware_codec_reprobe_report_for_platform(
+        &host,
+        &sw_report,
+        platform_supports_hardware_codecs(),
     );
+    set_guard_state_snapshot(HardwareCodecGuardState::SoftwareOnlyNoHardware);
+    if platform_supports_hardware_codecs() {
+        assert_eq!(
+            hardware_codec_block_reason(),
+            None,
+            "支持平台必须绕过策略拦截，精准覆盖无硬编能力拒绝分支"
+        );
+    } else {
+        assert_eq!(
+            hardware_codec_block_reason().as_deref(),
+            Some(EXPECTED_PLATFORM_UNSUPPORTED_REASON),
+            "不支持平台（Linux）必须命中 PlatformUnsupported 原因"
+        );
+    }
     assert!(
         !host.prefer_hardware_encoder(),
         "无硬编报告发布后有效偏好必须为 false"
@@ -238,6 +269,42 @@ async fn headless_host_rejects_enable_hw_codec_without_gpu_encoder() {
         .await
         .expect("connect");
 
+    // 等待启动期媒体泵完成 `commit_effective_stream`，既消除启动并发竞态，
+    // 又让拒绝前的 `effective_fallback` 为非空约束，确保断言能真实捕获误清空问题（B1）。
+    let sid = host
+        .orchestrator()
+        .active_sessions()
+        .into_iter()
+        .next()
+        .expect("active headless session")
+        .session_id;
+    let settle_deadline = Instant::now() + Duration::from_secs(5);
+    while !matches!(
+        host.orchestrator().session_effective_fallback(sid),
+        Some(Some(_))
+    ) {
+        assert!(
+            Instant::now() < settle_deadline,
+            "等待无头宿主启动期提交初始 effective_fallback 超时：{:?}",
+            host.orchestrator().session_effective_fallback(sid)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let before_pref = host.orchestrator().session_prefers_hardware_codec(sid);
+    let before_fallback = host.orchestrator().session_effective_fallback(sid);
+    let before_neg = host
+        .orchestrator()
+        .active_sessions()
+        .into_iter()
+        .find(|r| r.session_id == sid)
+        .expect("session before reject")
+        .negotiated;
+    assert_eq!(before_pref, Some(false));
+    assert!(
+        matches!(before_fallback, Some(Some(_))),
+        "拒绝前应已持有启动期提交的非空 effective_fallback，确保 B1 断言非空洞"
+    );
+
     let transport = viewer_orch.active_transport().expect("transport");
     transport
         .send_control(&ControlMessage::SetHardwareCodec { enabled: true })
@@ -260,7 +327,28 @@ async fn headless_host_rejects_enable_hw_codec_without_gpu_encoder() {
     }
     assert_eq!(
         rejected_detail.as_deref(),
-        Some(EXPECTED_NO_HW_ENCODER_REASON)
+        Some(expected_hw_reject_reason())
+    );
+    assert_eq!(
+        host.orchestrator().session_prefers_hardware_codec(sid),
+        before_pref,
+        "拒绝 SetHardwareCodec(true) 后不得篡改权威 prefer_hardware_codec"
+    );
+    assert_eq!(
+        host.orchestrator().session_effective_fallback(sid),
+        before_fallback,
+        "拒绝 SetHardwareCodec(true) 后不得清空权威 effective_fallback"
+    );
+    let after_neg = host
+        .orchestrator()
+        .active_sessions()
+        .into_iter()
+        .find(|r| r.session_id == sid)
+        .expect("session after reject")
+        .negotiated;
+    assert_eq!(
+        after_neg, before_neg,
+        "拒绝 SetHardwareCodec(true) 后不得重算或修改权威 negotiated"
     );
     assert!(
         !host.prefer_hardware_encoder(),

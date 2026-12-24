@@ -14,6 +14,7 @@ use nndesk_infrastructure::platform::clipboard_files::{
     is_ole_data_object_format_name_utf16, probe_clipboard_formats_with, validate_probe_pipe_name,
 };
 
+/// 验证 UTF-16 `"DataObject"` 匹配遵循 Windows 原子表 ASCII 大小写不敏感契约，并拒绝空串、前缀相似与非 ASCII 输入。
 #[test]
 fn ole_data_object_format_name_matches_ascii_case_insensitively() {
     let to_utf16 = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };

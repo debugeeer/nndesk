@@ -103,7 +103,8 @@ pub(crate) fn resolve_runtime_hardware_encoder_preference(
 }
 
 /// 将已解析的有效硬编偏好写入运行时依赖副本，并确保带 `encoder_override` 时绝不进入真实 VRAM 零拷贝路径。
-pub(crate) fn deps_with_effective_hardware_encoder(
+#[doc(hidden)]
+pub fn deps_with_effective_hardware_encoder(
     deps: &HostRuntimeDeps,
     effective_hw: bool,
 ) -> HostRuntimeDeps {
@@ -431,22 +432,19 @@ impl HostRuntimeService {
             let _ = tokio::task::spawn_blocking(nndesk_media::wake_windows_display).await;
         }
 
-        let (mut effective_deps, _) =
-            apply_effective_hardware_encoder_deps(&self.deps, self.deps.prefer_hardware_encoder);
+        // 保留原始 `prefer_hardware_encoder` 与 `prefer_vram_zero_copy` 传入会话控制上下文；
+        // 当前实时能力门控在 `spawn_session_pumps` 启动边界与每次热操作中动态裁决，避免首次无硬编永久锁死后续重测恢复。
+        let mut session_deps = self.deps.clone();
         let prepare_result = if is_video_session {
-            self.prepare_headless_display_after_auth(
-                &mut record,
-                &mut effective_deps,
-                peer.as_ref(),
-            )
-            .await
+            self.prepare_headless_display_after_auth(&mut record, &mut session_deps, peer.as_ref())
+                .await
         } else {
             Ok(())
         };
         let started = match prepare_result {
             Ok(()) => {
                 spawn_session_pumps(
-                    &effective_deps,
+                    &session_deps,
                     &self.cancel,
                     record.clone(),
                     Arc::clone(&peer),

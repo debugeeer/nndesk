@@ -261,3 +261,64 @@ fn out_of_range_format_ids_are_never_cached_and_block_conservatively() {
         assert_eq!(ignore_slot.get(), Some(&u32::from(u16::MAX)));
     }
 }
+
+/// 验证多线程同时首次注册竞争时最终缓存值唯一且所有线程的查询均与胜出缓存槽一致。
+#[test]
+fn concurrent_first_registration_converges_on_single_cached_id() {
+    use std::{
+        sync::{
+            Arc, Barrier,
+            atomic::{AtomicU32, Ordering},
+        },
+        thread,
+    };
+
+    let exclude_slot = Arc::new(OnceLock::new());
+    let ignore_slot = Arc::new(OnceLock::new());
+    let next_exclude = Arc::new(AtomicU32::new(0xC200));
+    let next_ignore = Arc::new(AtomicU32::new(0xC300));
+    let barrier = Arc::new(Barrier::new(8));
+
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let ex = Arc::clone(&exclude_slot);
+            let ig = Arc::clone(&ignore_slot);
+            let ne = Arc::clone(&next_exclude);
+            let ni = Arc::clone(&next_ignore);
+            let b = Arc::clone(&barrier);
+            thread::spawn(move || {
+                b.wait();
+                let mut queried = Vec::new();
+                let marked = resolve_privacy_marked_with(
+                    [ex.as_ref(), ig.as_ref()],
+                    MARKER_NAMES,
+                    |name| {
+                        if name == WIN_EXCLUDE_FROM_MONITOR_FORMAT {
+                            ne.fetch_add(1, Ordering::Relaxed)
+                        } else {
+                            ni.fetch_add(1, Ordering::Relaxed)
+                        }
+                    },
+                    |id| {
+                        queried.push(id);
+                        false
+                    },
+                );
+                assert!(!marked);
+                queried
+            })
+        })
+        .collect();
+
+    let results: Vec<Vec<u32>> = handles
+        .into_iter()
+        .map(|h| h.join().expect("join"))
+        .collect();
+    let winner = [
+        *exclude_slot.get().expect("ex"),
+        *ignore_slot.get().expect("ig"),
+    ];
+    for queried in results {
+        assert_eq!(queried, winner, "所有并发线程必须查询最终胜出的缓存槽 ID");
+    }
+}

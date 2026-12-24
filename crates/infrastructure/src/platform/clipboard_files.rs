@@ -214,7 +214,6 @@ pub struct ClipboardFormatProbeOutcome {
 ///   引发无限死循环重试风暴（有界退避优先于无尽重读）；
 /// - 单个注册格式 `(0xC000..=0xFFFF)` 读取名称失败仅记 `debug` 诊断并继续扫描后续格式，绝不中断整体枚举。
 #[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
 pub fn probe_clipboard_formats_with<FReg, FAvail, FEnum, FName>(
     hdrop_available: bool,
     has_unicode_text: bool,

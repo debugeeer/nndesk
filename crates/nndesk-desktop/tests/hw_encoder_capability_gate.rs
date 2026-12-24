@@ -26,7 +26,8 @@ use nndesk_application::{
 };
 use nndesk_desktop::{
     host_service::{
-        HostRuntimeDeps, HostRuntimeService, resolve_effective_hardware_encoder_preference,
+        HostRuntimeDeps, HostRuntimeService, deps_with_effective_hardware_encoder,
+        resolve_effective_hardware_encoder_preference,
     },
     session_bridge::DesktopSessionBridge,
     shared_peer::{current_device_os, now_unix_us},
@@ -40,8 +41,9 @@ use nndesk_infrastructure::create_host_power_control;
 use nndesk_media::{
     EncoderBackendChoice, EncoderFactory, EncoderSelectionOverride, HardwareCodecFaultRecord,
     HardwareCodecGuardState, clear_hardware_codec_probe_unavailable,
-    current_gpu_driver_fingerprint, set_guard_state_snapshot, set_hardware_codec_disabled_by_cli,
-    set_hardware_codec_driver_fault, set_hardware_codec_user_enabled,
+    current_gpu_driver_fingerprint, hardware_codec_block_reason, platform_supports_hardware_codecs,
+    set_guard_state_snapshot, set_hardware_codec_disabled_by_cli, set_hardware_codec_driver_fault,
+    set_hardware_codec_user_enabled,
 };
 use nndesk_protocol::CodecCapabilities;
 use nndesk_transport::{EndpointConfig, IrohTransportEndpoint};
@@ -52,6 +54,17 @@ const TEST_WIDTH: u32 = 640;
 const TEST_HEIGHT: u32 = 360;
 const EXPECTED_NO_HW_ENCODER_REASON: &str =
     "被控端未检测到可用 GPU 硬件编码器，当前使用 OpenH264 软件编码";
+const EXPECTED_PLATFORM_UNSUPPORTED_REASON: &str =
+    "被控端当前平台暂不支持 GPU 硬件编解码，当前使用 OpenH264 软件编解码";
+
+/// 按当前编译目标是否支持 GPU 硬件编解码返回预期的拒绝原因，确保 Linux 与 Windows/macOS 断言均确定性成立。
+fn expected_hw_reject_reason() -> &'static str {
+    if platform_supports_hardware_codecs() {
+        EXPECTED_NO_HW_ENCODER_REASON
+    } else {
+        EXPECTED_PLATFORM_UNSUPPORTED_REASON
+    }
+}
 
 static HW_GATE_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
@@ -74,15 +87,19 @@ impl Drop for GuardResetOnDrop {
 struct NoopInjector;
 
 impl InputInjector for NoopInjector {
+    /// 忽略可靠键鼠事件，避免测试污染宿主机真实输入。
     fn inject_reliable(&mut self, _event: &ReliableInputEvent) -> Result<(), AppError> {
         Ok(())
     }
+    /// 忽略绝对鼠标移动事件，避免测试移动真实光标。
     fn inject_mouse_move(&mut self, _: u16, _: u16, _: u16) -> Result<(), AppError> {
         Ok(())
     }
+    /// 忽略相对鼠标位移事件，保持测试完全无桌面副作用。
     fn inject_mouse_relative(&mut self, _: i16, _: i16) -> Result<(), AppError> {
         Ok(())
     }
+    /// 忽略修饰键兜底释放请求，测试不触碰系统键盘状态。
     fn release_all_modifiers(&mut self) -> Result<(), AppError> {
         Ok(())
     }
@@ -95,13 +112,16 @@ struct DualSyntheticCapturer {
 }
 
 impl ScreenCapturer for DualSyntheticCapturer {
+    /// 返回固定的双屏测试拓扑，确保主屏与副屏订阅使用相同分辨率边界。
     fn displays(&self) -> Result<Vec<DisplayInfo>, AppError> {
         Ok(test_displays())
     }
+    /// 切换当前合成帧携带的显示器 ID，隔离主屏与副屏画面色彩。
     fn select_display(&mut self, display_id: u16) -> Result<(), AppError> {
         self.display_id = display_id;
         Ok(())
     }
+    /// 生成确定性变化 BGRA 合成帧，避免测试依赖真实物理显示器或静止画面。
     fn capture_next(&mut self, _timeout_ms: u32) -> Result<CaptureOutcome, AppError> {
         let stride = TEST_WIDTH * 4;
         let mut data = vec![0u8; (stride * TEST_HEIGHT) as usize];
@@ -181,7 +201,11 @@ struct LoopbackHarness {
     _temp: TempDir,
     host_ep: Arc<IrohTransportEndpoint>,
     viewer_ep: Arc<IrohTransportEndpoint>,
+    host_orch: Arc<HostSessionOrchestrator>,
     host_svc: Arc<HostRuntimeService>,
+    host_addr: nndesk_transport::PeerAddress,
+    host_caps: CodecCapabilities,
+    pin: String,
     viewer: Arc<LiveViewerSession>,
     bridge: Arc<DesktopSessionBridge>,
     torndown: bool,
@@ -240,7 +264,7 @@ impl LoopbackHarness {
             )
             .expect("orch"),
         );
-        let pin = host_orch
+        let pin_str = host_orch
             .rotate_temporary_pin([4, 5, 6, 7, 8, 9, 1, 2], Utc::now(), 600, false)
             .expect("pin")
             .code()
@@ -276,6 +300,37 @@ impl LoopbackHarness {
         };
         let host_svc = HostRuntimeService::start(&tokio::runtime::Handle::current(), deps);
 
+        let (viewer, bridge) = Self::connect_viewer(
+            temp.path(),
+            Arc::clone(&viewer_ep),
+            host_addr.clone(),
+            &pin_str,
+            host_caps.clone(),
+        )
+        .await;
+        Self {
+            _temp: temp,
+            host_ep,
+            viewer_ep,
+            host_orch,
+            host_svc,
+            host_addr,
+            host_caps,
+            pin: pin_str,
+            viewer,
+            bridge,
+            torndown: false,
+        }
+    }
+
+    /// 在指定 `HostRuntimeService` 上建立新主控端会话，供同宿主重测恢复场景复用同一宿主实例。
+    async fn connect_viewer(
+        diag_dir: &std::path::Path,
+        viewer_ep: Arc<IrohTransportEndpoint>,
+        host_addr: nndesk_transport::PeerAddress,
+        pin: &str,
+        host_caps: CodecCapabilities,
+    ) -> (Arc<LiveViewerSession>, Arc<DesktopSessionBridge>) {
         let mut profile = StreamProfile::balanced();
         profile.preferred_codec = VideoCodecKind::H264;
         profile.chroma = ChromaSubsampling::Yuv420;
@@ -283,21 +338,21 @@ impl LoopbackHarness {
         let viewer = LiveViewerSession::create(ViewerSessionInit {
             device_name: "issue55-host".to_owned(),
             runtime: tokio::runtime::Handle::current(),
-            endpoint: Arc::clone(&viewer_ep) as Arc<dyn TransportEndpoint>,
+            endpoint: viewer_ep as Arc<dyn TransportEndpoint>,
             request: ViewerConnectRequest {
                 target: host_addr,
                 device_id: None,
                 access_mode: AccessMode::FullControl,
                 profile,
                 auth_method: AuthMethod::TemporaryPin,
-                credential: pin.into_bytes(),
+                credential: pin.as_bytes().to_vec(),
                 capabilities: host_caps,
                 client_name: "issue55-viewer".to_owned(),
                 client_os: current_device_os(),
             },
             file_transfer: Arc::new(FileTransferService::new()),
             clipboard: None,
-            diagnostics_dir: temp.path().to_path_buf(),
+            diagnostics_dir: diag_dir.to_path_buf(),
             prefer_hardware_decoder: false,
             enable_audio_playback: false,
         })
@@ -307,15 +362,7 @@ impl LoopbackHarness {
             .await
             .expect("connect");
         let bridge = DesktopSessionBridge::new(Arc::clone(&viewer));
-        Self {
-            _temp: temp,
-            host_ep,
-            viewer_ep,
-            host_svc,
-            viewer,
-            bridge,
-            torndown: false,
-        }
+        (viewer, bridge)
     }
 
     /// 在超时窗口内轮询等待指定动作的 `SystemControlAck` 回执。
@@ -510,6 +557,20 @@ async fn no_hw_encoder_session_has_no_false_fallback_and_rejects_enable_request(
         clear_hardware_codec_probe_unavailable();
         set_guard_state_snapshot(state.clone());
 
+        if platform_supports_hardware_codecs() {
+            assert_eq!(
+                hardware_codec_block_reason(),
+                None,
+                "支持平台且无策略拦截时必须进入能力准入分支"
+            );
+        } else {
+            assert_eq!(
+                hardware_codec_block_reason().as_deref(),
+                Some(EXPECTED_PLATFORM_UNSUPPORTED_REASON),
+                "不支持平台（Linux）必须命中 PlatformUnsupported 原因"
+            );
+        }
+
         let h = LoopbackHarness::start(None, h264_caps()).await;
         h.wait_for_primary_frame().await;
         h.wait_for_host_hw_encode(false).await;
@@ -540,7 +601,29 @@ async fn no_hw_encoder_session_has_no_false_fallback_and_rejects_enable_request(
         }
         assert!(got_secondary, "状态 {state:?} 下副屏必须持续软编出帧");
 
-        // 开启硬件编码必须被诚实拒绝，并返回明确中文提示且不改变流状态。
+        // 先将应用层权威会话偏好设为 false，确保能真实捕获 `SetHardwareCodec(true)` 被拒前是否误改权威状态（B1）。
+        let host_record_before = h
+            .host_orch
+            .active_sessions()
+            .into_iter()
+            .next()
+            .expect("active host session");
+        let sid = host_record_before.session_id;
+        h.host_orch
+            .set_session_hardware_codec(sid, false)
+            .expect("set session hw pref false");
+        let before_pref = h.host_orch.session_prefers_hardware_codec(sid);
+        let before_fallback = h.host_orch.session_effective_fallback(sid);
+        let before_neg = h
+            .host_orch
+            .active_sessions()
+            .into_iter()
+            .find(|r| r.session_id == sid)
+            .expect("session before reject")
+            .negotiated;
+        assert_eq!(before_pref, Some(false));
+
+        // 开启硬件编码必须被诚实拒绝，并返回准确中文提示且绝不篡改应用层或流状态。
         h.bridge
             .set_hardware_codec(true)
             .expect("send SetHardwareCodec(true)");
@@ -548,18 +631,32 @@ async fn no_hw_encoder_session_has_no_false_fallback_and_rejects_enable_request(
         assert!(!ack.accepted);
         assert_eq!(
             ack.detail.as_deref(),
-            Some(EXPECTED_NO_HW_ENCODER_REASON),
+            Some(expected_hw_reject_reason()),
             "状态 {state:?} 下拒绝原因必须准确"
+        );
+        assert_eq!(
+            h.host_orch.session_prefers_hardware_codec(sid),
+            before_pref,
+            "拒绝 SetHardwareCodec(true) 后不得篡改权威 prefer_hardware_codec"
+        );
+        assert_eq!(
+            h.host_orch.session_effective_fallback(sid),
+            before_fallback,
+            "拒绝 SetHardwareCodec(true) 后不得清空权威 effective_fallback"
+        );
+        let after_neg = h
+            .host_orch
+            .active_sessions()
+            .into_iter()
+            .find(|r| r.session_id == sid)
+            .expect("session after reject")
+            .negotiated;
+        assert_eq!(
+            after_neg, before_neg,
+            "拒绝 SetHardwareCodec(true) 后不得重算或修改权威 negotiated"
         );
         let after_snap = h.viewer.snapshot();
         assert_eq!(after_snap.phase, SessionPhase::Streaming);
-        assert!(
-            after_snap
-                .negotiated
-                .expect("neg after reject")
-                .adjustment_reasons
-                .is_empty()
-        );
         assert_eq!(after_snap.telemetry.host_hw_encode, Some(false));
 
         h.teardown().await;
@@ -613,8 +710,9 @@ async fn real_hardware_encoder_failure_keeps_fallback_reason() {
     h.teardown().await;
 }
 
-/// 验证首次会话在无硬编快照下软回退后不会永久锁死偏好：当护盾快照重测恢复为
-/// `Active { hw_encoder: true, .. }` 时，后续会话与裁决能重新取得硬编偏好。
+/// 验证同一 `HostRuntimeService` 上首次会话在无硬编快照下软启动不会锁死原始请求偏好或 VRAM 零拷贝，
+/// 快照重测恢复为 `Active { hw_encoder: true, .. }` 后既有活跃会话与同宿主新会话均可恢复硬编，
+/// 且用户显式发送 `SetHardwareCodec(false)` 后重测恢复仍严格保持软编。
 #[cfg(any(windows, target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reprobe_recovery_restores_hardware_encoder_preference() {
@@ -622,20 +720,133 @@ async fn reprobe_recovery_restores_hardware_encoder_preference() {
     let _reset = GuardResetOnDrop;
 
     set_guard_state_snapshot(HardwareCodecGuardState::SoftwareOnlyNoHardware);
-    let first = LoopbackHarness::start(None, h264_caps()).await;
-    first.wait_for_primary_frame().await;
-    first.wait_for_host_hw_encode(false).await;
-    first.teardown().await;
+    let mut h = LoopbackHarness::start(None, h264_caps()).await;
+    h.wait_for_primary_frame().await;
+    h.wait_for_host_hw_encode(false).await;
+    let sid_a = h
+        .host_orch
+        .active_sessions()
+        .into_iter()
+        .next()
+        .expect("session A")
+        .session_id;
+    assert_eq!(
+        h.host_orch.session_prefers_hardware_codec(sid_a),
+        Some(true),
+        "因启动时无硬编而软启动，不得抹除会话原始硬编请求偏好"
+    );
 
+    // 不销毁同一 HostRuntimeService，模拟隔离重测恢复为具备硬件编码器。
     set_guard_state_snapshot(HardwareCodecGuardState::Active {
         hw_encoder: true,
         hw_decoder: true,
     });
-    assert!(resolve_effective_hardware_encoder_preference(
-        true,
-        nndesk_media::is_hardware_codec_allowed(),
-        nndesk_media::platform_supports_hardware_codecs(),
-        &nndesk_media::current_guard_state_snapshot(),
-        false,
-    ));
+
+    // 活跃会话 A 显式开启硬编不再命中无硬编拒绝分支，且原始 VRAM 零拷贝偏好未被抹除。
+    h.bridge
+        .set_hardware_codec(true)
+        .expect("enable hw on active session A");
+    let ack_a = h.wait_for_ack(SystemControlKind::HardwareCodec).await;
+    assert_ne!(
+        ack_a.detail.as_deref(),
+        Some(EXPECTED_NO_HW_ENCODER_REASON),
+        "重测恢复后既有活跃会话不得再因启动期软启动被误拒"
+    );
+    assert_eq!(
+        h.host_orch.session_prefers_hardware_codec(sid_a),
+        Some(true)
+    );
+
+    // 验证依赖派生函数在恢复后保留原始 `prefer_vram_zero_copy`（无 override 时）。
+    let raw_deps = HostRuntimeDeps {
+        endpoint: Arc::clone(&h.host_ep),
+        orchestrator: Arc::clone(&h.host_orch),
+        file_transfer: Arc::new(FileTransferService::new()),
+        clipboard: None,
+        system_control: create_host_power_control(),
+        audio_endpoint: None,
+        terminal_port: None,
+        sleep_inhibitor: None,
+        displays: test_displays(),
+        download_dir: h._temp.path().join("dl2"),
+        download_dir_resolver: {
+            let p = h._temp.path().join("dl2");
+            Arc::new(move || p.clone())
+        },
+        allow_file_transfer: Arc::new(AtomicBool::new(true)),
+        prefer_hardware_encoder: true,
+        prefer_vram_zero_copy: true,
+        enable_audio_capture: false,
+        use_paired_capture_and_input: false,
+        capturer_builder: Arc::new(|id, _| {
+            Ok(Box::new(DualSyntheticCapturer {
+                display_id: id,
+                seq: 0,
+            }))
+        }),
+        injector_builder: Arc::new(|_| Ok(Box::new(NoopInjector))),
+        on_sessions_changed: None,
+        encoder_override: None,
+    };
+    let restored_eff = deps_with_effective_hardware_encoder(
+        &raw_deps,
+        resolve_effective_hardware_encoder_preference(
+            raw_deps.prefer_hardware_encoder,
+            nndesk_media::is_hardware_codec_allowed(),
+            nndesk_media::platform_supports_hardware_codecs(),
+            &nndesk_media::current_guard_state_snapshot(),
+            false,
+        ),
+    );
+    assert!(restored_eff.prefer_hardware_encoder);
+    assert!(restored_eff.prefer_vram_zero_copy);
+
+    // 断开会话 A 并在同一 HostRuntimeService 上重连会话 B，确认未被会话 A 首次软启动锁死。
+    let sd = ShutdownDeadline::from_timeout(Duration::from_secs(3));
+    let _ = h.viewer.disconnect_and_stop("switch-to-b", sd).await;
+    let (viewer_b, bridge_b) = LoopbackHarness::connect_viewer(
+        h._temp.path(),
+        Arc::clone(&h.viewer_ep),
+        h.host_addr.clone(),
+        &h.pin,
+        h.host_caps.clone(),
+    )
+    .await;
+    h.viewer = viewer_b;
+    h.bridge = bridge_b;
+    h.wait_for_primary_frame().await;
+    let sid_b = h
+        .host_orch
+        .active_sessions()
+        .into_iter()
+        .next()
+        .expect("session B")
+        .session_id;
+    assert_eq!(
+        h.host_orch.session_prefers_hardware_codec(sid_b),
+        Some(true)
+    );
+
+    // 用户主动关闭硬编后，即使护盾快照仍为 Active，也必须尊重用户关闭意图保持软编。
+    h.bridge
+        .set_hardware_codec(false)
+        .expect("user disables hw codec");
+    let ack_off = h.wait_for_ack(SystemControlKind::HardwareCodec).await;
+    assert!(ack_off.accepted);
+    assert_eq!(
+        h.host_orch.session_prefers_hardware_codec(sid_b),
+        Some(false)
+    );
+    h.wait_for_host_hw_encode(false).await;
+    h.bridge
+        .update_profile(StreamProfile::balanced())
+        .expect("update profile after user disabled hw");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        h.host_orch.session_prefers_hardware_codec(sid_b),
+        Some(false)
+    );
+    assert_eq!(h.viewer.snapshot().telemetry.host_hw_encode, Some(false));
+
+    h.teardown().await;
 }
