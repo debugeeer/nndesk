@@ -129,12 +129,13 @@ pub use stats::{
     select_local_display_ip, select_local_display_ip_for_remote, smooth_rtt_jitter_ms,
 };
 pub use stun::{
-    DEFAULT_DOMESTIC_STUN_SERVERS, FALLBACK_OVERSEAS_STUN_SERVERS, StunNatProbeResult,
-    StunNatTopology, StunServerObservation, StunTopologyProbe, build_stun_binding_request,
-    classify_stun_topology, classify_stun_topology_with_reachability, parse_stun_binding_response,
-    probe_domestic_stun_mapping, probe_stun_holding_socket_with_custom, probe_stun_on_socket,
-    probe_stun_on_socket_with_extra, probe_stun_on_socket_with_tcp_targets, probe_stun_topology,
-    probe_stun_topology_with_servers, select_cone_external_addr,
+    DEFAULT_DOMESTIC_STUN_SERVERS, FALLBACK_OVERSEAS_STUN_SERVERS, OVERALL_STUN_PROBE_BUDGET,
+    StunNatProbeResult, StunNatTopology, StunServerObservation, StunTopologyProbe,
+    build_stun_binding_request, classify_stun_topology, classify_stun_topology_with_reachability,
+    parse_stun_binding_response, probe_domestic_stun_mapping,
+    probe_stun_holding_socket_with_custom, probe_stun_on_socket, probe_stun_on_socket_with_extra,
+    probe_stun_on_socket_with_tcp_targets, probe_stun_topology, probe_stun_topology_with_servers,
+    select_cone_external_addr,
 };
 pub use udp_socket::{
     bind_resilient_udp_socket, disable_udp_connreset, is_transient_udp_recv_error,
