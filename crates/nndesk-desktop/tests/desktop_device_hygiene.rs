@@ -6,7 +6,7 @@ use std::{
     collections::HashSet,
     net::IpAddr,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use chrono::Utc;
@@ -268,8 +268,9 @@ async fn ghost_old_key_self_device_zero_false_positive_and_sqlite_purge() {
         .find(|ip| !is_global_unicast_ip(**ip))
         .or_else(|| runtime_ips.iter().next())
     {
-        let mut sqlite_ghost = Device::new("MY-DEV-RIG", ghost_ep, current_device_os(), Utc::now())
-            .expect("sqlite ghost");
+        let mut sqlite_ghost =
+            Device::new("MY-DEV-RIG", ghost_ep.clone(), current_device_os(), Utc::now())
+                .expect("sqlite ghost");
         sqlite_ghost.lan_addresses = vec![std::net::SocketAddr::new(host_ip, 55111).to_string()];
         let ghost_id = sqlite_ghost.id;
         rt.device_repo
@@ -302,29 +303,24 @@ async fn ghost_old_key_self_device_zero_false_positive_and_sqlite_purge() {
         })
         .await
         .expect("list devices");
-        assert_eq!(visible.len(), 1);
-        assert_eq!(visible[0].endpoint_id, remote_default_ep);
+        assert_eq!(visible.len(), 2);
+        assert!(
+            visible
+                .iter()
+                .any(|dev| dev.endpoint_id == remote_default_ep)
+        );
+        assert!(
+            visible.iter().any(|dev| dev.endpoint_id == ghost_ep),
+            "展示层不得再按 IP 启发式隐藏或删除疑似本机幽灵记录"
+        );
 
-        let wait_until = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < wait_until {
-            if rt
-                .device_repo
-                .get_device(ghost_id)
-                .await
-                .expect("query ghost")
-                .is_none()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(40)).await;
-        }
         assert!(
             rt.device_repo
                 .get_device(ghost_id)
                 .await
-                .expect("verify ghost deleted")
-                .is_none(),
-            "满足真实主机名+本机单播 IP 的历史幽灵记录应从本地 SQLite 删除"
+                .expect("verify ghost retained")
+                .is_some(),
+            "IP 启发式幽灵记录不得被自动删除，需由服务端权威对账或用户显式移除"
         );
         assert!(
             rt.device_repo

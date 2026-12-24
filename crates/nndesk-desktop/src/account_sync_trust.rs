@@ -1,11 +1,9 @@
-//! 同账号受控主机设备簿合并、移动端 `controller_endpoint_ids` 免密信任白名单合成与入站握手按需刷新（`account_sync` 子模块）。
+//! 同账号受控主机设备簿合并、主控端白名单合成与入站握手按需刷新（`account_sync` 子模块）。
 //!
 //! 设计约束：
-//! - `SqliteDeviceRepository` 仅写入受控桌面主机（`role == "host"`），严格剔除 `controller_endpoint_ids`
-//!   及任何 `role == "controller"` / `os == "android" | "ios"` 条目，保证桌面设备列表零污染；
-//! - `apply_effective_access_policy` 始终以纯净静态 `base_policy` 为基底叠加当前云端主机与移动端主控节点，
-//!   当手机端退出登录（`DELETE /api/v1/devices/{id}`）后，下次心跳或入站预检自动将其从 `trusted_peers` 移除；
-//! - `refresh_trust_for_incoming_peer` 通过 `sync_lock` 串行消重与短超时拉取，彻底消除 30s 心跳窗口内的竞态。
+//! - 账号主机只通过 `AccountScope` 对账写入，切换账号后旧范围数据天然隔离；
+//! - 主控端 ID 始终完整收集用于同账号免密信任，折叠只发生在只读「更多」展示层；
+//! - 被解绑主机绝不自动重注册，服务器权威名称只做本地回拉，不形成写回循环。
 //!
 //! @author kongweiguang
 
@@ -16,16 +14,19 @@ use std::{
 };
 
 use chrono::{Local, Utc};
-use nndesk_application::{
-    clean_peer_display_name_for_os, is_placeholder_device_name,
-    ports::{storage::DeviceRepository, transport::PeerAddress},
+use nndesk_application::ports::{
+    storage::DeviceRepository,
+    transport::{PeerAddress, TransportEndpoint},
 };
-use nndesk_domain::{AccessMode, AccessPolicy, Device, EndpointIdentity, TrustRecord};
+use nndesk_domain::{
+    AccessMode, AccessPolicy, AccountHostSnapshot, CloudControllerEntry, EndpointIdentity,
+    TrustRecord,
+};
 use tracing::{debug, warn};
 
 use super::AccountSyncManager;
 use crate::server_client::{
-    PatchDeviceRequest, ServerDevicesListResponse, api_to_device_os, is_controller_device_view,
+    ServerDevicesListResponse, is_controller_device_view, server_device_to_host_snapshot,
 };
 
 /// 入站握手触发按需同步的超时上限，兼顾局域网/公网快速响应与离线降级不拖慢 PIN 握手。
@@ -45,8 +46,8 @@ pub(crate) fn strip_dynamic_same_account_trusted_peers(mut policy: AccessPolicy)
 }
 
 impl AccountSyncManager {
-    /// 将服务端返回的受控主机列表合并入本地 SQLite 设备簿，并提取同账号移动端主控白名单（绝不将手机写入设备簿）。
-    /// 设计约束：所有写入前与提交时均校验 `expected_gen`，旧账号迟到的成功响应必须返回 `false` 且不得污染设备簿或动态信任。
+    /// 将服务端完整设备列表（主机 + 主控）合并入当前账号范围，并提取同账号广播信任白名单。
+    /// 设计约束：写入前与发布前均校验 `expected_gen`；同账号主控白名单仍收集全部主控 ID，仅在展示层折叠。
     pub(super) async fn merge_cloud_devices(
         &self,
         expected_gen: u64,
@@ -56,33 +57,29 @@ impl AccountSyncManager {
             return Ok(false);
         }
         let now = Utc::now();
-        let existing = self
-            .device_repo
-            .list_devices()
-            .await
-            .map_err(|err| format!("读取本地设备簿失败：{err}"))?;
-        if !self.session_generation_matches(expected_gen) {
-            return Ok(false);
-        }
-        let mut by_ep: HashMap<String, Device> = existing
-            .into_iter()
-            .map(|dev| (dev.endpoint_id.as_str().to_owned(), dev))
-            .collect();
+        let scope = self.active_account_scope();
+        let effective_host = self.effective_host_endpoint_id();
+        let desktop_endpoint = self.endpoint.local_endpoint_id();
 
-        let mut controller_endpoints = Vec::new();
+        let mut controller_endpoints: Vec<EndpointIdentity> = Vec::new();
         for raw_ctrl_id in &cloud.controller_endpoint_ids {
             let Ok(ep) = EndpointIdentity::parse(raw_ctrl_id) else {
                 continue;
             };
-            if self.is_self_endpoint(&ep) || controller_endpoints.contains(&ep) {
+            if controller_endpoints.contains(&ep) {
                 continue;
             }
             controller_endpoints.push(ep);
         }
 
+        let mut hosts: Vec<AccountHostSnapshot> = Vec::new();
+        let mut cloud_host_endpoints: Vec<EndpointIdentity> = Vec::new();
+        let mut cloud_controllers: Vec<CloudControllerEntry> = Vec::new();
         let mut peer_hints = HashMap::new();
         let mut synced_endpoints = Vec::new();
         let mut remote_count = 0usize;
+        let mut pulled_host_name: Option<String> = None;
+
         for item in &cloud.devices {
             if !self.session_generation_matches(expected_gen) {
                 return Ok(false);
@@ -90,28 +87,49 @@ impl AccountSyncManager {
             let Ok(ep) = EndpointIdentity::parse(&item.endpoint_id) else {
                 continue;
             };
-            if self.is_self_endpoint(&ep) {
-                // 心跳拉取时若发现云端本机条目仍为历史占位名（如旧版 NNDesk-Host 或截断短码），
-                // 而本机已解析出真实计算机名，则主动异步回补云端，无需等待重启。
-                if is_placeholder_device_name(&item.name) {
-                    let local_name = self
-                        .device_name
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone();
-                    if !is_placeholder_device_name(&local_name) {
-                        self.spawn_cloud_name_repair(ep.as_str().to_owned(), local_name);
-                    }
-                }
-                continue;
-            }
             if is_controller_device_view(item) {
+                // 折叠仅影响「更多」展示，同账号免密白名单仍必须收集全部主控 ID（含折叠的 V_B）。
                 if !controller_endpoints.contains(&ep) {
-                    controller_endpoints.push(ep);
+                    controller_endpoints.push(ep.clone());
                 }
+                cloud_controllers.push(CloudControllerEntry {
+                    endpoint_id: ep,
+                    name: item.name.clone(),
+                    platform: item.os.clone(),
+                    client_kind: item.client_kind.clone(),
+                    host_endpoint_id: item
+                        .host_endpoint_id
+                        .as_deref()
+                        .and_then(|raw| EndpointIdentity::parse(raw).ok()),
+                    online: item.online,
+                    last_seen_at: chrono::DateTime::parse_from_rfc3339(&item.last_seen_at)
+                        .ok()
+                        .map(|value| value.with_timezone(&chrono::Utc)),
+                    relay_url: item.relay_url.clone(),
+                    direct_addrs: item.direct_addrs.clone(),
+                });
                 continue;
             }
 
+            if !cloud_host_endpoints.contains(&ep) {
+                cloud_host_endpoints.push(ep.clone());
+            }
+            if ep == effective_host && !nndesk_application::is_placeholder_device_name(&item.name) {
+                let current_name = self
+                    .device_name
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                if item.name != current_name {
+                    pulled_host_name = Some(item.name.clone());
+                }
+            }
+            if self.is_self_endpoint(&ep) {
+                continue;
+            }
+            let Some(snapshot) = server_device_to_host_snapshot(item) else {
+                continue;
+            };
             remote_count += 1;
             synced_endpoints.push(ep.clone());
             peer_hints.insert(
@@ -122,88 +140,71 @@ impl AccountSyncManager {
                     direct_addrs: item.direct_addrs.clone(),
                 },
             );
+            hosts.push(snapshot);
+        }
 
-            let item_os = api_to_device_os(&item.os);
-            let mut dev = match by_ep.remove(ep.as_str()) {
-                Some(mut existing_dev) => {
-                    existing_dev.os = item_os;
-                    if is_placeholder_device_name(&item.name) {
-                        if !is_placeholder_device_name(&existing_dev.name) {
-                            self.spawn_cloud_name_repair(
-                                ep.as_str().to_owned(),
-                                existing_dev.name.clone(),
-                            );
-                        } else {
-                            let friendly = clean_peer_display_name_for_os(&item.name, item_os);
-                            let _ = existing_dev.rename(friendly, now);
-                        }
-                    } else {
-                        let _ = existing_dev.rename(&item.name, now);
-                    }
-                    existing_dev.favorite = item.favorite;
-                    existing_dev
-                }
-                None => {
-                    let clean_name = clean_peer_display_name_for_os(&item.name, item_os);
-                    match Device::new(clean_name, ep.clone(), item_os, now) {
-                        Ok(mut created) => {
-                            created.favorite = item.favorite;
-                            created
-                        }
-                        Err(_) => continue,
-                    }
-                }
-            };
-            if let Some(mac) = item.wol_mac.as_deref()
-                && let Ok(parsed_mac) = nndesk_domain::MacAddress::parse(mac)
-            {
-                let mut wol = nndesk_domain::WakeOnLanConfig::new(parsed_mac);
-                if let Some(broadcast) = item.wol_broadcast.as_deref().map(str::trim)
-                    && !broadcast.is_empty()
-                {
-                    wol.broadcast_addr = broadcast.to_owned();
-                }
-                dev.wol = Some(wol);
-            }
-            if item.online {
-                dev.mark_online(item.direct_addrs.clone(), now);
-            } else {
-                dev.mark_offline(now);
-            }
+        // 原子对账失败必须向上返回，不得发布部分状态或推进 last_synced_instant。
+        let reconciled_devices = if let Some(scope) = &scope {
             if !self.session_generation_matches(expected_gen) {
                 return Ok(false);
             }
-            if let Err(err) = self.device_repo.save_device_details(&dev).await {
-                warn!(endpoint = %ep.short_label(), "写入云端同步设备至本地 SQLite 失败：{err}");
-            }
-        }
-
-        // 自愈兜底：若本地 SQLite 曾因历史原因残留与纯主控手机同 EndpointId 的条目，立即剔除。
-        for ctrl_ep in &controller_endpoints {
+            let devices = self
+                .device_repo
+                .reconcile_account_hosts(scope, &hosts, now)
+                .await
+                .map_err(|err| format!("原子对账账号设备失败：{err}"))?;
             if !self.session_generation_matches(expected_gen) {
                 return Ok(false);
             }
-            if let Some(accidental) = by_ep.remove(ctrl_ep.as_str()) {
-                let _ = self.device_repo.delete_device(accidental.id).await;
-            }
-        }
+            Some(devices)
+        } else {
+            None
+        };
 
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if self.session_generation.load(Ordering::SeqCst) != expected_gen || guard.session.is_none()
-        {
+        if let Some(name) = pulled_host_name {
+            let _ = self
+                .apply_server_pulled_host_name(&effective_host, &name, Some(expected_gen))
+                .await;
+        }
+        if !self.session_generation_matches(expected_gen) {
             return Ok(false);
         }
-        guard.peer_hints = peer_hints;
-        guard.synced_endpoints = synced_endpoints;
-        guard.controller_endpoints = controller_endpoints;
-        guard.last_sync_count = remote_count;
-        guard.last_synced_at = Some(Local::now().format("%H:%M:%S").to_string());
-        guard.last_synced_instant = Some(Instant::now());
+
+        let mut self_endpoints = vec![desktop_endpoint];
+        if let Some(service) = &self.service_host {
+            self_endpoints.push(service.endpoint_id());
+        }
+        let more_devices = nndesk_application::build_more_device_info_items(
+            self.local_self_device_info(),
+            &self_endpoints,
+            &cloud_host_endpoints,
+            &cloud_controllers,
+        );
+
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if self.session_generation.load(Ordering::SeqCst) != expected_gen
+                || guard.session.is_none()
+            {
+                return Ok(false);
+            }
+            guard.peer_hints = peer_hints;
+            guard.synced_endpoints = synced_endpoints;
+            guard.controller_endpoints = controller_endpoints;
+            guard.more_devices = more_devices;
+            guard.last_sync_count = remote_count;
+            guard.last_synced_at = Some(Local::now().format("%H:%M:%S").to_string());
+            guard.last_synced_instant = Some(Instant::now());
+        }
+        // 提交后立即绕过 450ms 节流刷新运行期列表并唤醒主控制台。
+        if let Some(devices) = reconciled_devices {
+            self.publish_runtime_device_cache(devices);
+        }
         Ok(true)
     }
 
     /// 核验当前登录会话仍存在且代次等于 `expected_gen`，防止旧账号成功响应在切换后提交动态信任。
-    fn session_generation_matches(&self, expected_gen: u64) -> bool {
+    pub(super) fn session_generation_matches(&self, expected_gen: u64) -> bool {
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         self.session_generation.load(Ordering::SeqCst) == expected_gen && guard.session.is_some()
     }
@@ -252,9 +253,6 @@ impl AccountSyncManager {
                         .map(|ep| (ep, "同账号信任移动设备")),
                 )
             {
-                if self.is_self_endpoint(&ep) {
-                    continue;
-                }
                 if !policy
                     .trusted_peers
                     .iter()
@@ -340,7 +338,7 @@ impl AccountSyncManager {
         match tokio::time::timeout(
             PRE_HANDSHAKE_SYNC_TIMEOUT,
             self.api
-                .list_devices(&maybe_sess.server_url, &maybe_sess.token),
+                .list_devices_full(&maybe_sess.server_url, &maybe_sess.token),
         )
         .await
         {
@@ -369,31 +367,5 @@ impl AccountSyncManager {
                 debug!("入站预检刷新云端白名单超时，沿用最近缓存继续握手");
             }
         }
-    }
-
-    /// 当云端设备名仍为占位值而本地已知真实设备名时，异步将真实设备名回补至云端。
-    fn spawn_cloud_name_repair(&self, endpoint_id: String, known_real_name: String) {
-        let Some(sess) = self
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .session
-            .clone()
-        else {
-            return;
-        };
-        let api = self.api.clone();
-        self.runtime_handle.spawn(async move {
-            let req = PatchDeviceRequest {
-                name: Some(known_real_name),
-                favorite: None,
-            };
-            if let Err(err) = api
-                .patch_device(&sess.server_url, &sess.token, &endpoint_id, &req)
-                .await
-            {
-                debug!(%endpoint_id, "回补云端占位设备名失败：{err}");
-            }
-        });
     }
 }

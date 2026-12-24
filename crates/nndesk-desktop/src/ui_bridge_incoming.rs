@@ -15,7 +15,7 @@ use nndesk_application::{
         transport::TransportEndpoint,
     },
 };
-use nndesk_domain::{Device, DeviceOs, SessionId};
+use nndesk_domain::{Device, DeviceOs, LocalDeviceProvenance, SessionId};
 use nndesk_ui::IncomingControllerSession;
 
 use super::{DesktopUiBridge, await_off_gui};
@@ -295,18 +295,12 @@ impl DesktopUiBridge {
                     .await
                     .is_ok()
                 {
-                    rt.account_sync.sync_device_patch_best_effort(
-                        target_dev.endpoint_id.as_str().to_owned(),
-                        Some(target_dev.name),
-                        Some(target_dev.favorite),
-                    );
+                    let _ = rt
+                        .device_repo
+                        .set_device_provenance(target_dev.id, LocalDeviceProvenance::ExplicitLocal)
+                        .await;
                 }
-                if let Ok(fresh) = rt.directory.list_merged_devices().await {
-                    rt.set_cached_devices(fresh);
-                }
-                let _ = rt
-                    .window_cmd_tx
-                    .send(WindowCommand::RefreshConsoleSnapshots);
+                let _ = rt.refresh_devices_cache_from_source().await;
             });
             return Ok(Some(created));
         }
@@ -314,19 +308,46 @@ impl DesktopUiBridge {
         let rt = Arc::clone(&self.runtime);
         await_off_gui(
             &self.runtime.runtime_handle,
-            Duration::from_secs(6),
+            Duration::from_secs(8),
             async move {
-                let saved_dev = match rt
+                let existing = rt
                     .device_repo
                     .find_by_endpoint(&ep)
                     .await
-                    .map_err(|e| e.to_string())?
-                {
-                    Some(existing) => rt
-                        .directory
-                        .set_favorite(existing.id, !existing.favorite)
-                        .await
-                        .map_err(|e| e.to_string())?,
+                    .map_err(|e| e.to_string())?;
+                let saved_dev = match existing {
+                    Some(existing) => {
+                        let scoped = match rt.account_sync.active_account_scope() {
+                            Some(scope) => rt
+                                .device_repo
+                                .is_device_in_account_scope(&scope, &existing.endpoint_id)
+                                .await
+                                .map_err(|e| e.to_string())?,
+                            None => false,
+                        };
+                        if scoped {
+                            rt.account_sync
+                                .set_synced_device_favorite(
+                                    &existing.endpoint_id,
+                                    !existing.favorite,
+                                )
+                                .await?
+                        } else {
+                            let updated = rt
+                                .directory
+                                .set_favorite(existing.id, !existing.favorite)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            let _ = rt
+                                .device_repo
+                                .set_device_provenance(
+                                    existing.id,
+                                    LocalDeviceProvenance::ExplicitLocal,
+                                )
+                                .await;
+                            updated
+                        }
+                    }
                     None => {
                         let mut created =
                             Device::new(preferred_name, ep.clone(), preferred_os, Utc::now())
@@ -337,17 +358,14 @@ impl DesktopUiBridge {
                             .save_device(&created)
                             .await
                             .map_err(|e| e.to_string())?;
+                        let _ = rt
+                            .device_repo
+                            .set_device_provenance(created.id, LocalDeviceProvenance::ExplicitLocal)
+                            .await;
                         created
                     }
                 };
-                rt.account_sync.sync_device_patch_best_effort(
-                    saved_dev.endpoint_id.as_str().to_owned(),
-                    Some(saved_dev.name.clone()),
-                    Some(saved_dev.favorite),
-                );
-                if let Ok(fresh) = rt.directory.list_merged_devices().await {
-                    rt.set_cached_devices(fresh);
-                }
+                let _ = rt.refresh_devices_cache_from_source().await;
                 Ok(Some(saved_dev))
             },
         )

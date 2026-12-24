@@ -81,11 +81,13 @@ fn make_stored_session(
         server_url,
         username: username.to_owned(),
         token: token.to_owned(),
+        user_id: None,
         relay_url: None,
         relay_quic_port: None,
         relay_stun_ports: None,
         relay_quic_cert_pem: None,
         nat_discovery: None,
+        explicit_rebind: false,
     }
 }
 
@@ -753,4 +755,173 @@ async fn wire_clear_cloud_session_strips_stale_custom_relay_hint_via_relay_rebin
     }
 
     shutdown(&host).await;
+}
+
+/// 读取完整 HTTP 请求首行与请求体，供云端 v3 注册字段与未绑定回归断言。
+async fn read_http_request_with_body(stream: &mut TcpStream) -> (String, String) {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 2048];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).await.expect("read http request");
+        if n == 0 {
+            break buf.len();
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let content_len = header_text
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while buf.len() < header_end.saturating_add(content_len) {
+        let n = stream.read(&mut chunk).await.expect("read http body");
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let line = header_text.lines().next().unwrap_or_default().to_owned();
+    let body = String::from_utf8_lossy(&buf[header_end..header_end.saturating_add(content_len)])
+        .into_owned();
+    (line, body)
+}
+
+/// 系统服务 v3 注册字段（`client_kind: desktop`）与 `device_unbound` 后停止自动重注册。
+#[tokio::test]
+async fn host_service_registers_desktop_kind_and_stops_auto_register_on_device_unbound() {
+    let _lock = CONTROL_IPC_TEST_LOCK.lock().await;
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind host cloud mock");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let stats = Arc::new(std::sync::Mutex::new((
+        0usize,
+        0usize,
+        Vec::<String>::new(),
+        Vec::<String>::new(),
+        false,
+    )));
+    let stats_srv = Arc::clone(&stats);
+    let server_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                res = listener.accept() => {
+                    let Ok((mut stream, _)) = res else { break };
+                    let (line, body) = read_http_request_with_body(&mut stream).await;
+                    let (status, resp_body) = if line.starts_with("POST /api/v1/devices/register") {
+                        let mut st = stats_srv.lock().unwrap_or_else(|p| p.into_inner());
+                        st.0 += 1;
+                        st.2.push(body);
+                        if st.4 {
+                            (
+                                "409 Conflict",
+                                serde_json::json!({
+                                    "error": {
+                                        "code": "device_unbound",
+                                        "message": "设备已被账号解绑"
+                                    }
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                serde_json::json!({
+                                    "endpoint_id": "node-self-host-01",
+                                    "name": "Service-Host",
+                                    "os": "windows",
+                                    "role": "host",
+                                    "favorite": false,
+                                    "wol_mac": null,
+                                    "wol_broadcast": null,
+                                    "relay_url": null,
+                                    "direct_addrs": [],
+                                    "last_seen_at": "2026-01-01T00:00:00Z",
+                                    "online": true
+                                })
+                                .to_string(),
+                            )
+                        }
+                    } else if line.starts_with("GET /api/v1/devices") {
+                        let mut st = stats_srv.lock().unwrap_or_else(|p| p.into_inner());
+                        st.1 += 1;
+                        st.3.push(line);
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "devices": [],
+                                "controller_endpoint_ids": []
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        ("404 Not Found", "{}".to_owned())
+                    };
+                    write_json_response(&mut stream, status, &resp_body).await;
+                }
+            }
+        }
+    });
+
+    let dir = tempdir().expect("tempdir");
+    let layout = DataDirLayout::from_root(dir.path().to_path_buf()).expect("layout");
+    let host = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), test_config(&layout))
+        .await
+        .expect("start host");
+    let mgr = HostCloudSyncManager::new(
+        tokio::runtime::Handle::current(),
+        Arc::clone(host.vault()),
+        Arc::clone(host.endpoint()),
+        Arc::clone(host.orchestrator()),
+        AccessPolicy::default(),
+        true,
+        "Service-Host".to_owned(),
+    )
+    .expect("create mgr");
+    mgr.store_session_without_sync(make_stored_session(url, "svc-user", "svc-token"))
+        .await
+        .expect("store session");
+    mgr.sync_and_restart_heartbeat().await;
+    {
+        let st = stats.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(st.0, 1);
+        let body: serde_json::Value = serde_json::from_str(&st.2[0]).expect("reg json");
+        assert_eq!(body["client_kind"], serde_json::json!("desktop"));
+        assert_eq!(body["role"], serde_json::json!("host"));
+        assert!(!body["rebind"].as_bool().unwrap_or(false));
+        assert!(body.get("host_endpoint_id").is_none());
+        assert!(
+            st.3.iter()
+                .all(|line| line.contains("include_controllers=true")),
+            "完整设备列表必须携带 include_controllers=true：{:?}",
+            st.3
+        );
+    }
+
+    stats.lock().unwrap_or_else(|p| p.into_inner()).4 = true;
+    mgr.sync_and_restart_heartbeat().await;
+    assert_eq!(stats.lock().unwrap_or_else(|p| p.into_inner()).0, 2);
+    let gets_before = stats.lock().unwrap_or_else(|p| p.into_inner()).1;
+    mgr.sync_and_restart_heartbeat().await;
+    {
+        let st = stats.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(st.0, 2, "device_unbound 后不得自动重注册");
+        assert!(st.1 > gets_before, "被解绑后仍应拉取账号设备列表");
+    }
+
+    mgr.shutdown().await;
+    shutdown(&host).await;
+    let _ = stop_tx.send(());
+    let _ = server_task.await;
 }

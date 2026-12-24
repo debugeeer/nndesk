@@ -10,9 +10,12 @@ use std::{
 
 use nndesk_application::{
     ControlMessage, RemotePowerAction, ShutdownDeadline, clean_peer_display_name_for_os,
-    ports::transport::{DiscoveredLanPeer, RelayPolicy, TransportEndpoint},
+    ports::{
+        storage::DeviceRepository,
+        transport::{DiscoveredLanPeer, RelayPolicy, TransportEndpoint},
+    },
 };
-use nndesk_domain::{AccessMode, Device, DeviceId, QuickLaunchPreset};
+use nndesk_domain::{AccessMode, Device, DeviceId, LocalDeviceProvenance, QuickLaunchPreset};
 use nndesk_ui::LocalNodeStatus;
 use tracing::warn;
 
@@ -30,15 +33,9 @@ impl DesktopUiBridge {
         if let Ok(fresh) = await_off_gui(
             &self.runtime.runtime_handle,
             Duration::from_secs(5),
-            async move {
-                rt.directory
-                    .list_merged_devices()
-                    .await
-                    .map_err(|e| e.to_string())
-            },
+            async move { rt.refresh_devices_cache_from_source().await },
         ) {
-            self.runtime.set_cached_devices(fresh);
-            return self.runtime.cached_devices();
+            return fresh;
         }
         self.runtime.cached_devices()
     }
@@ -306,154 +303,154 @@ impl DesktopUiBridge {
         )
     }
 
-    /// 重命名设备簿记录并异步同步云端。
+    /// 重命名设备：账号设备先等服务端 PATCH 确认，再用服务端规范记录更新本地；本地设备走目录更新。
     pub(super) fn rename_device_impl(
         &self,
         device_id: DeviceId,
         new_name: String,
     ) -> Result<Device, String> {
         if is_real_gui_thread() {
-            let mut list = self.runtime.cached_devices();
-            let dev = list
-                .iter_mut()
-                .find(|d| d.id == device_id)
-                .ok_or_else(|| "未找到目标设备".to_owned())?;
-            dev.rename(new_name.clone(), chrono::Utc::now())
-                .map_err(|e| e.to_string())?;
-            let updated = dev.clone();
-            self.runtime.set_cached_devices(list);
-            let rt = Arc::clone(&self.runtime);
-            self.runtime.runtime_handle.spawn(async move {
-                if let Ok(saved) = rt.directory.rename_device(device_id, new_name).await {
-                    rt.account_sync.sync_device_patch_best_effort(
-                        saved.endpoint_id.as_str().to_owned(),
-                        Some(saved.name),
-                        None,
-                    );
-                }
-                let _ = rt
-                    .window_cmd_tx
-                    .send(WindowCommand::RefreshConsoleSnapshots);
-            });
-            return Ok(updated);
+            return Err("设备重命名需在后台执行器中运行，请稍后重试".to_owned());
         }
         let rt = Arc::clone(&self.runtime);
         await_off_gui(
             &self.runtime.runtime_handle,
-            Duration::from_secs(6),
+            Duration::from_secs(8),
             async move {
-                let updated = rt
-                    .directory
-                    .rename_device(device_id, new_name)
+                let device = rt
+                    .device_repo
+                    .get_device(device_id)
                     .await
-                    .map_err(|e| e.to_string())?;
-                rt.account_sync.sync_device_patch_best_effort(
-                    updated.endpoint_id.as_str().to_owned(),
-                    Some(updated.name.clone()),
-                    None,
-                );
-                if let Ok(fresh) = rt.directory.list_merged_devices().await {
-                    rt.set_cached_devices(fresh);
-                }
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "未找到目标设备".to_owned())?;
+                let endpoint = device.endpoint_id.clone();
+                let scoped = match rt.account_sync.active_account_scope() {
+                    Some(scope) => rt
+                        .device_repo
+                        .is_device_in_account_scope(&scope, &endpoint)
+                        .await
+                        .map_err(|e| e.to_string())?,
+                    None => false,
+                };
+                let updated = if scoped {
+                    rt.account_sync
+                        .rename_synced_device(&endpoint, new_name)
+                        .await?
+                } else {
+                    let updated = rt
+                        .directory
+                        .rename_device(device_id, new_name)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let _ = rt
+                        .device_repo
+                        .set_device_provenance(device_id, LocalDeviceProvenance::ExplicitLocal)
+                        .await;
+                    updated
+                };
+                rt.refresh_devices_cache_from_source().await?;
                 Ok(updated)
             },
         )
     }
 
-    /// 切换设备收藏置顶状态并异步同步云端。
+    /// 切换设备收藏：账号设备仅 PATCH `favorite`，服务端确认后更新本地；本地收藏标记显式本地来源。
     pub(super) fn toggle_favorite_impl(&self, device_id: DeviceId) -> Result<Device, String> {
         if is_real_gui_thread() {
-            let mut list = self.runtime.cached_devices();
-            let dev = list
-                .iter_mut()
-                .find(|d| d.id == device_id)
-                .ok_or_else(|| "未找到目标设备".to_owned())?;
-            let next_fav = !dev.favorite;
-            dev.favorite = next_fav;
-            let updated = dev.clone();
-            self.runtime.set_cached_devices(list);
-            let rt = Arc::clone(&self.runtime);
-            self.runtime.runtime_handle.spawn(async move {
-                if let Ok(saved) = rt.directory.set_favorite(device_id, next_fav).await {
-                    rt.account_sync.sync_device_patch_best_effort(
-                        saved.endpoint_id.as_str().to_owned(),
-                        None,
-                        Some(saved.favorite),
-                    );
-                }
-                let _ = rt
-                    .window_cmd_tx
-                    .send(WindowCommand::RefreshConsoleSnapshots);
-            });
-            return Ok(updated);
+            return Err("设备收藏变更需在后台执行器中运行，请稍后重试".to_owned());
         }
         let rt = Arc::clone(&self.runtime);
         await_off_gui(
             &self.runtime.runtime_handle,
-            Duration::from_secs(6),
+            Duration::from_secs(8),
             async move {
-                let current = nndesk_application::ports::storage::DeviceRepository::get_device(
-                    &*rt.device_repo,
-                    device_id,
-                )
-                .await
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "未找到目标设备".to_owned())?;
-                let updated = rt
-                    .directory
-                    .set_favorite(device_id, !current.favorite)
+                let current = rt
+                    .device_repo
+                    .get_device(device_id)
                     .await
-                    .map_err(|e| e.to_string())?;
-                rt.account_sync.sync_device_patch_best_effort(
-                    updated.endpoint_id.as_str().to_owned(),
-                    None,
-                    Some(updated.favorite),
-                );
-                if let Ok(fresh) = rt.directory.list_merged_devices().await {
-                    rt.set_cached_devices(fresh);
-                }
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "未找到目标设备".to_owned())?;
+                let endpoint = current.endpoint_id.clone();
+                let scoped = match rt.account_sync.active_account_scope() {
+                    Some(scope) => rt
+                        .device_repo
+                        .is_device_in_account_scope(&scope, &endpoint)
+                        .await
+                        .map_err(|e| e.to_string())?,
+                    None => false,
+                };
+                let updated = if scoped {
+                    rt.account_sync
+                        .set_synced_device_favorite(&endpoint, !current.favorite)
+                        .await?
+                } else {
+                    let updated = rt
+                        .directory
+                        .set_favorite(device_id, !current.favorite)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let _ = rt
+                        .device_repo
+                        .set_device_provenance(device_id, LocalDeviceProvenance::ExplicitLocal)
+                        .await;
+                    updated
+                };
+                rt.refresh_devices_cache_from_source().await?;
                 Ok(updated)
             },
         )
     }
 
-    /// 从设备簿移除设备并异步同步云端删除。
+    /// 删除设备：账号设备先等服务端 DELETE 确认，再移除本地账号关联；本地设备直接删本地记录。
     pub(super) fn remove_device_impl(&self, device_id: DeviceId) -> Result<(), String> {
-        let target_ep = self.device_endpoint_str(device_id);
         if is_real_gui_thread() {
-            let mut list = self.runtime.cached_devices();
-            list.retain(|d| d.id != device_id);
-            self.runtime.set_cached_devices(list);
-            let rt = Arc::clone(&self.runtime);
-            self.runtime.runtime_handle.spawn(async move {
-                let _ = rt.directory.delete_device(device_id).await;
-                if !target_ep.is_empty() {
-                    rt.account_sync.sync_device_delete_best_effort(target_ep);
-                }
-                let _ = rt
-                    .window_cmd_tx
-                    .send(WindowCommand::RefreshConsoleSnapshots);
-            });
-            return Ok(());
+            return Err("删除设备需在后台执行器中运行，请稍后重试".to_owned());
         }
         let rt = Arc::clone(&self.runtime);
         await_off_gui(
             &self.runtime.runtime_handle,
-            Duration::from_secs(6),
+            Duration::from_secs(8),
             async move {
-                rt.directory
-                    .delete_device(device_id)
+                let device = rt
+                    .device_repo
+                    .get_device(device_id)
                     .await
-                    .map(|_| ())
                     .map_err(|e| e.to_string())?;
-                if !target_ep.is_empty() {
-                    rt.account_sync.sync_device_delete_best_effort(target_ep);
+                if let Some(device) = device {
+                    let endpoint = device.endpoint_id.clone();
+                    let scoped = match rt.account_sync.active_account_scope() {
+                        Some(scope) => rt
+                            .device_repo
+                            .is_device_in_account_scope(&scope, &endpoint)
+                            .await
+                            .map_err(|e| e.to_string())?,
+                        None => false,
+                    };
+                    if scoped {
+                        rt.account_sync.delete_synced_device(&endpoint).await?;
+                    } else {
+                        rt.directory
+                            .delete_device(device_id)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
                 }
-                if let Ok(fresh) = rt.directory.list_merged_devices().await {
-                    rt.set_cached_devices(fresh);
-                }
+                rt.refresh_devices_cache_from_source().await?;
                 Ok(())
             },
+        )
+    }
+
+    /// 显式重新绑定本机主机；委派模式通过系统服务会话 IPC 传递一次性授权。
+    pub(super) fn rebind_local_host_impl(&self) -> Result<(), String> {
+        if is_real_gui_thread() {
+            return Err("重新绑定本机需在后台执行器中运行，请稍后重试".to_owned());
+        }
+        let rt = Arc::clone(&self.runtime);
+        await_off_gui(
+            &self.runtime.runtime_handle,
+            Duration::from_secs(10),
+            async move { rt.account_sync.rebind_local_host().await },
         )
     }
 
@@ -495,9 +492,7 @@ impl DesktopUiBridge {
                     .upsert_quick_launch_preset(device_id, preset)
                     .await
                     .map_err(|e| e.to_string())?;
-                if let Ok(fresh) = rt.directory.list_merged_devices().await {
-                    rt.set_cached_devices(fresh);
-                }
+                rt.refresh_devices_cache_from_source().await?;
                 Ok(updated)
             },
         )

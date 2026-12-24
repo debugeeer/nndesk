@@ -16,6 +16,8 @@ pub struct StoredHostAccountSession {
     pub server_url: String,
     pub username: String,
     pub token: String,
+    #[serde(default)]
+    pub user_id: Option<String>,
     pub relay_url: Option<String>,
     #[serde(default)]
     pub relay_quic_port: Option<u16>,
@@ -25,6 +27,9 @@ pub struct StoredHostAccountSession {
     pub relay_quic_cert_pem: Option<String>,
     #[serde(default)]
     pub nat_discovery: Option<nndesk_infrastructure::cloud::server_client::NatDiscovery>,
+    /// 桌面端一次性显式重绑定授权，仅经瞬时 IPC JSON 传递，绝不写入服务 Vault。
+    #[serde(default, rename = "_explicit_rebind", skip_serializing)]
+    pub explicit_rebind: bool,
 }
 
 impl StoredHostAccountSession {
@@ -195,6 +200,44 @@ impl HostCloudSyncManager {
                     }
                     Err(err) => warn!("编码刷新后的服务账号会话失败：{err}"),
                 }
+            }
+        }
+        if self.session_generation.load(Ordering::SeqCst) != initial_gen {
+            return;
+        }
+        if stored.user_id.is_none() {
+            match self.api.me(&stored.server_url, &stored.token).await {
+                Ok(me) => {
+                    stored.user_id = Some(me.id);
+                    let _op_guard = self.session_op_lock.lock().await;
+                    if self.session_generation.load(Ordering::SeqCst) != initial_gen {
+                        return;
+                    }
+                    {
+                        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                        if let Some(session) = guard.session.as_mut() {
+                            session.user_id = stored.user_id.clone();
+                        }
+                    }
+                    match serde_json::to_vec(&stored) {
+                        Ok(encoded) => {
+                            if let Err(err) = self
+                                .vault
+                                .store_secret(HOST_ACCOUNT_SESSION_VAULT_KEY, &encoded)
+                                .await
+                            {
+                                warn!("回填服务会话用户 ID 持久化失败：{err}");
+                            }
+                        }
+                        Err(err) => warn!("编码回填用户 ID 的服务会话失败：{err}"),
+                    }
+                }
+                Err(err) if err.contains("unauthorized") => {
+                    warn!("服务恢复会话校验用户身份时令牌失效，清理：{err}");
+                    let _ = self.clear_session_if_generation(initial_gen).await;
+                    return;
+                }
+                Err(err) => warn!("服务恢复会话暂无法取得用户身份，保留会话后台重试：{err}"),
             }
         }
         if self.session_generation.load(Ordering::SeqCst) != initial_gen {

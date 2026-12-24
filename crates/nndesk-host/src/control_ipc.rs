@@ -955,10 +955,14 @@ async fn apply_config_patch_inner(
             }
         }
         DecodedSessionPatch::Set { parsed, .. } => {
+            let explicit_rebind = parsed.explicit_rebind;
             if let Some(ref mgr) = host.cloud_sync
                 && let Some(ref op_guard) = _session_op_guard
             {
                 session_changed = mgr.commit_stored_session_memory_with_guard(op_guard, *parsed)?;
+                if explicit_rebind {
+                    mgr.schedule_explicit_rebind_sync();
+                }
             }
         }
     }

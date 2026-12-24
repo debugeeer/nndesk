@@ -77,6 +77,10 @@ fn account_http_sync_vault_restore_and_same_account_pinless_handshake() {
         favorite: None,
         wol_mac: None,
         wol_broadcast: None,
+        wol_port: None,
+        host_endpoint_id: None,
+        client_kind: None,
+        rebind: false,
         relay_url: None,
         direct_addrs: Vec::new(),
     })

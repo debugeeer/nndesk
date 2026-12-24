@@ -23,10 +23,7 @@ use tracing::warn;
 
 use super::DesktopRuntime;
 use crate::{
-    device_hygiene::{extract_local_physical_unicast_ips, is_ghost_local_device},
-    shared_peer::current_device_os,
-    ui_bridge::DesktopUiBridge,
-    viewer_session::LiveViewerSession,
+    shared_peer::current_device_os, ui_bridge::DesktopUiBridge, viewer_session::LiveViewerSession,
 };
 
 /// 待按提交顺序串行落盘的核心设置任务；在 GUI 主线程同步入队以保证严格 FIFO 顺序。
@@ -537,6 +534,7 @@ impl DesktopRuntime {
                 confirmed.access_policy.clone(),
                 confirmed.device_name.clone(),
                 false,
+                false,
             )
         {
             warn!("设置保存失败回滚被控端策略与设备名失败：{err}");
@@ -604,6 +602,7 @@ impl DesktopRuntime {
 
             match persist_res {
                 Ok(saved) => {
+                    let previous_device_name = self.last_confirmed_settings().device_name;
                     self.update_cached_settings_if_not_stale(&saved);
                     self.host_orchestrator.update_host_name(&saved.device_name);
                     let relay_hint = self
@@ -635,6 +634,10 @@ impl DesktopRuntime {
                         .await
                     {
                         warn!("后台设置保存后更新局域网 mDNS 广播状态失败：{err}");
+                    }
+                    if saved.device_name != previous_device_name {
+                        let mgr = Arc::clone(&self.account_sync);
+                        mgr.sync_local_host_name_async();
                     }
                     let _ = self
                         .window_cmd_tx
@@ -739,51 +742,31 @@ impl DesktopRuntime {
             .clone()
     }
 
-    /// 过滤掉与本机 `EndpointIdentity` 相同的记录以及高置信度本机旧密钥幽灵记录，
-    /// 并仅从本地 SQLite 异步清理残留条目（绝不向云端发起删除请求，彻底杜绝跨局域网同网段误伤）。
+    /// 仅从可操作列表中剔除本机端点，不再按 IP 启发式删除本地或账号记录；
+    /// 服务端账号设备名称、收藏与 WoL 一律不被展示层改写；仅离线旧版本地设备可清洗占位名。
     pub(crate) fn filter_out_self_devices(&self, devices: Vec<Device>) -> Vec<Device> {
-        let effective_host_id = self.effective_host_endpoint_id();
-        let local_os = current_device_os();
-        let local_name = self.cached_settings().device_name;
-        let local_ips = self
-            .endpoint
-            .local_peer_address()
-            .map(|addr| extract_local_physical_unicast_ips(&addr.direct_addrs))
-            .unwrap_or_default();
-
+        let signed_in = self.account_sync.snapshot().signed_in;
         let mut kept = Vec::with_capacity(devices.len());
-        let mut stale_self_ids = Vec::new();
-        let mut ghost_ids = Vec::new();
         let mut sanitized_legacy = Vec::new();
         for mut dev in devices {
             if self.is_local_self_endpoint(&dev.endpoint_id) {
-                stale_self_ids.push(dev.id);
                 continue;
             }
-            if is_ghost_local_device(&dev, &effective_host_id, local_os, &local_name, &local_ips) {
-                ghost_ids.push(dev.id);
-                continue;
-            }
-            let cleaned = nndesk_application::clean_peer_display_name_for_os(&dev.name, dev.os);
-            if dev.name != cleaned {
-                dev.name = cleaned;
-                sanitized_legacy.push(dev.clone());
+            if !signed_in {
+                let cleaned = nndesk_application::clean_peer_display_name_for_os(&dev.name, dev.os);
+                if dev.name != cleaned {
+                    dev.name = cleaned;
+                    sanitized_legacy.push(dev.clone());
+                }
             }
             kept.push(dev);
         }
-
-        if !stale_self_ids.is_empty() || !ghost_ids.is_empty() || !sanitized_legacy.is_empty() {
+        if !sanitized_legacy.is_empty() {
             let repo = Arc::clone(&self.device_repo);
             self.runtime_handle.spawn(async move {
-                for id in stale_self_ids {
-                    let _ = repo.delete_device(id).await;
-                }
-                for id in ghost_ids {
-                    let _ = repo.delete_device(id).await;
-                }
                 for dev in sanitized_legacy {
                     if let Err(err) = repo.save_device_details(&dev).await {
-                        tracing::warn!("保存设备名称失败：{err}");
+                        tracing::warn!("保存本地设备名称失败：{err}");
                     }
                 }
             });
@@ -834,20 +817,31 @@ impl DesktopRuntime {
                     dev.os = os;
                 }
                 if rt.device_repo.save_device_details(&dev).await.is_ok() {
-                    if let Ok(fresh) = rt.directory.list_merged_devices().await {
-                        rt.set_cached_devices(fresh);
-                    }
+                    let _ = rt.refresh_devices_cache_from_source().await;
                     let _ = rt
                         .window_cmd_tx
                         .send(WindowCommand::RefreshConsoleSnapshots);
-                    rt.account_sync.sync_device_patch_best_effort(
-                        peer_endpoint.as_str().to_owned(),
-                        Some(clean),
-                        None,
-                    );
                 }
             }
         });
+    }
+
+    /// 从账号范围或本地来源重读可操作设备并强制刷新缓存，供桥接后台调用。
+    pub(crate) async fn refresh_devices_cache_from_source(&self) -> Result<Vec<Device>, String> {
+        let fresh = self.account_sync.load_actionable_devices().await?;
+        let filtered = self.filter_out_self_devices(fresh);
+        *self
+            .cached_devices
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = filtered.clone();
+        *self
+            .devices_refreshed_at
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Instant::now();
+        let _ = self
+            .window_cmd_tx
+            .send(WindowCommand::RefreshConsoleSnapshots);
+        Ok(filtered)
     }
 
     /// 用最新合并设备列表原子刷新内存缓存（自动剔除本机自身节点）并更新时间水位。
@@ -881,7 +875,7 @@ impl DesktopRuntime {
         let rt = Arc::clone(self);
         self.runtime_handle.spawn(async move {
             let _guard = rt.app_edit_lock.lock().await;
-            if let Ok(raw_fresh) = rt.directory.list_merged_devices().await {
+            if let Ok(raw_fresh) = rt.account_sync.load_actionable_devices().await {
                 let fresh = rt.filter_out_self_devices(raw_fresh);
                 let changed = {
                     let prev = rt.cached_devices.read().unwrap_or_else(|p| p.into_inner());

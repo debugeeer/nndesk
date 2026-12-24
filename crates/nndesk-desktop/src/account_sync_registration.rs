@@ -46,7 +46,7 @@ impl AccountSyncManager {
     ) -> Result<AccountSessionSnapshot, String> {
         let normalized_url = ServerApiClient::normalize_base_url(server_url)?;
         let auth = self.api.login(&normalized_url, username, password).await?;
-        self.finish_auth_session(normalized_url, auth.user.username, auth.token)
+        self.finish_auth_session(normalized_url, auth.user.username, auth.user.id, auth.token)
             .await
     }
 
@@ -66,7 +66,7 @@ impl AccountSyncManager {
             .api
             .register(&normalized_url, username, password, normalized_invite)
             .await?;
-        self.finish_auth_session(normalized_url, auth.user.username, auth.token)
+        self.finish_auth_session(normalized_url, auth.user.username, auth.user.id, auth.token)
             .await
             .map_err(RegistrationError::other)
     }

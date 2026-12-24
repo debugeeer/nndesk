@@ -121,6 +121,10 @@ struct MobileAwareMockServer {
     users: HashMap<String, String>,
     tokens: HashMap<String, String>,
     devices: HashMap<String, MockStoredDevice>,
+    register_requests: Vec<Value>,
+    patch_requests: Vec<(String, Value)>,
+    deleted_endpoints: Vec<String>,
+    fail_patch: bool,
 }
 
 /// 启动严格模拟 `nndesk-server` v2（`role = host | controller` 与 `controller_endpoint_ids`）的环回 HTTP 服务。
@@ -268,6 +272,7 @@ fn route_v2_api(
                     json!({ "error": { "code": "unauthorized", "message": "未认证" } }),
                 );
             }
+            guard.register_requests.push(body.clone());
             let ep = body["endpoint_id"].as_str().unwrap_or_default().to_owned();
             let os = body["os"].as_str().unwrap_or("windows").to_owned();
             let role = body["role"].as_str().map(str::to_owned).unwrap_or_else(|| {
@@ -285,6 +290,9 @@ fn route_v2_api(
                 "favorite": body["favorite"].as_bool().unwrap_or(false),
                 "wol_mac": body["wol_mac"],
                 "wol_broadcast": body["wol_broadcast"],
+                "wol_port": body["wol_port"],
+                "host_endpoint_id": body["host_endpoint_id"],
+                "client_kind": body["client_kind"],
                 "relay_url": body["relay_url"],
                 "direct_addrs": body["direct_addrs"],
                 "last_seen_at": "2026-12-05T00:00:00Z",
@@ -310,17 +318,18 @@ fn route_v2_api(
                 json!({ "error": { "code": "not_found", "message": "未注册" } }),
             )
         }
-        ("GET", "/api/v1/devices") => {
+        ("GET", p) if p.starts_with("/api/v1/devices") => {
             if bearer.and_then(|t| guard.tokens.get(t)).is_none() {
                 return (
                     "401 Unauthorized",
                     json!({ "error": { "code": "unauthorized", "message": "未认证" } }),
                 );
             }
-            let hosts: Vec<Value> = guard
+            let include_controllers = p.contains("include_controllers=true");
+            let devices: Vec<Value> = guard
                 .devices
                 .values()
-                .filter(|d| d.role == "host")
+                .filter(|d| include_controllers || d.role == "host")
                 .map(|d| d.view.clone())
                 .collect();
             let controllers: Vec<String> = guard
@@ -332,13 +341,52 @@ fn route_v2_api(
             (
                 "200 OK",
                 json!({
-                    "devices": hosts,
+                    "devices": devices,
                     "controller_endpoint_ids": controllers
                 }),
             )
         }
+        ("PATCH", p) if p.starts_with("/api/v1/devices/") => {
+            if bearer.and_then(|t| guard.tokens.get(t)).is_none() {
+                return (
+                    "401 Unauthorized",
+                    json!({ "error": { "code": "unauthorized", "message": "未认证" } }),
+                );
+            }
+            let ep = p.trim_start_matches("/api/v1/devices/").to_owned();
+            guard.patch_requests.push((ep.clone(), body.clone()));
+            if guard.fail_patch {
+                return (
+                    "500 Internal Server Error",
+                    json!({ "error": { "code": "internal", "message": "模拟补丁失败" } }),
+                );
+            }
+            if let Some(entry) = guard.devices.get_mut(&ep) {
+                if let Some(name) = body["name"].as_str() {
+                    entry.view["name"] = json!(name);
+                }
+                if let Some(fav) = body["favorite"].as_bool() {
+                    entry.view["favorite"] = json!(fav);
+                }
+                if let Some(mac) = body["wol_mac"].as_str() {
+                    entry.view["wol_mac"] = json!(mac);
+                    entry.view["wol_broadcast"] = json!(body["wol_broadcast"]);
+                    entry.view["wol_port"] = json!(body["wol_port"]);
+                } else if body.get("wol_mac").is_some_and(Value::is_null) {
+                    entry.view["wol_mac"] = Value::Null;
+                    entry.view["wol_broadcast"] = Value::Null;
+                    entry.view["wol_port"] = Value::Null;
+                }
+                return ("200 OK", entry.view.clone());
+            }
+            (
+                "404 Not Found",
+                json!({ "error": { "code": "not_found", "message": "设备不存在" } }),
+            )
+        }
         ("DELETE", p) if p.starts_with("/api/v1/devices/") => {
             let ep = p.trim_start_matches("/api/v1/devices/");
+            guard.deleted_endpoints.push(ep.to_owned());
             guard.devices.remove(ep);
             ("200 OK", json!({ "status": "ok" }))
         }

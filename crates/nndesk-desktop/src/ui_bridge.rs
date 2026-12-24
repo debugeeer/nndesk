@@ -37,8 +37,8 @@ use nndesk_application::{
     ports::{storage::AppSettings, system::PlatformPermissionState, transport::DiscoveredLanPeer},
 };
 use nndesk_domain::{
-    Device, DeviceId, LinkDiagReport, PeerNetEnvSnapshot, QuickAppLaunchMode, QuickLaunchApp,
-    QuickLaunchPreset, RegistrationError, SessionId, TransferId,
+    Device, DeviceId, DeviceInfoItem, LinkDiagReport, PeerNetEnvSnapshot, QuickAppLaunchMode,
+    QuickLaunchApp, QuickLaunchPreset, RegistrationError, SessionId, TransferId,
 };
 use nndesk_ui::{
     AccountSessionSnapshot, ConsoleLinkDiagOutcome, FsDirectoryListing, HostServiceStatusSnapshot,
@@ -100,6 +100,14 @@ impl UiAppBridge for DesktopUiBridge {
 
     fn devices(&self) -> Vec<Device> {
         self.devices_impl()
+    }
+
+    fn more_devices(&self) -> Vec<DeviceInfoItem> {
+        self.runtime.account_sync.more_devices_snapshot()
+    }
+
+    fn rebind_local_host(&self) -> Result<(), String> {
+        self.rebind_local_host_impl()
     }
 
     fn discovered_lan_peers(&self) -> Vec<DiscoveredLanPeer> {

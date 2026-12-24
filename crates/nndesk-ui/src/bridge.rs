@@ -123,6 +123,14 @@ pub trait UiAppBridge: Send + Sync {
     fn copy_to_clipboard(&self, text: &str) -> Result<(), String>;
     /// 读取设备簿全部已配对远端设备快照（不包含本机）。
     fn devices(&self) -> Vec<Device>;
+    /// 返回侧栏「更多」只读设备信息列表（本机与未折叠的移动端/网页端等主控节点）。
+    fn more_devices(&self) -> Vec<nndesk_domain::DeviceInfoItem> {
+        Vec::new()
+    }
+    /// 当本机主机曾被从当前账号解绑时，由用户显式触发重新绑定（rebind: true）。
+    fn rebind_local_host(&self) -> Result<(), String> {
+        Ok(())
+    }
     /// 读取局域网 mDNS 自动发现的同网段节点列表。
     fn discovered_lan_peers(&self) -> Vec<DiscoveredLanPeer>;
     /// 读取当前正在远程控制或观看本机的全部入站会话快照。

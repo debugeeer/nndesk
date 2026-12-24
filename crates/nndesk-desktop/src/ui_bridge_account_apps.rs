@@ -80,9 +80,7 @@ impl DesktopUiBridge {
             Duration::from_secs(15),
             async move {
                 let count = rt.account_sync.sync_devices().await?;
-                if let Ok(fresh) = rt.directory.list_merged_devices().await {
-                    rt.set_cached_devices(fresh);
-                }
+                rt.refresh_devices_cache_from_source().await?;
                 Ok(count)
             },
         )

@@ -136,6 +136,17 @@ fn mobile_controller_pinless_trust_hygiene_prehandshake_and_revocation() {
         sqlite_devices.is_empty() && bridge.devices().is_empty(),
         "移动端 controller 严禁污染桌面端 SqliteDeviceRepository 或 UI 设备列表"
     );
+    let more = bridge.more_devices();
+    assert!(
+        more.iter()
+            .any(|item| item.is_local && item.kind == nndesk_domain::DeviceInfoKind::LocalHost),
+        "「更多」必须始终包含本机主机条目：{more:?}"
+    );
+    assert!(
+        more.iter().any(|item| item.endpoint_id == ep_mobile_a
+            && item.kind == nndesk_domain::DeviceInfoKind::MobileController),
+        "「更多」必须包含已同步的移动端主控：{more:?}"
+    );
 
     // 3. 手机 B 在桌面端两个 30s 心跳之间刚完成登录注册，不点手动同步直接发起免 PIN 连接：验证入站预检钩子秒级放行！
     std::thread::sleep(Duration::from_millis(350));

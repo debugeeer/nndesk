@@ -73,6 +73,7 @@ impl DesktopUiBridge {
                         draft.access_policy.clone(),
                         draft.device_name.clone(),
                         false,
+                        false,
                     )
                 {
                     // 策略应用可能在返回错误前改写 base_policy；缓存与队列尚未变化，
@@ -84,6 +85,7 @@ impl DesktopUiBridge {
                         .update_base_policy_and_name_with_service_sync(
                             confirmed.access_policy.clone(),
                             confirmed.device_name.clone(),
+                            false,
                             false,
                         )
                     {
@@ -169,6 +171,7 @@ impl DesktopUiBridge {
                         saved.access_policy.clone(),
                         saved.device_name.clone(),
                         false,
+                        true,
                     )?;
                 if let Some(ref svc) = rt.service_host {
                     svc.update_config(nndesk_infrastructure::HostServiceConfigPatch {

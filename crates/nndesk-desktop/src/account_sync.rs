@@ -4,6 +4,10 @@
 //!
 //! @author kongweiguang
 
+#[path = "account_sync_mutations.rs"]
+mod mutations;
+#[path = "account_sync_names.rs"]
+mod names;
 #[path = "account_sync_registration.rs"]
 mod registration;
 #[path = "account_sync_relay.rs"]
@@ -31,7 +35,7 @@ use nndesk_application::{
         transport::{PeerAddress, TransportEndpoint},
     },
 };
-use nndesk_domain::{AccessPolicy, EndpointIdentity};
+use nndesk_domain::{AccessPolicy, AccountScope, DeviceInfoItem, DeviceInfoKind, EndpointIdentity};
 use nndesk_infrastructure::{EncryptedSecretVault, SqliteDeviceRepository, TomlSettingsStore};
 use nndesk_transport::IrohTransportEndpoint;
 use nndesk_ui::{AccountSessionSnapshot, RegistrationMode, ServerProbeResult};
@@ -41,8 +45,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::{
-    server_client::{PatchDeviceRequest, ServerApiClient},
-    service_host_client::ServiceHostClient,
+    server_client::ServerApiClient, service_host_client::ServiceHostClient,
     shared_peer::resolve_effective_device_name,
 };
 
@@ -85,6 +88,8 @@ pub(crate) struct StoredAccountSession {
     pub(crate) server_url: String,
     pub(crate) username: String,
     pub(crate) token: String,
+    #[serde(default)]
+    pub(crate) user_id: Option<String>,
     pub(crate) relay_url: Option<String>,
     #[serde(default)]
     pub(crate) relay_quic_port: Option<u16>,
@@ -117,6 +122,8 @@ pub(crate) struct AccountRuntimeState {
     pub(crate) peer_hints: HashMap<String, PeerAddress>,
     pub(crate) synced_endpoints: Vec<EndpointIdentity>,
     pub(crate) controller_endpoints: Vec<EndpointIdentity>,
+    pub(crate) local_host_unbound: bool,
+    pub(crate) more_devices: Vec<DeviceInfoItem>,
 }
 
 /// 桌面端自建服务器账号、30s 心跳与同账号免 PIN 信任协调器。
@@ -207,7 +214,7 @@ impl AccountSyncManager {
     /// 设计约束：加载与写入内存会话在 `session_op_lock` 下推进 `session_generation` 并清除旧动态信任；
     /// 显式注销墓碑直接跳过恢复；等待 `api.me`/`health` 后若代次已变化则放弃过期覆盖。
     pub async fn restore_saved_session(self: &Arc<Self>) {
-        let (stored, expected_gen) = {
+        let (mut stored, expected_gen) = {
             let _op_guard = self.session_op_lock.lock().await;
             let Ok(Some(raw)) = self.vault.load_secret(ACCOUNT_SESSION_VAULT_KEY).await else {
                 return;
@@ -246,6 +253,8 @@ impl AccountSyncManager {
                 guard.peer_hints.clear();
                 guard.synced_endpoints.clear();
                 guard.controller_endpoints.clear();
+                guard.local_host_unbound = false;
+                guard.more_devices.clear();
                 self.session_generation.fetch_add(1, Ordering::SeqCst) + 1
             };
             // 安装会话后立即重算策略，清除上一次登录遗留的动态同账号信任。
@@ -256,9 +265,16 @@ impl AccountSyncManager {
         };
         match self.api.me(&stored.server_url, &stored.token).await {
             Ok(me) => {
-                if self.session_generation.load(Ordering::SeqCst) != expected_gen {
+                if !self.session_generation_matches(expected_gen) {
                     debug!("账号会话在启动恢复期间已被新登录或注销替代，忽略过期的恢复响应");
                     return;
+                }
+                if stored.user_id.is_none() {
+                    stored.user_id = Some(me.id.clone());
+                    if let Err(err) = self.persist_restored_user_id(expected_gen, &stored).await {
+                        warn!("回填并持久化账号用户 ID 失败：{err}");
+                        return;
+                    }
                 }
                 info!(username = %me.username, "已自动恢复自建服务器账号登录态");
                 if let Ok((health, _)) = self.api.health(&stored.server_url).await {
@@ -284,7 +300,7 @@ impl AccountSyncManager {
                 if self.session_generation.load(Ordering::SeqCst) != expected_gen {
                     return;
                 }
-                let _ = self.register_local_and_sync().await;
+                let _ = self.register_local_and_sync_with_rebind(false).await;
                 if self.session_generation.load(Ordering::SeqCst) == expected_gen {
                     self.restart_heartbeat_task().await;
                 }
@@ -313,7 +329,7 @@ impl AccountSyncManager {
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         match &guard.session {
             Some(sess) => {
-                let sync_summary = if guard.controller_endpoints.is_empty() {
+                let mut sync_summary = if guard.controller_endpoints.is_empty() {
                     format!("已同步 {} 台账号设备 · 30s 在线心跳", guard.last_sync_count)
                 } else {
                     format!(
@@ -322,6 +338,9 @@ impl AccountSyncManager {
                         guard.controller_endpoints.len()
                     )
                 };
+                if guard.local_host_unbound {
+                    sync_summary.push_str(" · 本机已解绑，请重新绑定");
+                }
                 let advertised_relay_url = sess
                     .relay_url
                     .clone()
@@ -381,16 +400,17 @@ impl AccountSyncManager {
         policy: AccessPolicy,
         device_name: String,
     ) -> Result<(), String> {
-        self.update_base_policy_and_name_with_service_sync(policy, device_name, true)
+        self.update_base_policy_and_name_with_service_sync(policy, device_name, true, true)
     }
 
     /// 供完整设置保存路径调用：在 `policy_apply_lock` 保护下先更新 `base_policy` 再合成发布有效策略，
-    /// 失败时原子回滚 `base_policy`，防止并发云端同步在更新窗口内读到旧策略并覆盖新修改。
+    /// 失败时原子回滚 `base_policy`；仅显式改名且确认落盘后才同步服务端名称，策略类设置绝不触发注册。
     pub(crate) fn update_base_policy_and_name_with_service_sync(
         self: &Arc<Self>,
         policy: AccessPolicy,
         device_name: String,
         push_to_service: bool,
+        sync_server_name: bool,
     ) -> Result<(), String> {
         policy
             .validate()
@@ -411,27 +431,31 @@ impl AccountSyncManager {
                 *self.base_policy.lock().unwrap_or_else(|p| p.into_inner()) = prev_policy;
                 return Err(err);
             }
-            *self.device_name.lock().unwrap_or_else(|p| p.into_inner()) = effective.clone();
-            self.host_orchestrator.update_host_name(&effective);
+            let name_changed = {
+                let mut guard = self.device_name.lock().unwrap_or_else(|p| p.into_inner());
+                if *guard != effective {
+                    *guard = effective.clone();
+                    self.host_orchestrator.update_host_name(&effective);
+                    true
+                } else {
+                    false
+                }
+            };
             if push_to_service && let Some(ref svc) = self.service_host {
                 svc.push_config_async(nndesk_infrastructure::HostServiceConfigPatch {
-                    device_name: Some(effective),
+                    device_name: name_changed.then_some(effective),
                     access_policy: Some(policy),
                     ..nndesk_infrastructure::HostServiceConfigPatch::default()
                 });
             }
-        }
-        let signed_in = self
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .session
-            .is_some();
-        if signed_in {
-            let mgr = Arc::clone(self);
-            self.runtime_handle.spawn(async move {
-                let _ = mgr.register_local_and_sync().await;
-            });
+            if name_changed && sync_server_name && self.active_account_scope().is_some() {
+                let mgr = Arc::clone(self);
+                self.runtime_handle.spawn(async move {
+                    if let Err(err) = mgr.patch_local_host_name_to_server().await {
+                        warn!("用户修改本机名称后同步到服务器失败：{err}");
+                    }
+                });
+            }
         }
         Ok(())
     }
@@ -558,6 +582,83 @@ impl AccountSyncManager {
         clear_result.map(|_| ())
     }
 
+    /// 返回当前登录会话限定的服务器与用户范围；缺少迁移用户 ID 时不猜测账号归属。
+    pub fn active_account_scope(&self) -> Option<AccountScope> {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let session = guard.session.as_ref()?;
+        let user_id = session.user_id.as_deref()?.trim();
+        (!user_id.is_empty()).then(|| AccountScope::new(&session.server_url, user_id))
+    }
+
+    /// 返回当前对外主机端点：委派模式使用系统服务 `H`，独立模式使用桌面进程 `V`。
+    pub(crate) fn effective_host_endpoint_id(&self) -> EndpointIdentity {
+        self.service_host
+            .as_ref()
+            .map(|service| service.endpoint_id())
+            .unwrap_or_else(|| self.endpoint.local_endpoint_id())
+    }
+
+    /// 返回本机主机端点是否已被当前账号解绑，供显式重新绑定入口反馈状态。
+    pub fn local_host_unbound(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .local_host_unbound
+    }
+
+    /// 读取只读「更多」设备投影；未登录或尚未同步时仍保留本机主机条目。
+    pub fn more_devices_snapshot(&self) -> Vec<DeviceInfoItem> {
+        let local = self.local_self_device_info();
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut items = vec![local.clone()];
+        items.extend(
+            guard
+                .more_devices
+                .iter()
+                .filter(|item| !item.is_local && item.endpoint_id != local.endpoint_id)
+                .cloned(),
+        );
+        items
+    }
+
+    /// 构造不依赖账号快照的本机主机只读条目，保证离线与注销态也能展示当前有效主机。
+    pub(crate) fn local_self_device_info(&self) -> DeviceInfoItem {
+        let endpoint_id = self.effective_host_endpoint_id();
+        let name = self
+            .device_name
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        DeviceInfoItem {
+            endpoint_id,
+            name,
+            kind: DeviceInfoKind::LocalHost,
+            platform: crate::server_client::device_os_to_api(
+                crate::shared_peer::current_device_os(),
+            )
+            .to_owned(),
+            online: Some(
+                self.service_host
+                    .as_ref()
+                    .map(|service| service.is_online())
+                    .unwrap_or_else(|| !self.endpoint.is_closed()),
+            ),
+            last_seen_at: None,
+            relay_url: None,
+            direct_addrs: self
+                .endpoint
+                .local_peer_address()
+                .map(|address| address.direct_addrs)
+                .unwrap_or_default(),
+            is_local: true,
+            service_mode_summary: Some(if self.service_host.is_some() {
+                "后台系统服务".to_owned()
+            } else {
+                "独立桌面进程".to_owned()
+            }),
+        }
+    }
+
     /// 判断目标 `EndpointIdentity` 是否归属本机自身（桌面 `V` 或委派系统服务 `H`）。
     pub(crate) fn is_self_endpoint(&self, ep: &EndpointIdentity) -> bool {
         *ep == self.endpoint.local_endpoint_id()
@@ -569,6 +670,11 @@ impl AccountSyncManager {
 
     /// 若当前处于服务委派模式，将最新账号会话 JSON 非阻塞同步到系统服务。
     pub(crate) fn push_current_session_to_service_host(&self) {
+        self.push_current_session_to_service_host_with_rebind(false);
+    }
+
+    /// 将当前会话连同一次性重绑定授权同步给系统服务；普通恢复与心跳永远不携带授权。
+    pub(crate) fn push_current_session_to_service_host_with_rebind(&self, explicit_rebind: bool) {
         let Some(ref svc) = self.service_host else {
             return;
         };
@@ -579,77 +685,49 @@ impl AccountSyncManager {
             .session
             .as_ref()
             .and_then(|s| serde_json::to_string(s).ok());
-        svc.push_account_session_async(sess_json);
+        svc.push_config_async(self.session_sync_patch(sess_json, explicit_rebind));
+    }
+
+    /// 构造会话同步补丁；显式重绑定授权通过瞬时 JSON 字段传递，不写入 Vault。
+    pub(crate) fn session_sync_patch(
+        &self,
+        session_json: Option<String>,
+        explicit_rebind: bool,
+    ) -> nndesk_infrastructure::HostServiceConfigPatch {
+        let session_json = session_json.map(|raw| {
+            if !explicit_rebind {
+                return raw;
+            }
+            match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(mut value) => {
+                    if let Some(object) = value.as_object_mut() {
+                        object.insert(
+                            "_explicit_rebind".to_string(),
+                            serde_json::Value::Bool(true),
+                        );
+                    }
+                    value.to_string()
+                }
+                Err(_) => raw,
+            }
+        });
+        nndesk_infrastructure::HostServiceConfigPatch {
+            account_session_json: nndesk_infrastructure::PatchValue::from_clearable(session_json),
+            ..nndesk_infrastructure::HostServiceConfigPatch::default()
+        }
     }
 
     /// 立即向服务端上报本机心跳并拉取同步账号设备列表，返回同步到的设备总数。
     pub async fn sync_devices(&self) -> Result<usize, String> {
-        self.register_local_and_sync().await
+        self.register_local_and_sync_with_rebind(false).await
     }
 
-    /// 若当前处于登录态，将本地重命名/收藏变更异步同步到服务端（不阻断本地操作）。
-    ///
-    /// 安全约束：自动过滤占位设备名（如 `NNDesk-Host`、`Windows 设备`、`16552b…2ae7`），
-    /// 绝不将未命名的本地占位名反向 `PATCH` 覆写云端已有的真实主机名。
-    pub fn sync_device_patch_best_effort(
-        self: &Arc<Self>,
-        endpoint_id: String,
-        name: Option<String>,
-        favorite: Option<bool>,
-    ) {
-        let filtered_name = name.and_then(|raw| {
-            let trimmed = raw.trim();
-            if nndesk_application::is_placeholder_device_name(trimmed) {
-                None
-            } else {
-                Some(trimmed.chars().take(64).collect())
-            }
-        });
-        if filtered_name.is_none() && favorite.is_none() {
-            return;
-        }
-        let Some(sess) = self
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .session
-            .clone()
-        else {
-            return;
-        };
-        let api = self.api.clone();
+    /// 立即触发一次本机名称服务端优先同步（供设置落盘成功后异步调用，失败仅记录日志）。
+    pub fn sync_local_host_name_async(self: &Arc<Self>) {
+        let mgr = Arc::clone(self);
         self.runtime_handle.spawn(async move {
-            let req = PatchDeviceRequest {
-                name: filtered_name,
-                favorite,
-            };
-            if let Err(err) = api
-                .patch_device(&sess.server_url, &sess.token, &endpoint_id, &req)
-                .await
-            {
-                debug!(%endpoint_id, "同步设备属性变更至自建服务器失败：{err}");
-            }
-        });
-    }
-
-    /// 若当前处于登录态，将本地设备删除同步到服务端。
-    pub fn sync_device_delete_best_effort(self: &Arc<Self>, endpoint_id: String) {
-        let Some(sess) = self
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .session
-            .clone()
-        else {
-            return;
-        };
-        let api = self.api.clone();
-        self.runtime_handle.spawn(async move {
-            if let Err(err) = api
-                .delete_device(&sess.server_url, &sess.token, &endpoint_id)
-                .await
-            {
-                debug!(%endpoint_id, "同步删除设备至自建服务器失败：{err}");
+            if let Err(err) = mgr.patch_local_host_name_to_server().await {
+                warn!("设置落盘后同步本机名称至服务器失败：{err}");
             }
         });
     }

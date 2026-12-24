@@ -1275,11 +1275,13 @@ async fn host_cloud_sync_restore_saved_session_does_not_resurrect_session_after_
         server_url,
         username: "stale-user".to_owned(),
         token: "stale-token".to_owned(),
+        user_id: None,
         relay_url: Some("https://old-relay.example.com".to_owned()),
         relay_quic_port: None,
         relay_stun_ports: None,
         relay_quic_cert_pem: None,
         nat_discovery: None,
+        explicit_rebind: false,
     };
     let encoded_session = serde_json::to_vec(&saved_session).expect("encode saved session");
     host.vault()

@@ -48,6 +48,10 @@ struct MockServerState {
     tokens: HashMap<String, String>,
     devices: HashMap<String, Value>,
     patched_names: Vec<(String, String)>,
+    patch_requests: Vec<(String, Value)>,
+    register_requests: Vec<Value>,
+    deleted_endpoints: Vec<String>,
+    fail_patch: bool,
     registration_mode: String,
     invite_code: Option<String>,
     legacy_registration_error: bool,
@@ -256,13 +260,18 @@ fn route_mock_api(
                 );
             }
             let ep = body["endpoint_id"].as_str().unwrap_or_default().to_owned();
+            guard.register_requests.push(body.clone());
             let view = json!({
                 "endpoint_id": ep,
                 "name": body["name"].as_str().unwrap_or("Host"),
                 "os": body["os"].as_str().unwrap_or("windows"),
+                "role": body["role"].as_str().unwrap_or("host"),
                 "favorite": body["favorite"].as_bool().unwrap_or(false),
                 "wol_mac": body["wol_mac"],
                 "wol_broadcast": body["wol_broadcast"],
+                "wol_port": body["wol_port"],
+                "host_endpoint_id": body["host_endpoint_id"],
+                "client_kind": body["client_kind"],
                 "relay_url": body["relay_url"],
                 "direct_addrs": body["direct_addrs"],
                 "last_seen_at": "2026-12-02T00:00:00Z",
@@ -290,7 +299,7 @@ fn route_mock_api(
                 json!({ "error": { "code": "not_found", "message": "设备未注册" } }),
             )
         }
-        ("GET", "/api/v1/devices") => {
+        ("GET", p) if p.starts_with("/api/v1/devices") => {
             if bearer.and_then(|t| guard.tokens.get(t)).is_none() {
                 return (
                     "401 Unauthorized",
@@ -308,6 +317,13 @@ fn route_mock_api(
                 );
             }
             let ep = p.trim_start_matches("/api/v1/devices/").to_owned();
+            guard.patch_requests.push((ep.clone(), body.clone()));
+            if guard.fail_patch {
+                return (
+                    "500 Internal Server Error",
+                    json!({ "error": { "code": "internal", "message": "模拟补丁失败" } }),
+                );
+            }
             if let Some(name) = body["name"].as_str() {
                 guard.patched_names.push((ep.clone(), name.to_owned()));
             }
@@ -317,6 +333,15 @@ fn route_mock_api(
                 }
                 if let Some(fav) = body["favorite"].as_bool() {
                     entry["favorite"] = json!(fav);
+                }
+                if let Some(mac) = body["wol_mac"].as_str() {
+                    entry["wol_mac"] = json!(mac);
+                    entry["wol_broadcast"] = json!(body["wol_broadcast"]);
+                    entry["wol_port"] = json!(body["wol_port"]);
+                } else if body.get("wol_mac").is_some_and(Value::is_null) {
+                    entry["wol_mac"] = Value::Null;
+                    entry["wol_broadcast"] = Value::Null;
+                    entry["wol_port"] = Value::Null;
                 }
                 return ("200 OK", entry.clone());
             }
@@ -333,6 +358,7 @@ fn route_mock_api(
                 );
             }
             let ep = p.trim_start_matches("/api/v1/devices/");
+            guard.deleted_endpoints.push(ep.to_owned());
             guard.devices.remove(ep);
             ("200 OK", json!({ "ok": true }))
         }
