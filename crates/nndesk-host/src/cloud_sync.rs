@@ -547,25 +547,38 @@ impl HostCloudSyncManager {
     /// 持同步锁向云端注册本机并拉取账号设备列表；`rebind` 仅用于显式登录/重新绑定。
     /// 被解绑后绝不自动重注册，但仍允许拉取列表维护同账号信任白名单。
     async fn register_and_sync_once(&self) -> Result<usize, String> {
-        self.register_and_sync_once_with_rebind(false).await
+        self.register_and_sync_once_with_rebind(false, None).await
     }
 
     /// 显式重绑定入口：仅登录/重新绑定携带 `rebind: true`，心跳与恢复始终普通注册。
     async fn register_and_sync_once_with_rebind(
         &self,
         force_rebind: bool,
+        expected_target: Option<(&str, Option<&str>)>,
     ) -> Result<usize, String> {
-        self.register_and_sync_once_with_rebind_at_generation(force_rebind)
+        self.register_and_sync_once_with_rebind_at_generation(force_rebind, expected_target, None)
             .await
             .map(|(count, _)| count)
     }
 
     /// 注册/同步并返回本次校验通过的会话代次，供显式重绑定在重启心跳前复核是否发生账号切换。
+    /// 设计约束：重绑定目标校验与会话代次复核必须在持有 `sync_lock` 后执行，确保排队期间账号切换
+    /// 不会把旧请求的 `rebind: true` 注册发送给新账号。
     async fn register_and_sync_once_with_rebind_at_generation(
         &self,
         force_rebind: bool,
+        expected_target: Option<(&str, Option<&str>)>,
+        expected_generation: Option<u64>,
     ) -> Result<(usize, u64), String> {
         let _guard = self.sync_lock.lock().await;
+        if let Some((server_url, user_id)) = expected_target {
+            self.ensure_rebind_target(server_url, user_id)?;
+        }
+        if let Some(expected_gen) = expected_generation
+            && self.session_generation.load(Ordering::SeqCst) != expected_gen
+        {
+            return Err("账号会话已切换，操作已取消".to_string());
+        }
         let (expected_gen, sess, local_unbound) = {
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let sess = guard
@@ -728,13 +741,18 @@ impl HostCloudSyncManager {
 
     /// 显式重新绑定本机主机并重启心跳：仅由 `RebindLocalHost` 控制面请求调用，
     /// 实际等待服务端确认并向上返回真实结果，绝不以一次性 JSON 标志隐式触发。
-    pub async fn rebind_local_host_and_restart_heartbeat(
+    async fn rebind_local_host_and_restart_heartbeat_impl(
         self: &Arc<Self>,
-        operation_id: impl Into<String>,
+        operation_id: String,
+        expected_target: Option<(&str, Option<&str>)>,
     ) -> Result<(), String> {
-        let operation_id = operation_id.into();
+        let expected_generation = self.session_generation.load(Ordering::SeqCst);
         let (_, expected_gen) = match self
-            .register_and_sync_once_with_rebind_at_generation(true)
+            .register_and_sync_once_with_rebind_at_generation(
+                true,
+                expected_target,
+                Some(expected_generation),
+            )
             .await
         {
             Ok(result) => result,
@@ -752,6 +770,28 @@ impl HostCloudSyncManager {
             self.restart_heartbeat_task().await;
         }
         Ok(())
+    }
+
+    pub async fn rebind_local_host_and_restart_heartbeat(
+        self: &Arc<Self>,
+        operation_id: impl Into<String>,
+    ) -> Result<(), String> {
+        self.rebind_local_host_and_restart_heartbeat_impl(operation_id.into(), None)
+            .await
+    }
+
+    /// 显式重绑定并携带请求目标，在 `sync_lock` 内校验目标与当前会话一致后才允许注册。
+    pub async fn rebind_local_host_and_restart_heartbeat_for_target(
+        self: &Arc<Self>,
+        operation_id: impl Into<String>,
+        server_url: &str,
+        user_id: Option<&str>,
+    ) -> Result<(), String> {
+        self.rebind_local_host_and_restart_heartbeat_impl(
+            operation_id.into(),
+            Some((server_url, user_id)),
+        )
+        .await
     }
     /// 重启后台 30s 云端心跳任务，并在每次上报与拉取设备列表前后校验会话代次。
     async fn restart_heartbeat_task(self: &Arc<Self>) {

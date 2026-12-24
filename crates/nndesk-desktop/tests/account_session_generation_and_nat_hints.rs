@@ -405,7 +405,7 @@ async fn stale_restore_unauthorized_cannot_wipe_newer_logged_in_session() {
     let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind B");
     let url_b = format!("http://{}", listener_b.local_addr().expect("addr B"));
     let srv_b = tokio::spawn(async move {
-        for _ in 0..4 {
+        for _ in 0..5 {
             let (mut stream, _) = listener_b.accept().await.expect("accept B");
             let line = read_request_line(&mut stream).await;
             if line.starts_with("POST /api/v1/auth/login") {
@@ -485,8 +485,9 @@ async fn stale_successful_cloud_response_cannot_leak_previous_account_trust() {
     let a_devices = devices_response_json(&[(endpoint_a, "Alice Workstation")]);
     let b_devices = devices_response_json(&[(endpoint_b, "Bob Workstation")]);
 
-    // 服务器 A：前 4 个请求完成 alice 登录；第 5/6 个请求来自后台 sync_devices，
-    // 其中设备清单响应挂起，等 B 会话安装后再释放，模拟跨账号迟到成功响应。
+    // 服务器 A：前 5 个请求完成 alice 登录（先探测列表、再注册、最后对账）；
+    // 第 6/7 个请求来自后台 sync_devices，其中设备清单响应挂起，
+    // 等 B 会话安装后再释放，模拟跨账号迟到成功响应。
     let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind A");
     let url_a = format!("http://{}", listener_a.local_addr().expect("addr A"));
     let (stale_list_entered_tx, stale_list_entered_rx) = oneshot::channel::<()>();
@@ -522,7 +523,7 @@ async fn stale_successful_cloud_response_cannot_leak_previous_account_trust() {
                 )
                 .await;
             } else if line.starts_with("GET /api/v1/devices") {
-                if request_index == 4 {
+                if request_index <= 5 {
                     write_json(&mut stream, "200 OK", &a_devices_srv).await;
                 } else {
                     if let Some(tx) = stale_list_entered_tx.take() {
@@ -534,7 +535,7 @@ async fn stale_successful_cloud_response_cannot_leak_previous_account_trust() {
             } else {
                 write_json(&mut stream, "404 Not Found", "{}").await;
             }
-            if request_index >= 6 {
+            if request_index >= 7 {
                 break;
             }
         }
@@ -563,7 +564,7 @@ async fn stale_successful_cloud_response_cannot_leak_previous_account_trust() {
     let url_b = format!("http://{}", listener_b.local_addr().expect("addr B"));
     let b_devices_srv = b_devices.clone();
     let srv_b = tokio::spawn(async move {
-        for _ in 0..4 {
+        for _ in 0..5 {
             let (mut stream, _) = listener_b.accept().await.expect("accept B");
             let line = read_request_line(&mut stream).await;
             if line.starts_with("POST /api/v1/auth/login") {
@@ -682,7 +683,7 @@ async fn logout_surfaces_vault_delete_failure_after_revoking_memory_trust() {
         listener.local_addr().expect("addr logout server")
     );
     let srv = tokio::spawn(async move {
-        for _ in 0..5 {
+        for _ in 0..6 {
             let (mut stream, _) = listener.accept().await.expect("accept logout server");
             let line = read_request_line(&mut stream).await;
             if line.starts_with("POST /api/v1/auth/login") {

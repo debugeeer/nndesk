@@ -105,7 +105,28 @@ impl AccountSyncManager {
             )
         };
 
+        // P1-A：初始登录与显式重新绑定必须先探测设备列表可读且令牌有效，再执行可能清除服务端解绑墓碑
+        // 的 `rebind` 注册；列表失败时立即返回，绝不先清墓碑或改写本地 `settings.toml`。
+        if force_rebind {
+            if let Err(err) = self
+                .api
+                .list_devices_full(&sess.server_url, &sess.token)
+                .await
+            {
+                if err.contains("unauthorized") {
+                    drop(_sync_guard);
+                    let _ = self.clear_local_session_if_generation(expected_gen).await;
+                }
+                return Err(err);
+            }
+            if self.session_generation.load(Ordering::SeqCst) != expected_gen {
+                debug!("账号设备探测响应到达时登录会话已切换，已丢弃旧代次结果");
+                return Ok(0);
+            }
+        }
+
         let delegated = self.service_host.is_some();
+        let mut deferred_host_name: Option<(EndpointIdentity, String)> = None;
         let local_id = self.endpoint.local_endpoint_id();
         let local_addr = self.endpoint.local_peer_address().ok();
         let direct_addrs = local_addr
@@ -166,9 +187,7 @@ impl AccountSyncManager {
                         self.set_local_host_unbound_if_generation(expected_gen, false);
                     }
                     if !delegated && let Ok(endpoint) = EndpointIdentity::parse(&view.endpoint_id) {
-                        let _ = self
-                            .apply_server_pulled_host_name(&endpoint, &view.name, expected_gen)
-                            .await;
+                        deferred_host_name = Some((endpoint, view.name));
                     }
                 }
                 Err(err) if is_device_unbound_error(&err) => {
@@ -194,6 +213,17 @@ impl AccountSyncManager {
         if !self.merge_cloud_devices(expected_gen, &cloud_resp).await? {
             debug!("账号设备清单响应属于已过期会话代次，已丢弃");
             return Ok(0);
+        }
+        if let Some((endpoint, name)) = deferred_host_name {
+            if self.session_generation.load(Ordering::SeqCst) != expected_gen
+                || !self.session_generation_matches(expected_gen)
+            {
+                debug!("账号设备清单对账前会话已切换，已丢弃旧代次本机回拉名称");
+                return Ok(0);
+            }
+            let _ = self
+                .apply_server_pulled_host_name(&endpoint, &name, expected_gen)
+                .await;
         }
         self.apply_effective_access_policy()?;
         Ok(cloud_resp

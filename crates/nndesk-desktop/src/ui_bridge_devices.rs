@@ -371,13 +371,28 @@ impl DesktopUiBridge {
             &self.runtime.runtime_handle,
             Duration::from_secs(8),
             async move {
-                let (current, scoped) = resolve_device_for_action(&rt, device_id).await?;
-                let endpoint = current.endpoint_id.clone();
-                let updated = if scoped {
+                let (expected_scope, expected_gen) = rt.account_sync.current_scope_and_generation();
+                let updated = if let Some(scope) = expected_scope {
+                    let current = rt
+                        .device_repo
+                        .get_account_device(&scope, device_id)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| "未找到目标设备".to_owned())?;
                     rt.account_sync
-                        .set_synced_device_favorite(&endpoint, !current.favorite)
+                        .toggle_synced_device_favorite_for_scope(
+                            &current.endpoint_id,
+                            &scope,
+                            expected_gen,
+                        )
                         .await?
                 } else {
+                    let current = rt
+                        .device_repo
+                        .get_device(device_id)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| "未找到目标设备".to_owned())?;
                     let updated = rt
                         .directory
                         .set_favorite(device_id, !current.favorite)

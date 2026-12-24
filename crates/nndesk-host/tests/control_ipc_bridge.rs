@@ -1755,6 +1755,22 @@ async fn spawn_host_cloud_mock(
                         )
                         .await;
                     }
+                } else if line.starts_with("POST /api/v1/devices/heartbeat") {
+                    write_json(
+                        &mut stream,
+                        "200 OK",
+                        &serde_json::json!({
+                            "endpoint_id": "0000000000000000000000000000000000000000000000000000000000000000",
+                            "name": "Heartbeat",
+                            "os": "windows",
+                            "favorite": false,
+                            "wol_mac": null,
+                            "relay_url": null,
+                            "last_seen_at": "2026-01-01T00:00:00Z",
+                            "online": true
+                        }),
+                    )
+                    .await;
                 } else if line.starts_with("GET /api/v1/devices") {
                     let gate = {
                         let mut guard = state_conn.lock().unwrap_or_else(|p| p.into_inner());
@@ -2272,4 +2288,113 @@ async fn stale_generation_rebind_returns_error_and_does_not_apply_old_account_na
         .await
         .expect("shutdown host");
     task_a.abort();
+}
+
+#[tokio::test]
+async fn queued_rebind_behind_session_switch_is_rejected_under_sync_lock() {
+    let _lock = CONTROL_IPC_TEST_LOCK.lock().await;
+    use nndesk_domain::AccessPolicy;
+    use nndesk_host::cloud_sync::{HostCloudSyncManager, StoredHostAccountSession};
+    use std::sync::Arc;
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (url_a, state_a, task_a) = spawn_host_cloud_mock(HostCloudMockState {
+        register_gate: Some((entered_tx, Arc::clone(&release))),
+        register_name: "A-Host".to_string(),
+        ..HostCloudMockState::default()
+    })
+    .await;
+    let (url_b, state_b, task_b) = spawn_host_cloud_mock(host_cloud_mock("B-Host")).await;
+    let (_dir, host) = start_cloud_test_host().await;
+    let make_session = |url: &str, username: &str, user_id: &str| StoredHostAccountSession {
+        server_url: url.to_string(),
+        username: username.to_string(),
+        token: format!("token-{username}"),
+        user_id: Some(user_id.to_string()),
+        relay_url: None,
+        relay_quic_port: None,
+        relay_stun_ports: None,
+        relay_quic_cert_pem: None,
+        nat_discovery: None,
+    };
+    let mgr = HostCloudSyncManager::new(
+        tokio::runtime::Handle::current(),
+        Arc::clone(host.vault()),
+        Arc::clone(host.endpoint()),
+        Arc::clone(host.orchestrator()),
+        AccessPolicy::default(),
+        true,
+        "Initial-Host".to_string(),
+    )
+    .expect("create manager");
+    mgr.store_session_without_sync(make_session(&url_a, "user-a", "user-a-id"))
+        .await
+        .expect("store account A");
+
+    let mgr_sync = Arc::clone(&mgr);
+    let sync_task = tokio::spawn(async move { mgr_sync.sync_and_restart_heartbeat().await });
+    tokio::time::timeout(Duration::from_secs(4), entered_rx)
+        .await
+        .expect("等待账号 A 同步持锁到达注册门控超时")
+        .expect("register gate signal");
+
+    let mgr_for_rebind = Arc::clone(&mgr);
+    let url_a_for_rebind = url_a.clone();
+    let rebind_task = tokio::spawn(async move {
+        mgr_for_rebind
+            .rebind_local_host_and_restart_heartbeat_for_target(
+                "op-queued",
+                &url_a_for_rebind,
+                Some("user-a-id"),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(!rebind_task.is_finished(), "重绑定请求应排队等待 sync_lock");
+
+    // 重绑定仍在等待 sync_lock 时切换账号：之后获取锁必须由目标校验拒绝。
+    mgr.store_session_without_sync(make_session(&url_b, "user-b", "user-b-id"))
+        .await
+        .expect("switch to account B");
+    release.notify_one();
+
+    let rebind_res = tokio::time::timeout(Duration::from_secs(4), rebind_task)
+        .await
+        .expect("等待排队重绑定结束超时")
+        .expect("rebind task join");
+    let err = rebind_res.expect_err("切换账号后排队重绑定必须失败");
+    assert!(
+        err.contains("重新绑定目标") || err.contains("账号会话已切换"),
+        "queued rebind error = {err}"
+    );
+    tokio::time::timeout(Duration::from_secs(4), sync_task)
+        .await
+        .expect("等待账号 A 同步结束超时")
+        .expect("sync task join");
+    assert!(
+        state_b
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .register_requests
+            .is_empty(),
+        "新账号 B 绝不得收到旧账号排队重绑定的 register_device"
+    );
+    let regs_a = state_a
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .register_requests
+        .clone();
+    assert_eq!(regs_a.len(), 1, "账号 A 只应有最初同步的普通注册");
+    assert!(
+        !regs_a[0]["rebind"].as_bool().unwrap_or(false),
+        "排队重绑定不得在 A 上产生 rebind 注册"
+    );
+
+    mgr.shutdown().await;
+    host.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(4)))
+        .await
+        .expect("shutdown host");
+    task_a.abort();
+    task_b.abort();
 }

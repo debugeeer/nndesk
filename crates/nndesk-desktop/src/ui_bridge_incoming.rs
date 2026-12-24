@@ -314,19 +314,10 @@ impl DesktopUiBridge {
             &self.runtime.runtime_handle,
             Duration::from_secs(8),
             async move {
-                let saved_dev = if let Some(scope) = rt.account_sync.active_account_scope() {
-                    let existing = rt
-                        .device_repo
-                        .list_account_devices(&scope)
-                        .await
-                        .map_err(|e| e.to_string())?
-                        .into_iter()
-                        .find(|d| d.endpoint_id == ep)
-                        .ok_or_else(|| {
-                            "目标设备不在当前账号的设备范围内，无法切换收藏".to_owned()
-                        })?;
+                let (expected_scope, expected_gen) = rt.account_sync.current_scope_and_generation();
+                let saved_dev = if let Some(scope) = expected_scope {
                     rt.account_sync
-                        .set_synced_device_favorite(&existing.endpoint_id, !existing.favorite)
+                        .toggle_synced_device_favorite_for_scope(&ep, &scope, expected_gen)
                         .await?
                 } else {
                     let existing = rt

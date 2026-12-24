@@ -48,6 +48,8 @@ struct SyncMockState {
     fail_register: bool,
     canonical_patch_name: Option<String>,
     devices_override: Option<Vec<Value>>,
+    fail_list: bool,
+    register_name_override: Option<String>,
     list_gate: Option<(tokio::sync::oneshot::Sender<()>, Arc<tokio::sync::Notify>)>,
     login_gate: Option<(tokio::sync::oneshot::Sender<()>, Arc<tokio::sync::Notify>)>,
 }
@@ -242,7 +244,9 @@ fn route(
                 .and_then(|view| view["name"].as_str())
                 .map(str::to_owned)
                 .filter(|name| !nndesk_application::is_placeholder_device_name(name));
-            let name = if body["rebind"].as_bool().unwrap_or(false) {
+            let name = if let Some(override_name) = guard.register_name_override.clone() {
+                override_name
+            } else if body["rebind"].as_bool().unwrap_or(false) {
                 incoming_name
             } else {
                 existing_name.unwrap_or(incoming_name)
@@ -286,6 +290,12 @@ fn route(
                 return (
                     "401 Unauthorized",
                     json!({ "error": { "code": "unauthorized", "message": "未认证" } }),
+                );
+            }
+            if guard.fail_list {
+                return (
+                    "500 Internal Server Error",
+                    json!({ "error": { "code": "internal", "message": "模拟列表失败" } }),
                 );
             }
             if guard.malformed_get {
@@ -2110,4 +2120,412 @@ fn delegated_rebind_requires_service_confirmed_bound_snapshot() {
         .block_on(desktop.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(3))))
         .expect("shutdown");
     task.abort();
+}
+
+#[test]
+fn queued_recent_quick_assist_favorite_after_account_switch_has_no_patch() {
+    let rt_handle = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (url_a, server_a, task_a) = rt_handle.block_on(spawn_sync_mock());
+    let (url_b, server_b, task_b) = rt_handle.block_on(spawn_sync_mock());
+    let remote_ep = EndpointIdentity::parse("b".repeat(64)).expect("remote ep");
+    insert_host(&server_a, &remote_ep, "Remote-Account-A");
+    let dir = TempDir::new().expect("dir");
+    let layout = DataDirLayout::from_root(dir.path()).expect("layout");
+    let desktop = rt_handle
+        .block_on(DesktopRuntime::start(
+            rt_handle.handle().clone(),
+            layout,
+            true,
+        ))
+        .expect("desktop");
+    let bridge = desktop.ui_bridge();
+    bridge
+        .register_account(&url_a, "alice", "pass-123", None)
+        .expect("register A");
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let release = Arc::new(tokio::sync::Notify::new());
+    server_a.lock().unwrap_or_else(|p| p.into_inner()).list_gate =
+        Some((entered_tx, Arc::clone(&release)));
+    let bridge_sync = Arc::clone(&bridge);
+    let sync_handle = std::thread::spawn(move || {
+        let _ = bridge_sync.sync_account_devices();
+    });
+    rt_handle.block_on(async {
+        tokio::time::timeout(Duration::from_secs(4), entered_rx)
+            .await
+            .expect("等待账号 A 在途同步到达列表请求超时")
+            .expect("list gate signal");
+    });
+
+    let bridge_toggle = Arc::clone(&bridge);
+    let target = remote_ep.as_str().to_string();
+    let toggle_handle =
+        std::thread::spawn(move || bridge_toggle.toggle_recent_target_favorite(&target));
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        !toggle_handle.is_finished(),
+        "最近连接星标切换应排队等待在途同步释放 sync_lock"
+    );
+
+    let bridge_login = Arc::clone(&bridge);
+    let url_b_for_thread = url_b.clone();
+    let login_handle =
+        std::thread::spawn(move || bridge_login.login_account(&url_b_for_thread, "bob", "pass-b"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        if desktop
+            .account_sync
+            .active_account_scope()
+            .is_some_and(|scope| scope.user_id == "u-bob")
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "等待新账号 B 会话提交超时"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    release.notify_one();
+    sync_handle.join().expect("sync thread join");
+    let err = toggle_handle
+        .join()
+        .expect("toggle thread join")
+        .expect_err("账号切换后排队星标切换必须失败");
+    assert!(err.contains("账号会话已切换"), "err={err}");
+    let login_res = login_handle
+        .join()
+        .expect("login thread join")
+        .expect("newer login B should succeed");
+    assert!(login_res.signed_in);
+    assert!(
+        server_a
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .patch_requests
+            .is_empty(),
+        "旧账号 A 不得收到排队收藏 PATCH"
+    );
+    assert!(
+        server_b
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .patch_requests
+            .is_empty(),
+        "新账号 B 不得收到旧账号计算的收藏 PATCH"
+    );
+
+    rt_handle
+        .block_on(desktop.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(3))))
+        .expect("shutdown");
+    task_a.abort();
+    task_b.abort();
+}
+
+#[test]
+fn login_list_failure_leaves_settings_vault_session_devices_and_server_state_untouched() {
+    let rt_handle = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (url, server, task) = rt_handle.block_on(spawn_sync_mock());
+    let remote_ep = EndpointIdentity::parse("b".repeat(64)).expect("remote ep");
+    insert_host(&server, &remote_ep, "Existing-Remote");
+    {
+        let mut guard = server.lock().unwrap_or_else(|p| p.into_inner());
+        guard.fail_list = true;
+        guard.unbound_register = true;
+        guard.register_name_override = Some("Should-Not-Apply".to_string());
+    }
+    let dir = TempDir::new().expect("dir");
+    let layout = DataDirLayout::from_root(dir.path()).expect("layout");
+    let desktop = rt_handle
+        .block_on(DesktopRuntime::start(
+            rt_handle.handle().clone(),
+            layout,
+            true,
+        ))
+        .expect("desktop");
+    let bridge = desktop.ui_bridge();
+    let initial = bridge.settings();
+    let mut draft = initial.clone();
+    draft.device_name = "Local-Before".to_string();
+    bridge
+        .save_settings(draft, initial.revision)
+        .expect("save local name");
+    let before = bridge.settings();
+    let disk_before = rt_handle
+        .block_on(desktop.settings_store.load())
+        .expect("load disk before");
+    let host_name_before = desktop.host_orchestrator.host_name();
+    let local_ep = desktop.endpoint.local_endpoint_id();
+
+    let err = bridge
+        .login_account(&url, "alice", "pass-123")
+        .expect_err("list_devices 500 必须中止初始登录");
+    assert!(err.contains("模拟列表失败"), "err={err}");
+    assert!(!desktop.account_sync.snapshot().signed_in);
+    assert!(!bridge.account_snapshot().signed_in);
+    assert!(
+        rt_handle
+            .block_on(desktop.vault.load_secret("nndesk/account/session/v1"))
+            .expect("load vault")
+            .is_none(),
+        "列表失败不得留下 Vault 账号会话"
+    );
+    let scope = nndesk_domain::AccountScope::new(&url, "u-alice");
+    assert!(
+        rt_handle
+            .block_on(desktop.device_repo.list_account_devices(&scope))
+            .expect("list account devices")
+            .is_empty(),
+        "列表失败不得写入账号设备关联"
+    );
+    assert!(desktop.cached_devices().is_empty());
+    let after = bridge.settings();
+    assert_eq!(after.device_name, before.device_name);
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(desktop.cached_settings().device_name, before.device_name);
+    let disk_after = rt_handle
+        .block_on(desktop.settings_store.load())
+        .expect("load disk after");
+    assert_eq!(disk_after.device_name, disk_before.device_name);
+    assert_eq!(disk_after.revision, disk_before.revision);
+    assert_eq!(desktop.host_orchestrator.host_name(), host_name_before);
+    {
+        let guard = server.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(
+            guard.register_requests.is_empty(),
+            "list_devices 失败时不得发送 register(rebind=true)"
+        );
+        assert!(guard.unbound_register, "服务端解绑墓碑状态必须保持不变");
+        assert!(guard.devices.contains_key(remote_ep.as_str()));
+        assert!(!guard.devices.contains_key(local_ep.as_str()));
+    }
+
+    rt_handle
+        .block_on(desktop.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(3))))
+        .expect("shutdown");
+    task.abort();
+}
+
+#[test]
+fn login_register_new_name_not_applied_when_reconcile_fails() {
+    let rt_handle = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (url, server, task) = rt_handle.block_on(spawn_sync_mock());
+    let bad_host = json!({
+        "endpoint_id": "d".repeat(64),
+        "name": "x".repeat(65),
+        "os": "windows",
+        "role": "host",
+        "favorite": false,
+        "wol_mac": null,
+        "wol_broadcast": null,
+        "wol_port": null,
+        "relay_url": null,
+        "direct_addrs": [],
+        "last_seen_at": "2026-12-05T00:00:00Z",
+        "online": true
+    });
+    {
+        let mut guard = server.lock().unwrap_or_else(|p| p.into_inner());
+        guard.devices_override = Some(vec![bad_host]);
+        guard.register_name_override = Some("Server-Returned-New-Name".to_string());
+    }
+    let dir = TempDir::new().expect("dir");
+    let layout = DataDirLayout::from_root(dir.path()).expect("layout");
+    let desktop = rt_handle
+        .block_on(DesktopRuntime::start(
+            rt_handle.handle().clone(),
+            layout,
+            true,
+        ))
+        .expect("desktop");
+    let bridge = desktop.ui_bridge();
+    let initial = bridge.settings();
+    let mut draft = initial.clone();
+    draft.device_name = "Local-Before-Reconcile".to_string();
+    bridge
+        .save_settings(draft, initial.revision)
+        .expect("save local name");
+    let before = bridge.settings();
+    let disk_before = rt_handle
+        .block_on(desktop.settings_store.load())
+        .expect("load disk before");
+    let host_name_before = desktop.host_orchestrator.host_name();
+
+    let err = bridge
+        .login_account(&url, "alice", "pass-123")
+        .expect_err("对账失败必须中止初始登录");
+    assert!(
+        err.contains("原子对账") || err.contains("设备名称"),
+        "err={err}"
+    );
+    {
+        let guard = server.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(guard.register_requests.len(), 1);
+        assert_eq!(guard.register_requests[0]["rebind"], json!(true));
+    }
+    assert!(!desktop.account_sync.snapshot().signed_in);
+    assert!(!bridge.account_snapshot().signed_in);
+    assert!(
+        rt_handle
+            .block_on(desktop.vault.load_secret("nndesk/account/session/v1"))
+            .expect("load vault")
+            .is_none()
+    );
+    let scope = nndesk_domain::AccountScope::new(&url, "u-alice");
+    assert!(
+        rt_handle
+            .block_on(desktop.device_repo.list_account_devices(&scope))
+            .expect("list account devices")
+            .is_empty()
+    );
+    assert!(desktop.cached_devices().is_empty());
+    let after = bridge.settings();
+    assert_eq!(after.device_name, before.device_name);
+    assert_eq!(after.revision, before.revision);
+    assert_ne!(after.device_name, "Server-Returned-New-Name");
+    assert_eq!(desktop.cached_settings().device_name, before.device_name);
+    let disk_after = rt_handle
+        .block_on(desktop.settings_store.load())
+        .expect("load disk after");
+    assert_eq!(disk_after.device_name, disk_before.device_name);
+    assert_eq!(disk_after.revision, disk_before.revision);
+    assert_eq!(desktop.host_orchestrator.host_name(), host_name_before);
+
+    rt_handle
+        .block_on(desktop.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(3))))
+        .expect("shutdown");
+    task.abort();
+}
+
+#[cfg(windows)]
+#[test]
+fn delegated_rebind_rejects_when_session_generation_changes_during_ipc() {
+    use nndesk_infrastructure::{
+        HostCloudBindingStateDto, HostServiceRequest, HostServiceResponse,
+    };
+
+    let rt_handle = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (url_a, _server_a, task_a) = rt_handle.block_on(spawn_sync_mock());
+    let (url_b, server_b, task_b) = rt_handle.block_on(spawn_sync_mock());
+    let host_ep = EndpointIdentity::parse("c".repeat(64)).expect("host ep");
+    let pipe_name = format!(
+        r"\\.\pipe\nndesk-test-delegated-rebind-race-{}",
+        Uuid::new_v4()
+    );
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let host_ep_for_handler = host_ep.clone();
+    let (cancel, pipe_join) = rt_handle.block_on(async {
+        spawn_service_pipe_responder(pipe_name.clone(), move |request| match request {
+            HostServiceRequest::RebindLocalHost { .. } => {
+                if let Some(tx) = entered_tx.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    let _ = tx.send(());
+                }
+                tokio::task::block_in_place(|| {
+                    let rx = release_rx.lock().unwrap_or_else(|p| p.into_inner());
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                });
+                Some(HostServiceResponse::Snapshot(Box::new(
+                    test_service_snapshot(
+                        &host_ep_for_handler,
+                        Some(HostCloudBindingStateDto::Bound),
+                    ),
+                )))
+            }
+            HostServiceRequest::GetSnapshot | HostServiceRequest::UpdateConfig(_) => Some(
+                HostServiceResponse::Snapshot(Box::new(test_service_snapshot(
+                    &host_ep_for_handler,
+                    Some(HostCloudBindingStateDto::Bound),
+                ))),
+            ),
+            _ => Some(HostServiceResponse::Ok),
+        })
+    });
+    let (tx, _rx) = unbounded();
+    let client = ServiceHostClient::from_test_snapshot(
+        pipe_name.clone(),
+        rt_handle.handle().clone(),
+        test_service_snapshot(&host_ep, Some(HostCloudBindingStateDto::Bound)),
+        tx,
+    );
+    let dir = TempDir::new().expect("dir");
+    let layout = DataDirLayout::from_root(dir.path()).expect("layout");
+    let desktop = rt_handle
+        .block_on(DesktopRuntime::start_with_service_host(
+            rt_handle.handle().clone(),
+            layout,
+            true,
+            Some(client),
+        ))
+        .expect("desktop delegated");
+    let bridge = desktop.ui_bridge();
+    bridge
+        .register_account(&url_a, "alice", "pass-123", None)
+        .expect("register delegated account A");
+
+    let bridge_rebind = Arc::clone(&bridge);
+    let rebind_handle = std::thread::spawn(move || bridge_rebind.rebind_local_host());
+    entered_rx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("等待系统服务收到重绑定 IPC 超时");
+
+    let login_b = bridge
+        .login_account(&url_b, "bob", "pass-b")
+        .expect("login B during pending rebind IPC");
+    assert!(login_b.signed_in);
+    let regs_b_before_release = server_b
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .register_requests
+        .len();
+    release_tx.send(()).expect("release rebind IPC");
+    let err = rebind_handle
+        .join()
+        .expect("rebind thread join")
+        .expect_err("会话代次变化后重绑定必须失败");
+    assert!(
+        err.contains("账号会话已切换") && err.contains("重绑定已取消"),
+        "err={err}"
+    );
+    assert_eq!(
+        server_b
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .register_requests
+            .len(),
+        regs_b_before_release,
+        "已取消的重绑定不得继续触发桌面同步注册"
+    );
+    assert_eq!(
+        desktop
+            .account_sync
+            .active_account_scope()
+            .expect("active scope")
+            .user_id,
+        "u-bob"
+    );
+
+    cancel.cancel();
+    let _ =
+        rt_handle.block_on(async { tokio::time::timeout(Duration::from_secs(2), pipe_join).await });
+    rt_handle
+        .block_on(desktop.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(3))))
+        .expect("shutdown");
+    task_a.abort();
+    task_b.abort();
 }

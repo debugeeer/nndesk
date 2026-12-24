@@ -351,8 +351,7 @@ async fn rebind_local_host(
     let Some(ref mgr) = host.cloud_sync else {
         return Err("系统服务未启用云端同步，无法重新绑定本机".to_owned());
     };
-    mgr.ensure_rebind_target(server_url, user_id)?;
-    mgr.rebind_local_host_and_restart_heartbeat(operation_id)
+    mgr.rebind_local_host_and_restart_heartbeat_for_target(operation_id, server_url, user_id)
         .await?;
     Ok(build_snapshot(host))
 }

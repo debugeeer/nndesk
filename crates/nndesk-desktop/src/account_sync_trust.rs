@@ -217,6 +217,9 @@ impl AccountSyncManager {
         else {
             return Ok(false);
         };
+        if !self.session_generation_matches(expected_gen) {
+            return Ok(false);
+        }
         if let Some(name) = &prepared.pulled_host_name {
             let effective_host = self.effective_host_endpoint_id();
             let _ = self

@@ -330,6 +330,7 @@ fn render_signed_in_card(
     let syncing = view.account_busy == AccountBusyState::Syncing;
     let signing_out = view.account_busy == AccountBusyState::SigningOut;
     let relay_busy = view.relay_switch_busy;
+    let rebind_busy = view.rebind_busy;
     let local_host_unbound = account.local_host_unbound;
     let username = account
         .username
@@ -410,14 +411,14 @@ fn render_signed_in_card(
                     Button::new("account-logout")
                         .ghost()
                         .small()
-                        .disabled(busy)
+                        .disabled(busy || rebind_busy)
                         .label(if signing_out {
                             "退出中…"
                         } else {
                             "退出登录"
                         })
                         .on_click(cx.listener(|view, _, _, cx| {
-                            if view.account_busy.is_busy() {
+                            if view.account_busy.is_busy() || view.rebind_busy {
                                 return;
                             }
                             view.account_busy = AccountBusyState::SigningOut;
@@ -470,7 +471,6 @@ fn render_signed_in_card(
                         .items_center()
                         .gap(px(8.0))
                         .when(local_host_unbound, |row| {
-                            let rebind_busy = view.rebind_busy;
                             row.child(
                                 Button::new("account-rebind-local-host")
                                     .outline()
@@ -500,11 +500,13 @@ fn render_signed_in_card(
                                                         view.account_snapshot =
                                                             view.bridge.account_snapshot();
                                                         view.refresh_snapshots(cx);
-                                                        view.show_notice(
-                                                            NoticeKind::Success,
-                                                            "已重新绑定本机到当前账号",
-                                                            cx,
-                                                        );
+                                                        if view.account_snapshot.signed_in {
+                                                            view.show_notice(
+                                                                NoticeKind::Success,
+                                                                "已重新绑定本机到当前账号",
+                                                                cx,
+                                                            );
+                                                        }
                                                     }
                                                     Err(err) => {
                                                         view.show_notice(NoticeKind::Error, err, cx)

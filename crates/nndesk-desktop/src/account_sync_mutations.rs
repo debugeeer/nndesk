@@ -189,6 +189,64 @@ impl AccountSyncManager {
             .await
     }
 
+    /// 在 `sync_lock` 内先核验账号范围与代次，再读取服务端权威收藏值并反转提交。
+    /// 设计约束：收藏值不能在排队等待 `sync_lock` 前预读，避免账号切换后把旧账号计算值发往新账号。
+    pub async fn toggle_synced_device_favorite_for_scope(
+        self: &Arc<Self>,
+        endpoint_id: &EndpointIdentity,
+        expected_scope: &AccountScope,
+        expected_gen: u64,
+    ) -> Result<Device, String> {
+        let _guard = self.sync_lock.lock().await;
+        let (sess, scope, expected_gen) = {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if self.session_generation.load(Ordering::SeqCst) != expected_gen {
+                return Err("账号会话已切换，请重试".to_owned());
+            }
+            let sess = guard
+                .session
+                .clone()
+                .ok_or_else(|| "请先登录自建服务器账号后再修改账号设备".to_owned())?;
+            let user_id = sess
+                .user_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| "当前账号会话缺少账号范围信息，请重新同步后再试".to_owned())?;
+            let scope = AccountScope::new(&sess.server_url, user_id);
+            if &scope != expected_scope {
+                return Err("账号会话已切换，请重试".to_owned());
+            }
+            (sess, scope, self.session_generation.load(Ordering::SeqCst))
+        };
+        let current = self
+            .device_repo
+            .list_account_devices(expected_scope)
+            .await
+            .map_err(|err| format!("读取账号设备列表失败：{err}"))?
+            .into_iter()
+            .find(|device| device.endpoint_id == *endpoint_id)
+            .ok_or_else(|| "目标设备不在当前账号的设备范围内，无法切换收藏".to_owned())?;
+        let next_favorite = !current.favorite;
+        let req = PatchDeviceRequest {
+            favorite: Some(next_favorite),
+            ..PatchDeviceRequest::default()
+        };
+        let view = self
+            .api
+            .patch_device(&sess.server_url, &sess.token, endpoint_id.as_str(), &req)
+            .await?;
+        if self.session_generation.load(Ordering::SeqCst) != expected_gen
+            || !self.session_generation_matches_for_mutation(expected_gen)
+        {
+            return Err(
+                "账号会话已切换，服务器已接受变更但未写入本地；请刷新当前账号设备".to_owned(),
+            );
+        }
+        self.commit_server_host_view(&scope, endpoint_id, &view, expected_gen)
+            .await
+    }
+
     /// 服务端优先设置或清除 WoL：显式三态发送 MAC、广播与端口，避免清除时保留旧端口。
     pub async fn configure_synced_device_wol(
         self: &Arc<Self>,
@@ -274,6 +332,7 @@ impl AccountSyncManager {
     /// 用户显式触发本机主机重新绑定：独立桌面直接 `rebind: true` 注册；
     /// 委派桌面通过显式 `RebindLocalHost` IPC 由系统服务 `H` 完成并等待真实确认快照。
     pub async fn rebind_local_host(self: &Arc<Self>) -> Result<(), String> {
+        let expected_gen = self.session_generation.load(Ordering::SeqCst);
         let sess = {
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             guard
@@ -282,9 +341,15 @@ impl AccountSyncManager {
                 .ok_or_else(|| "请先登录自建服务器账号后再重新绑定本机".to_owned())?
         };
         if let Some(svc) = &self.service_host {
-            let fresh_snapshot = svc
+            let fresh_result = svc
                 .rebind_local_host(&sess.server_url, sess.user_id.as_deref())
-                .await?;
+                .await;
+            if self.session_generation.load(Ordering::SeqCst) != expected_gen
+                || !self.session_generation_matches_for_mutation(expected_gen)
+            {
+                return Err("账号会话已切换，重绑定已取消".to_owned());
+            }
+            let fresh_snapshot = fresh_result?;
             if fresh_snapshot.local_host_binding_state
                 != Some(nndesk_infrastructure::HostCloudBindingStateDto::Bound)
             {
