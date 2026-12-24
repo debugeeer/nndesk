@@ -19,7 +19,7 @@ use std::{
     collections::{HashMap, HashSet},
     rc::Rc,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui_kit::{
@@ -79,6 +79,7 @@ pub(crate) struct WindowRegistry {
     pub(crate) terminal_windows: HashMap<DeviceId, (AnyWindowHandle, WeakEntity<TerminalView>)>,
     pub(crate) opening_terminals: HashSet<DeviceId>,
     pub(crate) standalone_windows: HashMap<SessionId, standalone::StandaloneWindow>,
+    pub(crate) was_controlled: Rc<Cell<bool>>,
 }
 
 /// 启动原生 GPUI 事件循环，打开主控制台并统一同步托盘、窗口命令与后台被控状态。
@@ -112,7 +113,11 @@ pub fn run_native_windows(
         record_gui_thread();
         gpui_kit::init(cx);
         nndesk_ui::bind_remote_passthrough_keys(cx);
-        let registry = Rc::new(RefCell::new(WindowRegistry::default()));
+        let was_controlled = Rc::new(Cell::new(false));
+        let registry = Rc::new(RefCell::new(WindowRegistry {
+            was_controlled: Rc::clone(&was_controlled),
+            ..WindowRegistry::default()
+        }));
         let quitting = Rc::new(Cell::new(false));
         let tray = if enable_tray {
             DesktopTray::try_create().map(Rc::new)
@@ -138,7 +143,21 @@ pub fn run_native_windows(
             cx.quit();
             return;
         }
-        sync_incoming_host_state(&desktop_runtime, &registry, tray.as_ref(), cx);
+        let transitioned_to_controlled = sync_incoming_host_state(
+            &desktop_runtime,
+            &registry,
+            tray.as_ref(),
+            &was_controlled,
+            cx,
+        );
+        open_controlled_view_after_no_tray_transition(
+            transitioned_to_controlled,
+            Arc::clone(&desktop_runtime),
+            &registry,
+            &quitting,
+            tray.as_ref(),
+            cx,
+        );
 
         let cmd_rx = desktop_runtime.take_window_command_receiver();
         let rt_for_windows = Arc::clone(&desktop_runtime);
@@ -147,6 +166,7 @@ pub fn run_native_windows(
         let tray_for_loop = tray.clone();
         let si_shutdown_for_loop = single_instance_shutdown.clone();
         cx.spawn(async move |app| {
+            let mut last_tray_retry = Instant::now();
             loop {
                 app.background_executor()
                     .timer(Duration::from_millis(30))
@@ -184,7 +204,22 @@ pub fn run_native_windows(
                                 {
                                     warn!("托盘断开全部入站远控失败：{err}");
                                 }
-                                sync_incoming_host_state(&rt, &reg, Some(tray_handle), cx);
+                                let was_controlled = { reg.borrow().was_controlled.clone() };
+                                let transitioned = sync_incoming_host_state(
+                                    &rt,
+                                    &reg,
+                                    Some(tray_handle),
+                                    &was_controlled,
+                                    cx,
+                                );
+                                open_controlled_view_after_no_tray_transition(
+                                    transitioned,
+                                    Arc::clone(&rt),
+                                    &reg,
+                                    &quit_flag,
+                                    Some(tray_handle),
+                                    cx,
+                                );
                             }
                             TrayAction::Quit => {
                                 if let Some(h) = &si_handle {
@@ -193,6 +228,17 @@ pub fn run_native_windows(
                                 quit_flag.set(true);
                                 cx.quit();
                             }
+                        });
+                    }
+                }
+                if last_tray_retry.elapsed() >= Duration::from_secs(1) {
+                    last_tray_retry = Instant::now();
+                    if let Some(tray_handle) = &tray_for_loop {
+                        let rt = Arc::clone(&rt_for_windows);
+                        let tray_handle = Rc::clone(tray_handle);
+                        app.update(|_cx| {
+                            let controllers = rt.incoming_controller_snapshots();
+                            tray_handle.sync_incoming_controllers(&controllers);
                         });
                     }
                 }
@@ -208,7 +254,6 @@ pub fn run_native_windows(
                                 rt,
                                 &reg,
                                 &quit_flag,
-                                tray_active,
                                 tray_for_loop.as_ref(),
                                 si_handle.as_ref(),
                                 cx,
@@ -313,8 +358,9 @@ fn sync_incoming_host_state(
     desktop_runtime: &Arc<DesktopRuntime>,
     registry: &Rc<RefCell<WindowRegistry>>,
     tray: Option<&Rc<DesktopTray>>,
+    was_controlled: &Rc<Cell<bool>>,
     cx: &mut App,
-) {
+) -> bool {
     let console = { registry.borrow().console.clone() };
     if let Some((handle, weak_console)) = console {
         let console_alive = handle.update(cx, |_, _, cx| {
@@ -335,8 +381,32 @@ fn sync_incoming_host_state(
     }
 
     let controllers = desktop_runtime.incoming_controller_snapshots();
+    let now_controlled = !controllers.is_empty();
+    let transitioned_to_controlled = !was_controlled.replace(now_controlled) && now_controlled;
     if let Some(tray) = tray {
         tray.sync_incoming_controllers(&controllers);
+    }
+    transitioned_to_controlled
+}
+
+/// 无系统托盘时，在首次出现入站控制器后打开并展开主控制台，避免远控状态只在后台生效。
+fn open_controlled_view_after_no_tray_transition(
+    transitioned_to_controlled: bool,
+    desktop_runtime: Arc<DesktopRuntime>,
+    registry: &Rc<RefCell<WindowRegistry>>,
+    quitting: &Rc<Cell<bool>>,
+    tray: Option<&Rc<DesktopTray>>,
+    cx: &mut App,
+) {
+    if transitioned_to_controlled && tray.is_none() {
+        activate_console_and_run(
+            desktop_runtime,
+            registry,
+            quitting,
+            false,
+            cx,
+            |view, cx| view.open_being_controlled_view(cx),
+        );
     }
 }
 
@@ -384,11 +454,11 @@ fn handle_window_command(
     desktop_runtime: Arc<DesktopRuntime>,
     registry: &Rc<RefCell<WindowRegistry>>,
     quitting: &Rc<Cell<bool>>,
-    tray_active: bool,
     tray: Option<&Rc<DesktopTray>>,
     single_instance_shutdown: Option<&SingleInstanceShutdownHandle>,
     cx: &mut App,
 ) {
+    let tray_active = tray.is_some();
     match cmd {
         WindowCommand::Standalone(command) => {
             standalone::handle(*command, registry, cx);
@@ -576,8 +646,52 @@ fn handle_window_command(
             let _ = sync_system_cursor_visibility();
         }
         WindowCommand::SyncIncomingHostState => {
-            sync_incoming_host_state(&desktop_runtime, registry, tray, cx);
+            let was_controlled = { registry.borrow().was_controlled.clone() };
+            let transitioned =
+                sync_incoming_host_state(&desktop_runtime, registry, tray, &was_controlled, cx);
+            open_controlled_view_after_no_tray_transition(
+                transitioned,
+                Arc::clone(&desktop_runtime),
+                registry,
+                quitting,
+                tray,
+                cx,
+            );
         }
+        WindowCommand::IncomingDisconnectFinished { result } => match result {
+            Ok(()) => {
+                let console = { registry.borrow().console.clone() };
+                if let Some((handle, weak_console)) = console {
+                    let _ = handle.update(cx, |_, _, cx| {
+                        let _ = weak_console.update(cx, |view, cx| {
+                            view.refresh_snapshots(cx);
+                            view.show_incoming_notice(
+                                nndesk_ui::console::NoticeKind::Info,
+                                "已断开全部入站远控连接",
+                                cx,
+                            );
+                        });
+                    });
+                }
+            }
+            Err(error) => {
+                activate_console_and_run(
+                    desktop_runtime,
+                    registry,
+                    quitting,
+                    tray_active,
+                    cx,
+                    move |view, cx| {
+                        view.refresh_snapshots(cx);
+                        view.show_incoming_notice(
+                            nndesk_ui::console::NoticeKind::Error,
+                            format!("断开入站远控失败：{error}"),
+                            cx,
+                        );
+                    },
+                );
+            }
+        },
         WindowCommand::OpenBeingControlledConsole => {
             activate_console_and_run(
                 desktop_runtime,

@@ -302,7 +302,7 @@ impl HostRuntimeService {
         }
     }
 
-    /// 触发入站远控会话状态变更钩子（驱动桌面置顶胶囊窗显隐与主控制台「本机被控中」切换）。
+    /// 触发入站远控会话状态变更钩子（驱动系统托盘被控提示与主控制台「本机被控中」切换）。
     pub(super) fn notify_sessions_changed(&self) {
         if let Some(ref cb) = self.deps.on_sessions_changed {
             cb();
@@ -316,9 +316,7 @@ impl HostRuntimeService {
             .orchestrator
             .active_sessions()
             .into_iter()
-            .any(|rec| {
-                rec.session_id == session_id && !rec.peer_capabilities.supported_codecs.is_empty()
-            });
+            .any(|rec| rec.session_id == session_id && is_incoming_desktop_session(&rec));
         if !is_active_desktop {
             return false;
         }
@@ -335,7 +333,7 @@ impl HostRuntimeService {
             .orchestrator
             .active_sessions()
             .into_iter()
-            .filter(|rec| !rec.peer_capabilities.supported_codecs.is_empty())
+            .filter(is_incoming_desktop_session)
             .map(|rec| rec.session_id)
             .collect();
         if !ids.is_empty() {
@@ -364,8 +362,7 @@ impl HostRuntimeService {
             .active_sessions()
             .into_iter()
             .filter(|rec| {
-                !rec.peer_capabilities.supported_codecs.is_empty()
-                    && !disconnecting.contains(&rec.session_id)
+                is_incoming_desktop_session(rec) && !disconnecting.contains(&rec.session_id)
             })
             .collect();
         records.sort_by_key(|rec| rec.accepted_at);
@@ -463,24 +460,125 @@ impl HostRuntimeService {
             .orchestrator
             .active_sessions()
             .into_iter()
-            .filter(|r| r.owns_interactive_slot())
-            .map(|r| r.session_id)
+            .filter(is_incoming_desktop_session)
+            .map(|record| record.session_id)
             .collect();
-        {
-            let mut guard = self
-                .disconnecting_ids
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            for &sid in &ids {
-                guard.insert(sid);
-            }
+        let (count, errors) =
+            run_disconnect_all_sessions(ids, &self.disconnecting_ids, |session_id| {
+                self.disconnect_incoming_session(session_id, reason)
+            })
+            .await;
+        if count > 0 || !errors.is_empty() {
+            self.notify_sessions_changed();
         }
-        let mut count = 0usize;
-        for sid in ids {
-            if self.disconnect_incoming_session(sid, reason).await? {
-                count += 1;
-            }
+        if !errors.is_empty() {
+            return Err(AppError::Internal(format!(
+                "断开全部入站远控连接失败：{}",
+                errors.join("；")
+            )));
         }
         Ok(count)
+    }
+}
+
+/// 桌面视频或独占交互槽的独立应用会话都视为入站远控，统一用于标记、快照与全量断开。
+fn is_incoming_desktop_session(record: &nndesk_application::HostSessionRecord) -> bool {
+    record.owns_interactive_slot()
+}
+
+/// 离开作用域（含取消或异常）时统一清除乐观断开标记，避免任何会话永久卡在断开中。
+struct DisconnectingIdsGuard<'a> {
+    ids: &'a std::sync::Mutex<HashSet<SessionId>>,
+    pending: Vec<SessionId>,
+}
+
+impl Drop for DisconnectingIdsGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for session_id in &self.pending {
+            guard.remove(session_id);
+        }
+    }
+}
+
+/// 先标记全部目标，再逐个尝试断开并收集所有失败，最后清除每个目标的乐观断开标记。
+async fn run_disconnect_all_sessions<F, Fut>(
+    ids: Vec<SessionId>,
+    disconnecting_ids: &std::sync::Mutex<HashSet<SessionId>>,
+    mut disconnect_one: F,
+) -> (usize, Vec<String>)
+where
+    F: FnMut(SessionId) -> Fut,
+    Fut: std::future::Future<Output = Result<bool, AppError>>,
+{
+    let cleanup = {
+        let mut guard = disconnecting_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.extend(ids.iter().copied());
+        DisconnectingIdsGuard {
+            ids: disconnecting_ids,
+            pending: ids.clone(),
+        }
+    };
+
+    let mut count = 0;
+    let mut errors = Vec::new();
+    for &session_id in &ids {
+        match disconnect_one(session_id).await {
+            Ok(true) => count += 1,
+            Ok(false) => {}
+            Err(error) => errors.push(error.to_string()),
+        }
+    }
+
+    drop(cleanup);
+    (count, errors)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 验证首个断开失败不会短路后续会话，并且所有乐观断开标记都会清除。
+    #[tokio::test]
+    async fn disconnect_all_continues_after_error_and_clears_pending_ids() {
+        let first = SessionId::new();
+        let second = SessionId::new();
+        let disconnecting_ids = std::sync::Mutex::new(HashSet::new());
+        let disconnected = std::sync::Mutex::new(Vec::new());
+
+        let (count, errors) =
+            run_disconnect_all_sessions(vec![first, second], &disconnecting_ids, |session_id| {
+                let result = if session_id == first {
+                    Err(AppError::Internal("first disconnect failed".to_owned()))
+                } else {
+                    disconnected
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(session_id);
+                    Ok(true)
+                };
+                std::future::ready(result)
+            })
+            .await;
+
+        assert_eq!(count, 1);
+        assert_eq!(errors, ["内部错误：first disconnect failed"]);
+        assert_eq!(
+            *disconnected
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            [second]
+        );
+        assert!(
+            disconnecting_ids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+        );
     }
 }

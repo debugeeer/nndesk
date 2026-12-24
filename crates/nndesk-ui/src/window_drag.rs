@@ -105,7 +105,7 @@ impl std::fmt::Debug for WindowDragState {
 
 impl WindowDragState {
     /// 在 keyed state 创建时记录初始激活态并同步注册激活变化与析构观察者，
-    /// 不再等绘制或下一次鼠标事件清理；初始值必须取自窗口而非猜测活跃，否则非激活被控胶囊会永远无法起拖。
+    /// 不再等绘制或下一次鼠标事件清理；初始值必须取自窗口而非猜测活跃，否则非激活浮窗会永远无法起拖。
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let last_active = window.is_window_active();
         let activation = cx.observe_window_activation(window, |state, window, _| {
@@ -121,7 +121,7 @@ impl WindowDragState {
     }
 
     /// 仅在窗口激活态的真实下降沿（`true -> false`）取消在途拖动；
-    /// `false -> false`（NonactivatingPanel 被控胶囊）与 `false -> true`（点击/拖动未激活大窗触发激活）
+    /// `false -> false`（NonactivatingPanel 非激活浮窗）与 `false -> true`（点击/拖动未激活大窗触发激活）
     /// 都必须保留 `Pressed`，否则系统移动尚未启动就被误清空。
     pub(crate) fn observe_window_activation(&mut self, active: bool) {
         let was_active = self.last_active;

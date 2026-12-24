@@ -16,7 +16,9 @@ pub use super::actions_settings::relay_policy_matches_url;
 use crate::console::{
     CONSOLE_NOTICE_DURATION, ConsoleNav, ConsoleNotice, MainConsoleView, NoticeKind,
     SettingsSyncOperation, console_notice_should_expire,
-    controlled_view::reconcile_controlled_nav_transition, modals::ConsoleModal, settings_hw_codec,
+    controlled_view::{controlled_view_open_target, reconcile_controlled_nav_transition},
+    modals::ConsoleModal,
+    settings_hw_codec,
 };
 
 /// 统一清理主控台切换导航时必须关闭的全部瞬态模态弹层、设备菜单与抽屉标志（纯函数，供测试锁死防残留契约）。
@@ -335,13 +337,29 @@ impl MainConsoleView {
         self.select_nav(ConsoleNav::Settings, cx);
     }
 
-    /// 供桌面被控置顶胶囊点击「详情」或侧栏折叠卡片点击时直达主控台「本机被控中」展开视图。
+    /// 从系统托盘或侧栏详情入口打开「本机被控中」页，并忽略会话已结束后的过期事件。
     pub fn open_being_controlled_view(&mut self, cx: &mut Context<Self>) {
+        self.incoming_controllers = self.bridge.incoming_controllers();
+        let fallback = self.resolve_fallback_nav();
+        let target = controlled_view_open_target(
+            !self.incoming_controllers.is_empty(),
+            self.active_nav,
+            fallback,
+        );
+        self.controlled_view_dismissed = false;
+        if self.incoming_controllers.is_empty() {
+            if let Some(nav) = target {
+                self.select_nav(nav, cx);
+            }
+            self.show_notice(NoticeKind::Info, "当前入站远控会话已结束", cx);
+            return;
+        }
+
         self.active_modal = None;
         self.pending_root_focus = true;
-        self.incoming_controllers = self.bridge.incoming_controllers();
-        self.controlled_view_dismissed = false;
-        self.select_nav(ConsoleNav::BeingControlled, cx);
+        if let Some(nav) = target {
+            self.select_nav(nav, cx);
+        }
     }
 
     /// 顶部账号图标切换：非账号页时进入「账号与同步」，已在账号页时切回先前页面。
@@ -431,6 +449,16 @@ impl MainConsoleView {
             ConsoleNav::Device(id) => self.devices.iter().find(|item| item.id == id),
             _ => None,
         }
+    }
+
+    /// 供入站远控异步完成回执显示轻提示，供桌面编排层报告真实完成状态。
+    pub fn show_incoming_notice(
+        &mut self,
+        kind: NoticeKind,
+        text: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_notice(kind, text, cx);
     }
 
     /// 展示底部自动淡出的轻提示条，每次展示递增代次防止旧定时器误清后续消息。

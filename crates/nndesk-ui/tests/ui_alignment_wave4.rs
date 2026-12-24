@@ -17,8 +17,8 @@ use nndesk_ui::{
     SessionCommandBridge, UiAppBridge,
     console::{
         controlled_view::{
-            count_unique_controller_devices, partition_incoming_controllers,
-            reconcile_controlled_nav_transition,
+            controlled_view_open_target, count_unique_controller_devices,
+            partition_incoming_controllers, reconcile_controlled_nav_transition,
         },
         device_hero::{HERO_ACTION_LABELS, OFFLINE_HERO_ACTION_NOTE},
         port_forward_drawer::{
@@ -291,6 +291,22 @@ fn being_controlled_partition_and_dual_state_nav_transitions_work() {
         .disconnect_all_incoming_controllers()
         .expect("disconnect all controllers");
     assert!(bridge.incoming_controllers().is_empty());
+}
+
+/// 验证会话结束后的过期托盘事件不会进入空的被控页，并能从已过期详情页安全回退。
+#[test]
+fn stale_being_controlled_open_event_does_not_select_empty_view() {
+    let fallback = ConsoleNav::QuickAssist;
+
+    assert_eq!(controlled_view_open_target(false, fallback, fallback), None);
+    assert_eq!(
+        controlled_view_open_target(false, ConsoleNav::BeingControlled, fallback),
+        Some(fallback)
+    );
+    assert_eq!(
+        controlled_view_open_target(true, fallback, fallback),
+        Some(ConsoleNav::BeingControlled)
+    );
 }
 
 /// 验证最近连接 `nnd1:` 分享票据自动展示已知真实主机名，并在设备入簿后正确关联设备记录。

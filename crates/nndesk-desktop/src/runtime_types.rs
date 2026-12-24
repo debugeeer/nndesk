@@ -163,6 +163,10 @@ pub enum WindowCommand {
     SyncSystemCursorVisibility,
     /// 入站远控会话变化时同步主控制台被控视图与系统托盘状态。
     SyncIncomingHostState,
+    /// 断开全部入站远控连接的异步完成结果。
+    IncomingDisconnectFinished {
+        result: Result<(), String>,
+    },
     /// 从系统托盘或快捷键唤醒主控制台并展开「本机被控中」视图。
     OpenBeingControlledConsole,
     /// Windows 低级键盘钩子捕获本地保留快捷键后，在 GPUI 主线程派发给对应会话窗口执行。

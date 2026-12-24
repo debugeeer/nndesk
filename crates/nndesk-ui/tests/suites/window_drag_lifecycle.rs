@@ -148,10 +148,10 @@ fn inactive_press_survives_120_unblocked_renders_and_moves_once() {
     assert!(!repeat_consume);
 }
 
-/// 非激活浮窗（被控胶囊 `NonactivatingPanel`）全程 `active == false`：
+/// 非激活的 `NonactivatingPanel` 浮窗全程 `active == false`：
 /// 按下、激活态刷新、渲染复查后仍保持按压，随后移动可正常启动系统移动。
 #[test]
-fn nonactivating_banner_press_refresh_keeps_drag_gesture() {
+fn nonactivating_window_press_refresh_keeps_drag_gesture() {
     let mut state = state_with_activation(false);
     assert!(state.press(origin(), false, false));
 

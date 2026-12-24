@@ -46,7 +46,7 @@ impl LocalNodeStatus {
     }
 }
 
-/// 当前正在远程控制或观看本机的入站会话只读快照（用于「本机被控中」展开详情页、侧栏折叠卡与桌面置顶胶囊）。
+/// 当前正在远程控制或观看本机的入站会话只读快照（用于「本机被控中」展开详情页、侧栏折叠卡与系统托盘状态提示）。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IncomingControllerSession {
     pub session_id: SessionId,

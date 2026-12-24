@@ -25,7 +25,7 @@ fn tray_tooltip_formats_unique_controller_devices() {
     assert_eq!(format_tray_tooltip(&[]), "nnDesk 远程桌面（后台运行中）");
     let single = "nnDesk · 正在被 控制端甲 远控";
     let first = make_controller("nnd1ctrlacct01", "控制端甲");
-    assert_eq!(format_tray_tooltip(&[first.clone()]), single);
+    assert_eq!(format_tray_tooltip(std::slice::from_ref(&first)), single);
 
     let same_device = vec![
         first.clone(),
@@ -49,10 +49,59 @@ fn controlled_tray_badge_rgba_composites_cleanly() {
     let center_offset = ((25 * size + 25) * 4) as usize;
 
     assert_eq!(output.len(), (size * size * 4) as usize);
-    assert_eq!(output[center_offset..center_offset + 4], [37, 99, 235, 255]);
+    assert_eq!(
+        output[center_offset..center_offset + 4],
+        [245, 158, 11, 255]
+    );
     assert_eq!(&output[..4], &[0, 0, 0, 0], "非徽标角落必须保持原样");
     assert!(apply_controlled_badge_rgba(&base[..base.len() - 1], size).is_err());
     assert!(apply_controlled_badge_rgba(&[], 15).is_err());
+}
+
+/// 验证 64 个补充平面字符的设备名会按 UTF-16 单元预算截断，并完整保留单设备与多设备提示后缀。
+#[test]
+fn tray_tooltip_truncates_long_emoji_names_without_losing_suffixes() {
+    let make_controller = |endpoint: &str, name: &str| IncomingControllerSession {
+        session_id: nndesk_domain::SessionId::new(),
+        peer_endpoint: EndpointIdentity::parse(endpoint).expect("valid endpoint identity"),
+        client_name: name.to_owned(),
+        client_os: DeviceOs::Windows,
+        access_mode: AccessMode::FullControl,
+        same_account: false,
+        connected_secs: 0,
+    };
+    let long_name = "🚀".repeat(64);
+    let first = make_controller("nnd1ctrlacct01", &long_name);
+
+    let single_tooltip = format_tray_tooltip(std::slice::from_ref(&first));
+    assert!(single_tooltip.encode_utf16().count() <= 127);
+    assert!(single_tooltip.ends_with(" 远控"));
+    assert!(single_tooltip.contains('…'));
+
+    let multiple_tooltip =
+        format_tray_tooltip(&[first, make_controller("nnd1ctrlpin002", "另一台设备")]);
+    assert!(multiple_tooltip.encode_utf16().count() <= 127);
+    assert!(multiple_tooltip.ends_with(" 等 2 台设备正在远控"));
+    assert!(multiple_tooltip.contains('…'));
+}
+
+/// 验证真实内嵌品牌图叠加徽标后中心为琥珀色，且中心像素已区别于品牌底图。
+#[test]
+fn brand_tray_badge_changes_real_icon_center_to_amber() {
+    let base = decode_tray_icon_rgba(BRAND_TRAY_ICON_PNG, TRAY_ICON_SIZE)
+        .expect("brand tray icon decodes");
+    let controlled = apply_controlled_badge_rgba(&base, TRAY_ICON_SIZE)
+        .expect("controlled badge applies to brand tray icon");
+    let center_offset = ((25 * TRAY_ICON_SIZE + 25) * 4) as usize;
+
+    assert_eq!(
+        &controlled[center_offset..center_offset + 4],
+        &[245, 158, 11, 255]
+    );
+    assert_ne!(
+        &controlled[center_offset..center_offset + 4],
+        &base[center_offset..center_offset + 4]
+    );
 }
 
 /// 验证被控状态图标可由共享品牌底图与状态徽标稳定构造。

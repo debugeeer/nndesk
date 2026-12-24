@@ -93,6 +93,21 @@ pub fn reconcile_controlled_nav_transition(
     (current_nav, current_dismissed)
 }
 
+/// 解析「本机被控中」入口对应的导航目标；没有活跃会话时只允许退出已过期的详情页。
+pub fn controlled_view_open_target(
+    has_controllers: bool,
+    active_nav: ConsoleNav,
+    fallback_nav: ConsoleNav,
+) -> Option<ConsoleNav> {
+    if has_controllers {
+        Some(ConsoleNav::BeingControlled)
+    } else if active_nav == ConsoleNav::BeingControlled {
+        Some(fallback_nav)
+    } else {
+        None
+    }
+}
+
 /// 按对端 `peer_endpoint` 去重统计当前正在控制本机的独立设备台数（避免同一控制端多路会话虚增台数）。
 pub fn count_unique_controller_devices(items: &[IncomingControllerSession]) -> usize {
     let mut seen = HashSet::with_capacity(items.len());
@@ -186,7 +201,7 @@ pub fn render(
                                         view.refresh_snapshots(cx);
                                         view.show_notice(
                                             NoticeKind::Info,
-                                            "已断开全部入站远控连接",
+                                            "正在断开全部入站远控连接…",
                                             cx,
                                         );
                                     }

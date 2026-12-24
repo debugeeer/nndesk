@@ -20,6 +20,7 @@ const TRAY_MENU_BEING_CONTROLLED_ID: &str = "nndesk.tray.being-controlled";
 const TRAY_MENU_DISCONNECT_ALL_ID: &str = "nndesk.tray.disconnect-all";
 const TRAY_MENU_QUIT_ID: &str = "nndesk.tray.quit";
 const TRAY_IDLE_TOOLTIP: &str = "nnDesk 远程桌面（后台运行中）";
+const MAX_TRAY_TOOLTIP_UTF16_UNITS: usize = 127;
 
 /// 品牌 2B 陶瓷白·苹果蓝 256×256 高清图标编译期内嵌字节（与标题栏、任务栏图标 100% 统一）。
 pub const BRAND_TRAY_ICON_PNG: &[u8] = include_bytes!("../../../resources/icons/nndesk-256.png");
@@ -44,10 +45,11 @@ struct TrayMenuIds {
     quit_id: MenuId,
 }
 
-/// 托盘上次成功请求的被控状态，用于跳过重复的系统图标、菜单与提示更新。
-struct TrayControlledState {
-    active: bool,
-    tooltip: String,
+/// 托盘各显示元素最近一次成功应用的值；失败项保留旧值，供后续同步重试。
+struct TrayAppliedState {
+    icon_active: Option<bool>,
+    menu_active: Option<bool>,
+    tooltip: Option<String>,
 }
 
 /// 进程级系统托盘句柄：持有两态图标、稳定菜单 ID 与最近同步状态，随主事件循环退出自动释放。
@@ -56,7 +58,7 @@ pub struct DesktopTray {
     normal_icon: Icon,
     controlled_icon: Icon,
     menu_ids: TrayMenuIds,
-    state: RefCell<TrayControlledState>,
+    state: RefCell<TrayAppliedState>,
 }
 
 impl DesktopTray {
@@ -87,6 +89,7 @@ impl DesktopTray {
         match TrayIconBuilder::new()
             .with_tooltip(TRAY_IDLE_TOOLTIP)
             .with_menu(Box::new(menu))
+            .with_menu_on_left_click(cfg!(target_os = "macos"))
             .with_icon(normal_icon.clone())
             .build()
         {
@@ -95,9 +98,10 @@ impl DesktopTray {
                 normal_icon,
                 controlled_icon,
                 menu_ids,
-                state: RefCell::new(TrayControlledState {
-                    active: false,
-                    tooltip: TRAY_IDLE_TOOLTIP.to_owned(),
+                state: RefCell::new(TrayAppliedState {
+                    icon_active: Some(false),
+                    menu_active: Some(false),
+                    tooltip: Some(TRAY_IDLE_TOOLTIP.to_owned()),
                 }),
             }),
             Err(err) => {
@@ -113,35 +117,41 @@ impl DesktopTray {
     pub fn sync_incoming_controllers(&self, controllers: &[IncomingControllerSession]) {
         let next_active = !controllers.is_empty();
         let next_tooltip = format_tray_tooltip(controllers);
-        let (active_changed, tooltip_changed) = {
+        let (icon_changed, menu_changed, tooltip_changed) = {
             let state = self.state.borrow();
-            (state.active != next_active, state.tooltip != next_tooltip)
+            (
+                state.icon_active != Some(next_active),
+                state.menu_active != Some(next_active),
+                state.tooltip.as_deref() != Some(next_tooltip.as_str()),
+            )
         };
-        if !active_changed && !tooltip_changed {
-            return;
-        }
 
-        if active_changed {
+        if icon_changed {
             let icon = if next_active {
                 self.controlled_icon.clone()
             } else {
                 self.normal_icon.clone()
             };
-            if let Err(err) = self.tray.set_icon(Some(icon)) {
-                warn!("更新系统托盘被控状态图标失败：{err}");
+            match self.tray.set_icon(Some(icon)) {
+                Ok(()) => self.state.borrow_mut().icon_active = Some(next_active),
+                Err(err) => warn!("更新系统托盘被控状态图标失败：{err}"),
             }
+        }
+        if menu_changed {
             match build_tray_menu(next_active) {
-                Ok((menu, _)) => self.tray.set_menu(Some(Box::new(menu))),
+                Ok((menu, _)) => {
+                    self.tray.set_menu(Some(Box::new(menu)));
+                    self.state.borrow_mut().menu_active = Some(next_active);
+                }
                 Err(err) => warn!("重建系统托盘被控状态菜单失败：{err}"),
             }
         }
-        if tooltip_changed && let Err(err) = self.tray.set_tooltip(Some(&next_tooltip)) {
-            warn!("更新系统托盘被控状态提示失败：{err}");
+        if tooltip_changed {
+            match self.tray.set_tooltip(Some(&next_tooltip)) {
+                Ok(()) => self.state.borrow_mut().tooltip = Some(next_tooltip),
+                Err(err) => warn!("更新系统托盘被控状态提示失败：{err}"),
+            }
         }
-
-        let mut state = self.state.borrow_mut();
-        state.active = next_active;
-        state.tooltip = next_tooltip;
     }
 
     /// 非阻塞轮询一次菜单或图标点击，并按固定菜单 ID 映射桌面动作。
@@ -162,7 +172,11 @@ impl DesktopTray {
         }
         while let Ok(event) = TrayIconEvent::receiver().try_recv() {
             match event {
-                TrayIconEvent::DoubleClick { .. } => return Some(TrayAction::ShowConsole),
+                #[cfg(not(target_os = "macos"))]
+                TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                } => return Some(TrayAction::ShowConsole),
                 // macOS 状态栏图标左键由系统原生弹出下拉菜单，避免同时抢焦点与弹菜单冲突；Windows/Linux 保留单击直达主控台。
                 #[cfg(not(target_os = "macos"))]
                 TrayIconEvent::Click {
@@ -186,13 +200,41 @@ pub fn format_tray_tooltip(controllers: &[IncomingControllerSession]) -> String 
     for item in controllers {
         peers.insert(&item.peer_endpoint);
     }
-    match peers.len() {
-        1 => format!("nnDesk · 正在被 {} 远控", first.client_name),
-        count => format!("nnDesk · {} 等 {count} 台设备正在远控", first.client_name),
-    }
+    let (prefix, suffix) = match peers.len() {
+        1 => ("nnDesk · 正在被 ", " 远控".to_owned()),
+        count => ("nnDesk · ", format!(" 等 {count} 台设备正在远控")),
+    };
+    let name_budget = MAX_TRAY_TOOLTIP_UTF16_UNITS
+        .saturating_sub(prefix.encode_utf16().count() + suffix.encode_utf16().count());
+    let client_name = truncate_utf16_with_ellipsis(&first.client_name, name_budget);
+    format!("{prefix}{client_name}{suffix}")
 }
 
-/// 在品牌 RGBA 图标右下角叠加白色抗锯齿光环和苹果蓝状态点，保留透明边缘的标准源覆盖结果。
+/// 在字符边界截断 UTF-16 文本并按预算追加省略号，避免拆分代理项或超出系统提示长度。
+fn truncate_utf16_with_ellipsis(text: &str, max_utf16_units: usize) -> String {
+    if text.encode_utf16().count() <= max_utf16_units {
+        return text.to_owned();
+    }
+    if max_utf16_units == 0 {
+        return String::new();
+    }
+
+    let content_budget = max_utf16_units - 1;
+    let mut output = String::new();
+    let mut used_units = 0;
+    for character in text.chars() {
+        let character_units = character.len_utf16();
+        if character_units > content_budget - used_units {
+            break;
+        }
+        output.push(character);
+        used_units += character_units;
+    }
+    output.push('…');
+    output
+}
+
+/// 在品牌 RGBA 图标右下角叠加白色描边、深色轮廓和琥珀色状态核心，保留透明边缘的标准源覆盖结果。
 pub fn apply_controlled_badge_rgba(base_rgba: &[u8], size: u32) -> Result<Vec<u8>, String> {
     if size < 16 {
         return Err("托盘图标尺寸必须至少为 16 像素，才能容纳被控状态标记".to_owned());
@@ -210,35 +252,25 @@ pub fn apply_controlled_badge_rgba(base_rgba: &[u8], size: u32) -> Result<Vec<u8
 
     let mut rgba = base_rgba.to_vec();
     let center = (size - 7) as f32;
-    for y in 0..size {
-        for x in 0..size {
-            let dx = x as f32 - center;
-            let dy = y as f32 - center;
-            let distance = (dx * dx + dy * dy).sqrt();
-            let coverage = (5.5 + 0.5 - distance).clamp(0.0, 1.0);
-            if coverage > 0.0 {
-                composite_rgba8(
-                    &mut rgba,
-                    (y as usize * size as usize + x as usize) * 4,
-                    [255, 255, 255],
-                    coverage,
-                );
-            }
-        }
-    }
-    for y in 0..size {
-        for x in 0..size {
-            let dx = x as f32 - center;
-            let dy = y as f32 - center;
-            let distance = (dx * dx + dy * dy).sqrt();
-            let coverage = (4.0 + 0.5 - distance).clamp(0.0, 1.0);
-            if coverage > 0.0 {
-                composite_rgba8(
-                    &mut rgba,
-                    (y as usize * size as usize + x as usize) * 4,
-                    [37, 99, 235],
-                    coverage,
-                );
+    for (color, radius) in [
+        ([255, 255, 255], 6.0),
+        ([15, 23, 42], 5.0),
+        ([245, 158, 11], 3.8),
+    ] {
+        for y in 0..size {
+            for x in 0..size {
+                let dx = x as f32 - center;
+                let dy = y as f32 - center;
+                let distance = (dx * dx + dy * dy).sqrt();
+                let coverage = (radius + 0.5 - distance).clamp(0.0, 1.0);
+                if coverage > 0.0 {
+                    composite_rgba8(
+                        &mut rgba,
+                        (y as usize * size as usize + x as usize) * 4,
+                        color,
+                        coverage,
+                    );
+                }
             }
         }
     }
