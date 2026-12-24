@@ -12,32 +12,7 @@ use nndesk_domain::SessionId;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 pub(crate) use chrome::focus_session;
-#[cfg(any(windows, target_os = "macos"))]
-pub(crate) use chrome::position_host_controlled_banner_window_initial;
-#[cfg(any(target_os = "macos", test))]
-pub(crate) use chrome::{MAC_BANNER_BOTTOM_MARGIN_PT, compute_mac_banner_bottom_center_origin};
-#[cfg(windows)]
-pub use chrome::{
-    TaggedConsumptionSnapshot, active_host_controlled_banner_local_press_generation,
-    apply_host_controlled_banner_layout, configure_host_controlled_banner_native_window,
-    host_controlled_banner_tagged_consumed_count,
-    host_controlled_banner_tagged_consumption_snapshot, is_host_controlled_banner_input_installed,
-    position_host_controlled_banner_initial, position_host_controlled_banner_initial_with_prefs,
-    reset_host_controlled_banner_avoidance, show_host_controlled_banner_no_activate,
-    take_host_controlled_banner_action_authorization,
-    take_host_controlled_banner_action_authorization_for_generation,
-};
-#[cfg(windows)]
-pub(crate) use chrome::{
-    apply_host_controlled_banner_window_layout, controlled_banner_window_hwnd,
-    reset_host_controlled_banner_window_avoidance,
-    set_host_controlled_banner_window_anchor_callback,
-    show_host_controlled_banner_window_no_activate,
-};
-pub use chrome::{
-    configure_host_controlled_banner_window, hide_console_window_to_tray,
-    restore_console_window_from_tray,
-};
+pub use chrome::{hide_console_window_to_tray, restore_console_window_from_tray};
 
 #[cfg(windows)]
 use std::{

@@ -283,12 +283,11 @@ fn handle_explicit_drag_press(
 }
 
 /// 自绘窗口拖动区容器：未阻断时保留 `WindowControlArea::Drag` 以覆盖 Windows 原生 `HTCAPTION` 命中，
-/// macOS/Linux 额外绑定窗口级 Capture 状态机与可选双击回调；Windows 仅在未阻断时应用原生拖动区。
+/// macOS/Linux 额外挂载窗口级 Capture 状态机，并在浮层未阻断时挂载双击回调；Windows 仅在未阻断时应用原生拖动区。
 pub struct WindowDragRegion {
     id: ElementId,
     style: StyleRefinement,
     children: Vec<AnyElement>,
-    allow_double_click: bool,
     overlay_blocked: bool,
     on_press: Option<DragPressHandler>,
 }
@@ -300,17 +299,11 @@ impl WindowDragRegion {
             id: id.into(),
             style: StyleRefinement::default(),
             children: Vec::new(),
-            allow_double_click: true,
             overlay_blocked: false,
             on_press: None,
         }
     }
 
-    /// 设置是否允许 macOS 双击标题栏触发系统缩放；被控提示胶囊需显式传入 `false`。
-    pub fn allow_double_click(mut self, allow: bool) -> Self {
-        self.allow_double_click = allow;
-        self
-    }
     /// 标记顶部阻断浮层（如控制中心或模态弹框）是否打开，阻断时不得启动拖动或双击。
     pub fn overlay_blocked(mut self, blocked: bool) -> Self {
         self.overlay_blocked = blocked;
@@ -359,7 +352,6 @@ impl RenderOnce for WindowDragRegion {
             id,
             style,
             children,
-            allow_double_click,
             overlay_blocked,
             on_press,
         } = self;
@@ -467,7 +459,7 @@ impl RenderOnce for WindowDragRegion {
                 .inset_0()
                 .size_full(),
             )
-            .when(allow_double_click, |region| {
+            .when(!overlay_blocked, |region| {
                 region.on_double_click(window.listener_for(
                     &state,
                     move |state, _event: &ClickEvent, window, _cx| {

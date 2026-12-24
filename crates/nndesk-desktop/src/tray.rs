@@ -1,9 +1,12 @@
 //! 跨平台轻量系统托盘模块（基于 `tray-icon 0.27`：Windows Shell / macOS NSStatusItem / Linux KSNI）：
-//! 提供「显示主控制台」与「退出 nnDesk」菜单项及左键/双击唤起，在无桌面或无托盘服务环境下优雅降级。
+//! 提供主控制台入口、被控状态提示及一键断开，并在无桌面或无托盘服务环境下优雅降级。
 //!
 //! @author kongweiguang
 
+use std::{cell::RefCell, collections::HashSet};
+
 use image::{ImageFormat, imageops::FilterType};
+use nndesk_ui::IncomingControllerSession;
 use tracing::warn;
 use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder, TrayIconEvent,
@@ -13,7 +16,10 @@ use tray_icon::{
 use tray_icon::{MouseButton, MouseButtonState};
 
 const TRAY_MENU_SHOW_ID: &str = "nndesk.tray.show";
+const TRAY_MENU_BEING_CONTROLLED_ID: &str = "nndesk.tray.being-controlled";
+const TRAY_MENU_DISCONNECT_ALL_ID: &str = "nndesk.tray.disconnect-all";
 const TRAY_MENU_QUIT_ID: &str = "nndesk.tray.quit";
+const TRAY_IDLE_TOOLTIP: &str = "nnDesk 远程桌面（后台运行中）";
 
 /// 品牌 2B 陶瓷白·苹果蓝 256×256 高清图标编译期内嵌字节（与标题栏、任务栏图标 100% 统一）。
 pub const BRAND_TRAY_ICON_PNG: &[u8] = include_bytes!("../../../resources/icons/nndesk-256.png");
@@ -25,49 +31,74 @@ pub const TRAY_ICON_SIZE: u32 = 32;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TrayAction {
     ShowConsole,
+    OpenBeingControlled,
+    DisconnectAllControllers,
     Quit,
 }
 
-/// 进程级系统托盘句柄：持有底层 `TrayIcon` 与菜单项标识，随主事件循环退出自动释放。
-pub struct DesktopTray {
-    _tray: TrayIcon,
+/// 菜单重建时保持稳定的原生菜单项 ID，避免轮询端依赖平台菜单对象地址。
+struct TrayMenuIds {
     show_id: MenuId,
+    being_controlled_id: MenuId,
+    disconnect_all_id: MenuId,
     quit_id: MenuId,
 }
 
+/// 托盘上次成功请求的被控状态，用于跳过重复的系统图标、菜单与提示更新。
+struct TrayControlledState {
+    active: bool,
+    tooltip: String,
+}
+
+/// 进程级系统托盘句柄：持有两态图标、稳定菜单 ID 与最近同步状态，随主事件循环退出自动释放。
+pub struct DesktopTray {
+    tray: TrayIcon,
+    normal_icon: Icon,
+    controlled_icon: Icon,
+    menu_ids: TrayMenuIds,
+    state: RefCell<TrayControlledState>,
+}
+
 impl DesktopTray {
-    /// 尝试在当前平台创建轻量系统托盘图标与右键菜单；无托盘服务或无头环境时记录日志并返回 `None`。
+    /// 创建带空闲菜单的托盘并缓存两态图标；被控图标失败时复用正常图标，托盘仍可用。
     pub fn try_create() -> Option<Self> {
-        let icon = match build_brand_tray_icon() {
+        let normal_icon = match build_brand_tray_icon() {
             Ok(icon) => icon,
             Err(err) => {
                 warn!("构造系统托盘图标失败，已降级为无托盘模式：{err}");
                 return None;
             }
         };
-
-        let menu = Menu::new();
-        let show_item = MenuItem::with_id(TRAY_MENU_SHOW_ID, "显示主控制台", true, None);
-        let separator = PredefinedMenuItem::separator();
-        let quit_item = MenuItem::with_id(TRAY_MENU_QUIT_ID, "退出 nnDesk", true, None);
-        let show_id = show_item.id().clone();
-        let quit_id = quit_item.id().clone();
-
-        if let Err(err) = menu.append_items(&[&show_item, &separator, &quit_item]) {
-            warn!("装配系统托盘菜单失败，已降级为无托盘模式：{err}");
-            return None;
-        }
+        let controlled_icon = match build_controlled_tray_icon() {
+            Ok(icon) => icon,
+            Err(err) => {
+                warn!("构造被控状态托盘图标失败，继续使用普通图标：{err}");
+                normal_icon.clone()
+            }
+        };
+        let (menu, menu_ids) = match build_tray_menu(false) {
+            Ok(result) => result,
+            Err(err) => {
+                warn!("装配系统托盘菜单失败，已降级为无托盘模式：{err}");
+                return None;
+            }
+        };
 
         match TrayIconBuilder::new()
-            .with_tooltip("nnDesk 远程桌面（后台运行中）")
+            .with_tooltip(TRAY_IDLE_TOOLTIP)
             .with_menu(Box::new(menu))
-            .with_icon(icon)
+            .with_icon(normal_icon.clone())
             .build()
         {
             Ok(tray) => Some(Self {
-                _tray: tray,
-                show_id,
-                quit_id,
+                tray,
+                normal_icon,
+                controlled_icon,
+                menu_ids,
+                state: RefCell::new(TrayControlledState {
+                    active: false,
+                    tooltip: TRAY_IDLE_TOOLTIP.to_owned(),
+                }),
             }),
             Err(err) => {
                 warn!(
@@ -78,13 +109,54 @@ impl DesktopTray {
         }
     }
 
-    /// 非阻塞轮询一次系统托盘菜单或点击事件，并映射为标准 `TrayAction`。
+    /// 将入站控制器快照同步到图标、菜单和提示；状态未变时不触发系统托盘更新。
+    pub fn sync_incoming_controllers(&self, controllers: &[IncomingControllerSession]) {
+        let next_active = !controllers.is_empty();
+        let next_tooltip = format_tray_tooltip(controllers);
+        let (active_changed, tooltip_changed) = {
+            let state = self.state.borrow();
+            (state.active != next_active, state.tooltip != next_tooltip)
+        };
+        if !active_changed && !tooltip_changed {
+            return;
+        }
+
+        if active_changed {
+            let icon = if next_active {
+                self.controlled_icon.clone()
+            } else {
+                self.normal_icon.clone()
+            };
+            if let Err(err) = self.tray.set_icon(Some(icon)) {
+                warn!("更新系统托盘被控状态图标失败：{err}");
+            }
+            match build_tray_menu(next_active) {
+                Ok((menu, _)) => self.tray.set_menu(Some(Box::new(menu))),
+                Err(err) => warn!("重建系统托盘被控状态菜单失败：{err}"),
+            }
+        }
+        if tooltip_changed && let Err(err) = self.tray.set_tooltip(Some(&next_tooltip)) {
+            warn!("更新系统托盘被控状态提示失败：{err}");
+        }
+
+        let mut state = self.state.borrow_mut();
+        state.active = next_active;
+        state.tooltip = next_tooltip;
+    }
+
+    /// 非阻塞轮询一次菜单或图标点击，并按固定菜单 ID 映射桌面动作。
     pub fn poll_action(&self) -> Option<TrayAction> {
         while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if event.id == self.show_id {
+            if event.id == self.menu_ids.being_controlled_id {
+                return Some(TrayAction::OpenBeingControlled);
+            }
+            if event.id == self.menu_ids.disconnect_all_id {
+                return Some(TrayAction::DisconnectAllControllers);
+            }
+            if event.id == self.menu_ids.show_id {
                 return Some(TrayAction::ShowConsole);
             }
-            if event.id == self.quit_id {
+            if event.id == self.menu_ids.quit_id {
                 return Some(TrayAction::Quit);
             }
         }
@@ -105,6 +177,124 @@ impl DesktopTray {
     }
 }
 
+/// 按唯一对端设备数生成人类可读提示，重复会话不会把一台设备显示成多台。
+pub fn format_tray_tooltip(controllers: &[IncomingControllerSession]) -> String {
+    let Some(first) = controllers.first() else {
+        return TRAY_IDLE_TOOLTIP.to_owned();
+    };
+    let mut peers = HashSet::with_capacity(controllers.len());
+    for item in controllers {
+        peers.insert(&item.peer_endpoint);
+    }
+    match peers.len() {
+        1 => format!("nnDesk · 正在被 {} 远控", first.client_name),
+        count => format!("nnDesk · {} 等 {count} 台设备正在远控", first.client_name),
+    }
+}
+
+/// 在品牌 RGBA 图标右下角叠加白色抗锯齿光环和苹果蓝状态点，保留透明边缘的标准源覆盖结果。
+pub fn apply_controlled_badge_rgba(base_rgba: &[u8], size: u32) -> Result<Vec<u8>, String> {
+    if size < 16 {
+        return Err("托盘图标尺寸必须至少为 16 像素，才能容纳被控状态标记".to_owned());
+    }
+    let expected_len = (size as usize)
+        .checked_mul(size as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "托盘图标 RGBA 缓冲区尺寸超出可处理范围".to_owned())?;
+    if base_rgba.len() != expected_len {
+        return Err(format!(
+            "托盘图标 RGBA 缓冲区长度无效：尺寸 {size}×{size} 需要 {expected_len} 字节，实际 {} 字节",
+            base_rgba.len()
+        ));
+    }
+
+    let mut rgba = base_rgba.to_vec();
+    let center = (size - 7) as f32;
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f32 - center;
+            let dy = y as f32 - center;
+            let distance = (dx * dx + dy * dy).sqrt();
+            let coverage = (5.5 + 0.5 - distance).clamp(0.0, 1.0);
+            if coverage > 0.0 {
+                composite_rgba8(
+                    &mut rgba,
+                    (y as usize * size as usize + x as usize) * 4,
+                    [255, 255, 255],
+                    coverage,
+                );
+            }
+        }
+    }
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f32 - center;
+            let dy = y as f32 - center;
+            let distance = (dx * dx + dy * dy).sqrt();
+            let coverage = (4.0 + 0.5 - distance).clamp(0.0, 1.0);
+            if coverage > 0.0 {
+                composite_rgba8(
+                    &mut rgba,
+                    (y as usize * size as usize + x as usize) * 4,
+                    [37, 99, 235],
+                    coverage,
+                );
+            }
+        }
+    }
+    Ok(rgba)
+}
+
+/// 以直通道 RGBA8 表示执行 Porter-Duff source-over，避免透明像素边缘出现黑色晕圈。
+fn composite_rgba8(rgba: &mut [u8], offset: usize, source_rgb: [u8; 3], source_alpha: f32) {
+    let source_alpha = source_alpha.clamp(0.0, 1.0);
+    let destination_alpha = f32::from(rgba[offset + 3]) / 255.0;
+    let output_alpha = source_alpha + destination_alpha * (1.0 - source_alpha);
+    if output_alpha <= 0.0 {
+        return;
+    }
+    for (channel, source) in source_rgb.into_iter().enumerate() {
+        let destination = f32::from(rgba[offset + channel]);
+        let output = (f32::from(source) * source_alpha
+            + destination * destination_alpha * (1.0 - source_alpha))
+            / output_alpha;
+        rgba[offset + channel] = output.round().clamp(0.0, 255.0) as u8;
+    }
+    rgba[offset + 3] = (output_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
+/// 按当前受控状态创建系统菜单，同时为后续菜单重建保留完全相同的标识。
+fn build_tray_menu(controlled: bool) -> Result<(Menu, TrayMenuIds), String> {
+    let menu = Menu::new();
+    let show_item = MenuItem::with_id(TRAY_MENU_SHOW_ID, "显示主控制台", true, None);
+    let being_controlled_item =
+        MenuItem::with_id(TRAY_MENU_BEING_CONTROLLED_ID, "查看被控详情", true, None);
+    let disconnect_all_item =
+        MenuItem::with_id(TRAY_MENU_DISCONNECT_ALL_ID, "断开全部远控", true, None);
+    let separator = PredefinedMenuItem::separator();
+    let quit_item = MenuItem::with_id(TRAY_MENU_QUIT_ID, "退出 nnDesk", true, None);
+    let menu_ids = TrayMenuIds {
+        show_id: show_item.id().clone(),
+        being_controlled_id: being_controlled_item.id().clone(),
+        disconnect_all_id: disconnect_all_item.id().clone(),
+        quit_id: quit_item.id().clone(),
+    };
+    let items: Vec<&dyn tray_icon::menu::IsMenuItem> = if controlled {
+        vec![
+            &being_controlled_item,
+            &disconnect_all_item,
+            &separator,
+            &show_item,
+            &quit_item,
+        ]
+    } else {
+        vec![&show_item, &separator, &quit_item]
+    };
+    menu.append_items(&items)
+        .map_err(|err| format!("追加托盘菜单项失败：{err}"))?;
+    Ok((menu, menu_ids))
+}
+
 /// 解码品牌 PNG 图标并以 `Lanczos3` 高质量滤波缩放到目标边长 RGBA8 字节缓冲。
 pub fn decode_tray_icon_rgba(png_bytes: &[u8], target_size: u32) -> Result<Vec<u8>, String> {
     if target_size == 0 {
@@ -116,12 +306,22 @@ pub fn decode_tray_icon_rgba(png_bytes: &[u8], target_size: u32) -> Result<Vec<u
     Ok(resized.into_rgba8().into_raw())
 }
 
-/// 优先使用编译期内嵌的品牌 2B 陶瓷白·苹果蓝高清 PNG 构造 32×32 托盘图标，仅在极端解码异常时回退程序化图标。
+/// 从共享品牌像素缓冲构造普通托盘图标，PNG 异常时由共享 RGBA 回退图保证仍有可用图标。
 pub fn build_brand_tray_icon() -> Result<Icon, String> {
-    match decode_tray_icon_rgba(BRAND_TRAY_ICON_PNG, TRAY_ICON_SIZE).and_then(|rgba| {
-        Icon::from_rgba(rgba, TRAY_ICON_SIZE, TRAY_ICON_SIZE).map_err(|err| err.to_string())
-    }) {
-        Ok(icon) => Ok(icon),
+    Icon::from_rgba(build_base_tray_icon_rgba(), TRAY_ICON_SIZE, TRAY_ICON_SIZE)
+        .map_err(|err| err.to_string())
+}
+
+/// 从同一品牌像素缓冲构造叠加被控徽标的托盘图标，保证两态图标尺寸与底图一致。
+pub fn build_controlled_tray_icon() -> Result<Icon, String> {
+    let rgba = apply_controlled_badge_rgba(&build_base_tray_icon_rgba(), TRAY_ICON_SIZE)?;
+    Icon::from_rgba(rgba, TRAY_ICON_SIZE, TRAY_ICON_SIZE).map_err(|err| err.to_string())
+}
+
+/// 解码内嵌品牌 PNG；解码异常时回退到无外部资源的程序化 32×32 RGBA 图。
+fn build_base_tray_icon_rgba() -> Vec<u8> {
+    match decode_tray_icon_rgba(BRAND_TRAY_ICON_PNG, TRAY_ICON_SIZE) {
+        Ok(rgba) => rgba,
         Err(err) => {
             warn!("加载品牌 2B 高清 PNG 托盘图标失败，已回退程序化图标：{err}");
             build_procedural_tray_icon()
@@ -129,9 +329,9 @@ pub fn build_brand_tray_icon() -> Result<Icon, String> {
     }
 }
 
-/// 极端异常回退：程序化生成 32×32 RGBA 品牌托盘图标（深靛蓝圆角底 + 白色几何 N 字形），零外部图标文件依赖。
-fn build_procedural_tray_icon() -> Result<Icon, String> {
-    const SIZE: u32 = 32;
+/// 程序化生成 32×32 RGBA 品牌图标（深靛蓝圆角底与白色几何 N 字形），供两态图标共享异常回退。
+fn build_procedural_tray_icon() -> Vec<u8> {
+    const SIZE: u32 = TRAY_ICON_SIZE;
     let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
 
     for y in 0..SIZE {
@@ -181,6 +381,5 @@ fn build_procedural_tray_icon() -> Result<Icon, String> {
             }
         }
     }
-
-    Icon::from_rgba(rgba, SIZE, SIZE).map_err(|err| err.to_string())
+    rgba
 }

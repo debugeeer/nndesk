@@ -21,12 +21,19 @@ use nndesk_domain::AccessMode;
 use crate::{
     bridge::IncomingControllerSession,
     console::{ConsoleNav, MainConsoleView, NoticeKind},
-    controlled_banner::format_duration_hms,
     theme::{
         ThemeTokens,
         ui_surface::{empty_state, os_badge, soft_tag},
     },
 };
+
+/// 格式化秒数为 `HH:MM:SS` 等宽时长文本；小时数超过 99 时自然扩展，供控制台被控详情持续展示。
+pub fn format_duration_hms(total_secs: u64) -> String {
+    let hours = total_secs / 3600;
+    let minutes = (total_secs % 3600) / 60;
+    let seconds = total_secs % 60;
+    format!("{hours:02}:{minutes:02}:{seconds:02}")
+}
 
 /// 入站被控会话分组结果：（本账号设备列表、远程协助设备列表、最长持续秒数）。
 pub type PartitionedControllers<'a> = (

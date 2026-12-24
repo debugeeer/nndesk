@@ -9,6 +9,58 @@ use nndesk_desktop::session_bridge::{
     NativeCursorRestoreRuntime, SharedNativeCursorRestoreCoordinator,
 };
 
+/// 验证托盘提示按唯一对端设备计数，且空闲、单设备与多设备文案保持稳定。
+#[test]
+fn tray_tooltip_formats_unique_controller_devices() {
+    let make_controller = |endpoint: &str, name: &str| IncomingControllerSession {
+        session_id: nndesk_domain::SessionId::new(),
+        peer_endpoint: EndpointIdentity::parse(endpoint).expect("valid endpoint identity"),
+        client_name: name.to_owned(),
+        client_os: DeviceOs::Windows,
+        access_mode: AccessMode::FullControl,
+        same_account: false,
+        connected_secs: 0,
+    };
+
+    assert_eq!(format_tray_tooltip(&[]), "nnDesk 远程桌面（后台运行中）");
+    let single = "nnDesk · 正在被 控制端甲 远控";
+    let first = make_controller("nnd1ctrlacct01", "控制端甲");
+    assert_eq!(format_tray_tooltip(&[first.clone()]), single);
+
+    let same_device = vec![
+        first.clone(),
+        make_controller("nnd1ctrlacct01", "同设备的另一会话"),
+    ];
+    assert_eq!(format_tray_tooltip(&same_device), single);
+
+    let distinct_devices = vec![first, make_controller("nnd1ctrlpin002", "控制端乙")];
+    assert_eq!(
+        format_tray_tooltip(&distinct_devices),
+        "nnDesk · 控制端甲 等 2 台设备正在远控"
+    );
+}
+
+/// 验证状态点 RGBA 源覆盖、右下锚点、透明角落保留与非法输入保护。
+#[test]
+fn controlled_tray_badge_rgba_composites_cleanly() {
+    let size = TRAY_ICON_SIZE;
+    let base = vec![0; (size * size * 4) as usize];
+    let output = apply_controlled_badge_rgba(&base, size).expect("valid badge buffer");
+    let center_offset = ((25 * size + 25) * 4) as usize;
+
+    assert_eq!(output.len(), (size * size * 4) as usize);
+    assert_eq!(output[center_offset..center_offset + 4], [37, 99, 235, 255]);
+    assert_eq!(&output[..4], &[0, 0, 0, 0], "非徽标角落必须保持原样");
+    assert!(apply_controlled_badge_rgba(&base[..base.len() - 1], size).is_err());
+    assert!(apply_controlled_badge_rgba(&[], 15).is_err());
+}
+
+/// 验证被控状态图标可由共享品牌底图与状态徽标稳定构造。
+#[test]
+fn controlled_tray_icon_builds_successfully() {
+    assert!(build_controlled_tray_icon().is_ok());
+}
+
 /// 回归测试 4：按设备 ID 持久化端口映射规则重启恢复、`assist_auth_mode` 热同步及跨平台自启/防休眠错误透传。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn port_forward_persistence_auth_mode_hot_sync_and_pref_error_propagation() {

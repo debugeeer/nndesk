@@ -71,11 +71,8 @@ use bootstrap::{
     spawn_temporary_pin_watchdog,
 };
 
-#[cfg(windows)]
-use crate::controlled_banner_prefs::ControlledBannerAnchor;
 use crate::{
     account_sync::{AccountSyncInit, AccountSyncManager},
-    controlled_banner_prefs::ControlledBannerPrefsStore,
     desktop_prefs::DesktopPrefsManager,
     host_service::HostRuntimeService,
     port_forward_runtime::PortForwardRuntime,
@@ -121,7 +118,6 @@ pub struct DesktopRuntime {
     pub identity_store: NodeIdentityStore,
     pub password_store: UnattendedPasswordStore,
     pub prefs: Arc<DesktopPrefsManager>,
-    pub banner_prefs: Arc<ControlledBannerPrefsStore>,
     pub permission_checker: Arc<dyn PlatformPermissionPort>,
     pub power_control: Arc<dyn HostPowerControlPort>,
     pub clipboard: Arc<SystemClipboardPort>,
@@ -216,6 +212,7 @@ impl DesktopRuntime {
         .await
     }
 
+    /// 装配数据与服务运行时；被控活动展示由窗口与托盘按当前会话快照临时同步，不再加载独立悬浮窗偏好。
     async fn start_with_options(
         runtime_handle: tokio::runtime::Handle,
         layout: DataDirLayout,
@@ -260,7 +257,6 @@ impl DesktopRuntime {
             layout.root(),
             isolated_env,
         ));
-        let banner_prefs = Arc::new(ControlledBannerPrefsStore::load(layout.root()));
         if !isolated_env
             && let Ok(actual) = prefs.is_auto_start_enabled()
             && actual != settings.launch_on_startup
@@ -527,7 +523,6 @@ impl DesktopRuntime {
             identity_store,
             password_store,
             prefs,
-            banner_prefs,
             permission_checker,
             power_control,
             clipboard,
@@ -575,28 +570,5 @@ impl DesktopRuntime {
         rt.account_sync.attach_desktop_runtime(&rt);
         rt.set_cached_devices(raw_initial_devices);
         Ok(rt)
-    }
-
-    /// 后台异步保存被控悬浮胶囊紧凑收起状态，避免阻塞 UI 线程且使用修订号防止乱序覆盖。
-    pub fn save_controlled_banner_collapsed_async(&self, collapsed: bool) {
-        let store = Arc::clone(&self.banner_prefs);
-        let seq = store.alloc_collapsed_seq();
-        self.runtime_handle.spawn_blocking(move || {
-            if let Err(err) = store.save_collapsed_with_seq(collapsed, seq) {
-                tracing::warn!("后台保存被控胶囊收起状态失败：{err}");
-            }
-        });
-    }
-
-    /// 后台异步保存被控悬浮胶囊定点归一化锚点（仅 Windows 本地拖动证明后调用），严禁在 subclass 内写盘。
-    #[cfg(windows)]
-    pub fn save_controlled_banner_anchor_async(&self, anchor: ControlledBannerAnchor) {
-        let store = Arc::clone(&self.banner_prefs);
-        let seq = store.alloc_anchor_seq();
-        self.runtime_handle.spawn_blocking(move || {
-            if let Err(err) = store.save_anchor_with_seq(anchor, seq) {
-                tracing::warn!("后台保存被控胶囊位置锚点失败：{err}");
-            }
-        });
     }
 }

@@ -32,12 +32,15 @@ use nndesk_application::{
     },
 };
 use nndesk_domain::{
-    AccessMode, AccessPolicy, Device, DeviceOs, StreamProfile, TransferState, VideoCodecKind,
+    AccessMode, AccessPolicy, Device, DeviceOs, EndpointIdentity, StreamProfile, TransferState,
+    VideoCodecKind,
 };
 use nndesk_infrastructure::DataDirLayout;
 use nndesk_protocol::{DisplayDescriptor, HostPlatformCapabilities, KeyState, ModifierFlags};
 use nndesk_transport::{EndpointConfig, IrohTransportEndpoint};
-use nndesk_ui::{AssistAuthMode as UiAssistAuthMode, SessionCommandBridge};
+use nndesk_ui::{
+    AssistAuthMode as UiAssistAuthMode, IncomingControllerSession, SessionCommandBridge,
+};
 use tempfile::TempDir;
 
 use nndesk_desktop::{
@@ -50,7 +53,10 @@ use nndesk_desktop::{
     session_bridge::DesktopSessionBridge,
     shared_peer::current_device_os,
     transfer_manager::TransferManager,
-    tray::{BRAND_TRAY_ICON_PNG, TRAY_ICON_SIZE, build_brand_tray_icon, decode_tray_icon_rgba},
+    tray::{
+        BRAND_TRAY_ICON_PNG, TRAY_ICON_SIZE, apply_controlled_badge_rgba, build_brand_tray_icon,
+        build_controlled_tray_icon, decode_tray_icon_rgba, format_tray_tooltip,
+    },
     viewer_session::{LiveViewerSession, ViewerSessionInit},
 };
 

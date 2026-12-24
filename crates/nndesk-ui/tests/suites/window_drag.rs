@@ -260,20 +260,14 @@ fn multiple_windows_keep_drag_state_isolated() {
     assert_eq!(window_b.phase, DragPhase::Idle);
 }
 
-/// 被控提示胶囊关闭双击监听，但仍保留 macOS 左键拖动能力。
+/// 轻量按下回调与拖动阈值在拖动区中正常工作。
 #[test]
-fn controlled_banner_disables_double_click_but_keeps_drag() {
-    let banner = WindowDragRegion::new("host-controlled-banner-drag").allow_double_click(false);
-    assert!(!banner.allow_double_click);
-
-    let normal = WindowDragRegion::new("session-topbar-drag-space");
-    assert!(normal.allow_double_click);
-
+fn drag_region_on_press_and_threshold_work() {
     // 轻量 on_press 回调可被拖动区保存，用于收起非模态菜单/顶栏弹层。
     let region = WindowDragRegion::new("nndesk-terminal-topbar-drag").on_press(|_, _, _| {});
     assert!(region.on_press.is_some());
 
-    // 禁用双击不影响左键按下后越过阈值的拖动启动。
+    // 越过阈值后启动左键拖动。
     let mut state = pressed_state();
     assert_eq!(
         state

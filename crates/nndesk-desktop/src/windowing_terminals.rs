@@ -185,7 +185,7 @@ fn mount_terminal_window(
     }
 }
 
-/// 将新主题偏好广播到所有主/副屏远程会话窗口、独立文件传输窗口与持久化远程终端窗口。
+/// 将窗口主题偏好同步到主/副屏会话、文件传输和远程终端；托盘图标只表达当前被控状态。
 pub(super) fn refresh_all_window_themes(
     registry: &Rc<RefCell<WindowRegistry>>,
     preference: ThemePreference,
@@ -303,28 +303,6 @@ pub(super) fn refresh_all_window_themes(
         let mut guard = registry.borrow_mut();
         for did in dead_term_ids {
             guard.terminal_windows.remove(&did);
-        }
-    }
-
-    // 与受控胶囊刷新相同，先结束快照的不可变借用，再允许更新回调重入注册表。
-    let existing_banner = registry.borrow().controlled_banner.clone();
-    if let Some((banner_handle, weak_banner)) = existing_banner
-        && banner_handle
-            .update(cx, |_, window, cx| {
-                let _ = weak_banner.update(cx, |view, cx| {
-                    view.apply_theme(preference, reduce_motion, window, cx);
-                });
-                window.refresh();
-            })
-            .is_err()
-    {
-        let mut guard = registry.borrow_mut();
-        if guard
-            .controlled_banner
-            .as_ref()
-            .is_some_and(|(handle, _)| *handle == banner_handle)
-        {
-            guard.controlled_banner = None;
         }
     }
 }

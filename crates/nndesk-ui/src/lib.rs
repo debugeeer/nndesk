@@ -11,7 +11,6 @@ pub use gpui_pre;
 pub mod app_window;
 pub mod bridge;
 pub mod console;
-pub mod controlled_banner;
 pub mod file_transfer;
 pub mod link_diagnostics_panel;
 pub mod session;
@@ -38,6 +37,7 @@ pub use bridge::{
     TransferProgressItem, UiAppBridge, UiExtraPreferences, UpdatePhase, UpdateStatusSnapshot,
     VirtualAudioDriverSummary, VirtualDisplayDriverSummary,
 };
+pub use console::controlled_view::format_duration_hms;
 pub use console::{
     ConsoleNav, MainConsoleView,
     quick_assist_local::permission_banner_summary,
@@ -47,11 +47,6 @@ pub use console::{
     },
     settings_view::SettingsTab,
     update_panel::UpdatePanelUiState,
-};
-pub use controlled_banner::{
-    BANNER_COMPACT_HEIGHT_DIP, BANNER_COMPACT_WIDTH_DIP, BANNER_EDGE_MARGIN_DIP, BANNER_HEIGHT_DIP,
-    BANNER_WIDTH_DIP, HostControlledBannerOptions, HostControlledBannerView,
-    banner_logical_size_dip, format_duration_hms,
 };
 pub use file_transfer::FileTransferView;
 pub use session::{

@@ -5,8 +5,6 @@
 
 #[path = "windowing_acceptance.rs"]
 mod acceptance;
-#[path = "windowing_controlled.rs"]
-mod controlled;
 #[path = "windowing_macos_menu.rs"]
 mod macos_menu;
 #[path = "windowing_sessions.rs"]
@@ -31,15 +29,14 @@ use gpui_kit::{
 use nndesk_domain::{AccessMode, DeviceId, SessionId, StreamProfile};
 use nndesk_ui::LocalShortcutAction;
 use nndesk_ui::{
-    FileTransferView, HostControlledBannerView, MainConsoleView, RemoteSessionView,
-    SessionLaunchRequest, TerminalView, application_title,
+    FileTransferView, MainConsoleView, RemoteSessionView, SessionLaunchRequest, TerminalView,
+    application_title,
 };
 use tracing::warn;
 
 use acceptance::{
     AcceptanceLoopbackHost, prepare_acceptance_fixture, resolve_isolated_acceptance_mode,
 };
-use controlled::{set_controlled_banner_collapsed, sync_incoming_host_banner};
 use sessions::{
     open_or_focus_file_transfer_window, open_remote_session_window, refresh_all_transfer_windows,
 };
@@ -74,7 +71,6 @@ pub(crate) const TERMINAL_MIN_HEIGHT: f32 = 420.0;
 #[derive(Default)]
 pub(crate) struct WindowRegistry {
     pub(crate) console: Option<(AnyWindowHandle, WeakEntity<MainConsoleView>)>,
-    pub(crate) controlled_banner: Option<(AnyWindowHandle, WeakEntity<HostControlledBannerView>)>,
     pub(crate) sessions: HashMap<SessionId, (AnyWindowHandle, WeakEntity<RemoteSessionView>)>,
     pub(crate) secondary_sessions:
         HashMap<(SessionId, u16), (AnyWindowHandle, WeakEntity<RemoteSessionView>)>,
@@ -85,7 +81,7 @@ pub(crate) struct WindowRegistry {
     pub(crate) standalone_windows: HashMap<SessionId, standalone::StandaloneWindow>,
 }
 
-/// 启动原生 GPUI 事件循环，打开主控制台窗口并持续响应多窗口命令与托盘事件。
+/// 启动原生 GPUI 事件循环，打开主控制台并统一同步托盘、窗口命令与后台被控状态。
 pub fn run_native_windows(
     desktop_runtime: Arc<DesktopRuntime>,
     single_instance_shutdown: Option<SingleInstanceShutdownHandle>,
@@ -142,7 +138,7 @@ pub fn run_native_windows(
             cx.quit();
             return;
         }
-        sync_incoming_host_banner(Arc::clone(&desktop_runtime), &registry, cx);
+        sync_incoming_host_state(&desktop_runtime, &registry, tray.as_ref(), cx);
 
         let cmd_rx = desktop_runtime.take_window_command_receiver();
         let rt_for_windows = Arc::clone(&desktop_runtime);
@@ -172,6 +168,24 @@ pub fn run_native_windows(
                                     cx,
                                 );
                             }
+                            TrayAction::OpenBeingControlled => {
+                                activate_console_and_run(
+                                    rt,
+                                    &reg,
+                                    &quit_flag,
+                                    tray_active,
+                                    cx,
+                                    |view, cx| view.open_being_controlled_view(cx),
+                                );
+                            }
+                            TrayAction::DisconnectAllControllers => {
+                                if let Err(err) =
+                                    rt.ui_bridge().disconnect_all_incoming_controllers()
+                                {
+                                    warn!("托盘断开全部入站远控失败：{err}");
+                                }
+                                sync_incoming_host_state(&rt, &reg, Some(tray_handle), cx);
+                            }
                             TrayAction::Quit => {
                                 if let Some(h) = &si_handle {
                                     h.begin_shutdown();
@@ -195,6 +209,7 @@ pub fn run_native_windows(
                                 &reg,
                                 &quit_flag,
                                 tray_active,
+                                tray_for_loop.as_ref(),
                                 si_handle.as_ref(),
                                 cx,
                             )
@@ -226,7 +241,7 @@ pub fn run_native_windows(
     }
 }
 
-/// 打开主控制台窗口并绑定关闭拦截与周期性后台增量刷新。
+/// 打开主控制台窗口并以 1 秒节拍刷新活动入站会话；入站会话为空时仍保留后台设备刷新任务。
 fn open_console_window(
     desktop_runtime: Arc<DesktopRuntime>,
     registry: &Rc<RefCell<WindowRegistry>>,
@@ -268,7 +283,7 @@ fn open_console_window(
         cx.spawn(async move |app| {
             loop {
                 app.background_executor()
-                    .timer(Duration::from_millis(1200))
+                    .timer(Duration::from_secs(1))
                     .await;
                 rt_for_poll.trigger_background_devices_refresh();
                 let alive = weak_console
@@ -293,7 +308,39 @@ fn open_console_window(
     }
 }
 
-/// 激活并前置已有主控制台窗口（自动恢复已隐藏至托盘或最小化的窗口）；若窗口已销毁则自动重新打开。
+/// 同步控制台与托盘的入站控制器快照；克隆注册项后再更新 GPUI，避免持有注册表借用重入。
+fn sync_incoming_host_state(
+    desktop_runtime: &Arc<DesktopRuntime>,
+    registry: &Rc<RefCell<WindowRegistry>>,
+    tray: Option<&Rc<DesktopTray>>,
+    cx: &mut App,
+) {
+    let console = { registry.borrow().console.clone() };
+    if let Some((handle, weak_console)) = console {
+        let console_alive = handle.update(cx, |_, _, cx| {
+            weak_console
+                .update(cx, |view, cx| view.refresh_snapshots(cx))
+                .is_ok()
+        });
+        if !matches!(console_alive, Ok(true)) {
+            let mut guard = registry.borrow_mut();
+            if guard
+                .console
+                .as_ref()
+                .is_some_and(|(current, _)| *current == handle)
+            {
+                guard.console = None;
+            }
+        }
+    }
+
+    let controllers = desktop_runtime.incoming_controller_snapshots();
+    if let Some(tray) = tray {
+        tray.sync_incoming_controllers(&controllers);
+    }
+}
+
+/// 激活并前置已有主控制台窗口，恢复隐藏态；窗口已销毁时重新打开控制台。
 fn focus_or_reopen_console_window(
     desktop_runtime: Arc<DesktopRuntime>,
     registry: &Rc<RefCell<WindowRegistry>>,
@@ -331,13 +378,14 @@ fn focus_or_reopen_console_window(
     let _ = open_console_window(desktop_runtime, registry, quitting, tray_active, cx);
 }
 
-/// 在 GPUI 主线程处理窗口请求：同步还原/激活原生窗口，后台编辑失败仅提示原因而不重建控制台。
+/// 在 GPUI 主线程处理窗口请求，并将被控状态命令同步到控制台与系统托盘。
 fn handle_window_command(
     cmd: WindowCommand,
     desktop_runtime: Arc<DesktopRuntime>,
     registry: &Rc<RefCell<WindowRegistry>>,
     quitting: &Rc<Cell<bool>>,
     tray_active: bool,
+    tray: Option<&Rc<DesktopTray>>,
     single_instance_shutdown: Option<&SingleInstanceShutdownHandle>,
     cx: &mut App,
 ) {
@@ -528,10 +576,7 @@ fn handle_window_command(
             let _ = sync_system_cursor_visibility();
         }
         WindowCommand::SyncIncomingHostState => {
-            sync_incoming_host_banner(desktop_runtime, registry, cx);
-        }
-        WindowCommand::SetControlledBannerCollapsed { collapsed } => {
-            set_controlled_banner_collapsed(desktop_runtime, registry, collapsed, cx);
+            sync_incoming_host_state(&desktop_runtime, registry, tray, cx);
         }
         WindowCommand::OpenBeingControlledConsole => {
             activate_console_and_run(

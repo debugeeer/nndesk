@@ -1,9 +1,6 @@
 //! macOS 原生 `NSWindow` 窗口属性控制后端：
 //! - 通过 `RawWindowHandle::AppKit(ns_view)` -> `[ns_view window]` 获取精确 `NSWindow` 句柄，
-//!   实现原生窗口置顶（`NSFloatingWindowLevel`）、不透明度（`setAlphaValue:`）、紧凑小窗模式（保存/恢复 `NSRect`）、
-//!   主控台关窗隐藏至菜单栏（`orderOut:` / `makeKeyAndOrderFront:`）；
-//! - 为「本机被控中」悬浮胶囊窗设置 `NSWindowSharingReadOnly`（允许主控端看见浮条、消除隐形遮挡）+ 浮动置顶 + 跨工作区可见，
-//!   并在创建/重建时停靠主屏 `visibleFrame` 底部居中。
+//!   实现原生窗口置顶、不透明度、紧凑小窗模式与主控制台隐藏至菜单栏；
 //!
 //! @author kongweiguang
 
@@ -22,10 +19,6 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 /// `NSNormalWindowLevel` 与 `NSFloatingWindowLevel` 原生层级常量。
 const NS_NORMAL_WINDOW_LEVEL: isize = 0;
 const NS_FLOATING_WINDOW_LEVEL: isize = 3;
-/// `NSWindowSharingReadOnly`：允许 ScreenCaptureKit 与 CGWindowList 采集该窗口画面，让远端主控可见浮条避免隐形点击死区。
-const NS_WINDOW_SHARING_READ_ONLY: usize = 1;
-/// `NSWindowCollectionBehaviorCanJoinAllSpaces | Stationary | FullScreenAuxiliary`。
-const NS_COLLECTION_BEHAVIOR_OVERLAY: usize = (1 << 0) | (1 << 4) | (1 << 8);
 
 const MINI_WINDOW_WIDTH: f64 = 520.0;
 const MINI_WINDOW_HEIGHT: f64 = 340.0;
@@ -62,8 +55,6 @@ fn saved_mac_mini_rects() -> &'static Mutex<HashMap<WindowRectKey, NsRect>> {
 
 #[link(name = "objc")]
 unsafe extern "C" {
-    #[link_name = "objc_getClass"]
-    fn objc_get_class(name: *const c_char) -> *mut c_void;
     #[link_name = "sel_registerName"]
     fn sel_register_name(name: *const c_char) -> *mut c_void;
     #[link_name = "objc_msgSend"]
@@ -330,97 +321,6 @@ pub(crate) fn restore_console_window(window: &gpui_kit::Window) -> bool {
         let msg = mem::transmute::<*const (), MsgOrder>(objc_msg_send as *const ());
         let sel = sel_register_name(c"makeKeyAndOrderFront:".as_ptr());
         msg(ns_win, sel, ptr::null_mut());
-    }
-    true
-}
-
-/// 为 macOS「本机被控中」悬浮胶囊窗启用 `NSWindowSharingReadOnly`（允许主控端采集可见）+ 浮动置顶 + 跨全屏工作区可见。
-///
-/// 设计约束：该函数会在 1s 刷新中幂等调用，绝不修改窗口位置，以免覆盖用户本地拖动后的坐标。
-pub(crate) fn configure_controlled_banner(window: &gpui_kit::Window) -> bool {
-    let Some(ns_win) = resolve_ns_window_from_gpui(window) else {
-        return false;
-    };
-    // SAFETY: `ns_win` 为被控提示胶囊的 `NSWindow*`，设置共享可见性、浮动层级与跨空间集合行为。
-    unsafe {
-        type MsgUsize = unsafe extern "C" fn(*mut c_void, *mut c_void, usize);
-        type MsgIsize = unsafe extern "C" fn(*mut c_void, *mut c_void, isize);
-        let send_ptr = objc_msg_send as *const ();
-        let msg_usize = mem::transmute::<*const (), MsgUsize>(send_ptr);
-        let msg_isize = mem::transmute::<*const (), MsgIsize>(send_ptr);
-
-        let sel_sharing = sel_register_name(c"setSharingType:".as_ptr());
-        let sel_level = sel_register_name(c"setLevel:".as_ptr());
-        let sel_behavior = sel_register_name(c"setCollectionBehavior:".as_ptr());
-
-        msg_usize(ns_win, sel_sharing, NS_WINDOW_SHARING_READ_ONLY);
-        msg_isize(ns_win, sel_level, NS_FLOATING_WINDOW_LEVEL);
-        msg_usize(ns_win, sel_behavior, NS_COLLECTION_BEHAVIOR_OVERLAY);
-    }
-    true
-}
-
-/// 仅在创建或重建 macOS「本机被控中」悬浮胶囊窗时将其停靠至主屏 `visibleFrame` 底部居中（保留原窗口尺寸）。
-///
-/// 设计原因：避开顶部浏览器标签栏与底部 Dock/圆角；仅调整原点不改尺寸，复用 `query_ns_rect` 与
-/// `setFrame:display:animate:` 的 arm64/x86_64 ABI 约定，且任一原生句柄或几何异常均返回 `false` 供上层回退主控台。
-pub(crate) fn position_controlled_banner_initial(window: &gpui_kit::Window) -> bool {
-    let Some(ns_win) = resolve_ns_window_from_gpui(window) else {
-        return false;
-    };
-    // SAFETY: 仅在主线程经 AppKit 读取屏幕与窗口矩形并更新窗口原点，保持现有尺寸不变。
-    unsafe {
-        type Msg0Ptr = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
-        type MsgSetFrame = unsafe extern "C" fn(*mut c_void, *mut c_void, NsRect, u8, u8);
-
-        let send_ptr = objc_msg_send as *const ();
-        let msg_ptr = mem::transmute::<*const (), Msg0Ptr>(send_ptr);
-        let msg_set_frame = mem::transmute::<*const (), MsgSetFrame>(send_ptr);
-
-        let sel_screen = sel_register_name(c"screen".as_ptr());
-        let mut screen = msg_ptr(ns_win, sel_screen);
-        if screen.is_null() {
-            let ns_screen_class = objc_get_class(c"NSScreen".as_ptr());
-            if !ns_screen_class.is_null() {
-                let sel_main_screen = sel_register_name(c"mainScreen".as_ptr());
-                screen = msg_ptr(ns_screen_class, sel_main_screen);
-            }
-        }
-        if screen.is_null() {
-            return false;
-        }
-
-        let visible = query_ns_rect(screen, c"visibleFrame");
-        let current_frame = query_ns_rect(ns_win, c"frame");
-        if !visible.origin.x.is_finite()
-            || !visible.origin.y.is_finite()
-            || !visible.size.width.is_finite()
-            || !visible.size.height.is_finite()
-            || !current_frame.size.width.is_finite()
-            || !current_frame.size.height.is_finite()
-            || visible.size.width <= 0.0
-            || visible.size.height <= 0.0
-            || current_frame.size.width <= 0.0
-            || current_frame.size.height <= 0.0
-        {
-            return false;
-        }
-
-        let (x, y) = crate::win_window_ops::compute_mac_banner_bottom_center_origin(
-            visible.origin.x,
-            visible.origin.y,
-            visible.size.width,
-            visible.size.height,
-            current_frame.size.width,
-            current_frame.size.height,
-            crate::win_window_ops::MAC_BANNER_BOTTOM_MARGIN_PT,
-        );
-        let target_frame = NsRect {
-            origin: NsPoint { x, y },
-            size: current_frame.size,
-        };
-        let sel_set_frame = sel_register_name(c"setFrame:display:animate:".as_ptr());
-        msg_set_frame(ns_win, sel_set_frame, target_frame, 1, 0);
     }
     true
 }
