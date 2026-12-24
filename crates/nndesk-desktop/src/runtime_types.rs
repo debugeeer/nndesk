@@ -830,7 +830,7 @@ impl DesktopRuntime {
                 }
                 if rt.device_repo.save_device_details(&dev).await.is_ok() {
                     rt.bump_devices_data_version();
-                    let _ = rt.refresh_devices_cache_from_source().await;
+                    let _ = rt.load_devices_and_update_cache().await;
                     let _ = rt
                         .window_cmd_tx
                         .send(WindowCommand::RefreshConsoleSnapshots);
@@ -849,8 +849,12 @@ impl DesktopRuntime {
         self.devices_data_version.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// 从账号范围或本地来源重读可操作设备，并在提交前同时核对账号范围、代次与数据修订号。
-    pub(crate) async fn refresh_devices_cache_from_source(&self) -> Result<Vec<Device>, String> {
+    /// 从账号范围或本地来源重读可操作设备，并在提交前同时核对账号范围、代次与数据修订号；
+    /// 是否通知主控制台由调用方显式选择，避免纯只读查询产生窗口命令副作用。
+    async fn refresh_devices_cache_from_source_inner(
+        &self,
+        notify_console: bool,
+    ) -> Result<Vec<Device>, String> {
         let (expected_scope, expected_gen) = self.account_sync.current_scope_and_generation();
         let read_version = self.devices_data_version.load(Ordering::SeqCst);
         let fresh = self.account_sync.load_actionable_devices().await?;
@@ -861,14 +865,27 @@ impl DesktopRuntime {
             read_version,
             filtered.clone(),
         ) {
-            let _ = self
-                .window_cmd_tx
-                .send(WindowCommand::RefreshConsoleSnapshots);
+            if notify_console {
+                let _ = self
+                    .window_cmd_tx
+                    .send(WindowCommand::RefreshConsoleSnapshots);
+            }
             Ok(filtered)
         } else {
             // 查询期间账号已切换、登出或权威设备数据已变更：丢弃过期结果，返回当前缓存。
             Ok(self.cached_devices())
         }
+    }
+
+    /// 设备变更或同步后的刷新保留原语义：缓存替换成功时通知主控制台重建快照。
+    pub(crate) async fn refresh_devices_cache_from_source(&self) -> Result<Vec<Device>, String> {
+        self.refresh_devices_cache_from_source_inner(true).await
+    }
+
+    /// 纯只读查询只刷新当前作用域缓存，不发送窗口命令；
+    /// 与变更刷新共享过期结果校验，避免读取设备列表反而打断后续 UI 命令顺序。
+    pub(crate) async fn load_devices_and_update_cache(&self) -> Result<Vec<Device>, String> {
+        self.refresh_devices_cache_from_source_inner(false).await
     }
 
     /// 仅在账号范围、会话代次与设备数据修订号仍等于期望值时原子替换设备缓存；

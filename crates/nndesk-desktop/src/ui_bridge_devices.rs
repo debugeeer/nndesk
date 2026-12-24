@@ -52,7 +52,8 @@ async fn resolve_device_for_action(
 }
 
 impl DesktopUiBridge {
-    /// 读取设备列表（自动剔除本机自身节点）：GPUI 主线程 0ms 返回缓存并触发后台刷新，非 GUI 线程走有界查询。
+    /// 读取设备列表（自动剔除本机自身节点）：GPUI 主线程 0ms 返回缓存并触发后台刷新，
+    /// 非 GUI 线程走有界静默查询，只更新作用域缓存而不投递 UI 窗口命令，避免污染调用方的命令顺序。
     pub(super) fn devices_impl(&self) -> Vec<Device> {
         if is_real_gui_thread() {
             self.runtime.trigger_background_devices_refresh();
@@ -62,7 +63,7 @@ impl DesktopUiBridge {
         if let Ok(fresh) = await_off_gui(
             &self.runtime.runtime_handle,
             Duration::from_secs(5),
-            async move { rt.refresh_devices_cache_from_source().await },
+            async move { rt.load_devices_and_update_cache().await },
         ) {
             return fresh;
         }
