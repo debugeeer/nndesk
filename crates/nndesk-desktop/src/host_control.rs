@@ -94,6 +94,8 @@ pub(crate) struct ControlRxArgs {
     pub cfg_for_ctrl: Arc<Mutex<EncoderConfig>>,
     pub active_codec: Arc<Mutex<VideoCodecKind>>,
     pub active_hw_encode: Arc<AtomicBool>,
+    /// 当前主屏运行器启动/重建时实际获得的门控硬编准入值（用于区分“启动期无硬编”与“已尝试硬编”）。
+    pub active_runner_hw_allowed: Arc<AtomicBool>,
     pub capture_backend: &'static str,
     pub audio_enabled: Arc<AtomicBool>,
     pub selected_output_device: Arc<Mutex<Option<String>>>,
@@ -146,6 +148,8 @@ pub(crate) struct ControlRxContext {
     pub cfg_for_ctrl: Arc<Mutex<EncoderConfig>>,
     pub active_codec: Arc<Mutex<VideoCodecKind>>,
     pub active_hw_encode: Arc<AtomicBool>,
+    /// 当前主屏运行器启动/重建时实际获得的门控硬编准入值，仅在替代运行器成功挂载后更新。
+    pub(crate) active_runner_hw_allowed: Arc<AtomicBool>,
     pub capture_backend: &'static str,
     pub prefer_hardware_codec: Arc<AtomicBool>,
     pub saved_hw_format: Mutex<Option<(VideoCodecKind, ChromaSubsampling, ColorDepth)>>,
@@ -215,6 +219,7 @@ impl From<ControlRxArgs> for ControlRxContext {
             cfg_for_ctrl: args.cfg_for_ctrl,
             active_codec: args.active_codec,
             active_hw_encode: args.active_hw_encode,
+            active_runner_hw_allowed: args.active_runner_hw_allowed,
             capture_backend: args.capture_backend,
             prefer_hardware_codec: Arc::new(AtomicBool::new(prefer_hw)),
             saved_hw_format: Mutex::new(None),
@@ -433,11 +438,11 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                     .orchestrator
                     .handle_profile_update_control(ctx.session_id, profile)
                     .map(|tx| media_profile_transaction = Some(tx)),
-                // 开启硬编先仅做无副作用授权检查，待 `spawn_hardware_codec_toggle_op` 在 `runner_op_lock`
-                // 内完成实时能力复核后再提交应用层会话状态，彻底消除拒绝路径与 TOCTOU 状态分叉。
-                ControlMessage::SetHardwareCodec { enabled: true } => ctx
+                // 开启与关闭硬编统一先做无副作用授权检查，待 `spawn_hardware_codec_toggle_op` 在 `runner_op_lock`
+                // 内完成能力校验与运行器重建后按会话代次提交偏好，避免失败或 TOCTOU 丢失 `effective_fallback` / `negotiated`。
+                ControlMessage::SetHardwareCodec { enabled } => ctx
                     .orchestrator
-                    .authorize_hardware_codec_change(ctx.session_id),
+                    .authorize_hardware_codec_change(ctx.session_id, *enabled),
                 _ => {
                     let mut inj = ctx
                         .injector_for_ctrl

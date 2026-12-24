@@ -195,6 +195,7 @@ pub(super) fn spawn_hardware_codec_toggle_op(ctx: Arc<ControlRxContext>, enabled
             .active_sessions()
             .into_iter()
             .find(|r| r.session_id == ctx.session_id);
+        let expected_generation = record_opt.as_ref().map(|r| r.session_generation);
         let display_id = record_opt.as_ref().map_or(0, |r| r.active_display_id);
         let mut desired_profile = record_opt
             .map(|r| r.current_profile)
@@ -257,10 +258,9 @@ pub(super) fn spawn_hardware_codec_toggle_op(ctx: Arc<ControlRxContext>, enabled
         next_neg.audio_enabled = audio_on;
         next_neg.true_opus_enabled = audio_on;
         let target_codec = next_neg.selected_codec;
-        let _ = ctx
-            .orchestrator
-            .set_session_hardware_codec(ctx.session_id, enabled);
 
+        // 重建完成前绝不提前修改权威 `prefer_hardware_codec` / `effective_fallback` / `negotiated`，
+        // 确保失败路径零污染，成功路径按代次安全落盘偏好且保留既有回退约束。
         match rebuild_desktop_media_runner(
             &ctx,
             target_codec,
@@ -272,6 +272,21 @@ pub(super) fn spawn_hardware_codec_toggle_op(ctx: Arc<ControlRxContext>, enabled
         .await
         {
             Ok(effective_neg) => {
+                let committed_pref = expected_generation.is_some_and(|generation| {
+                    ctx.orchestrator.set_session_hardware_codec_if_generation(
+                        ctx.session_id,
+                        generation,
+                        enabled,
+                    )
+                });
+                if !committed_pref {
+                    warn!(
+                        session_id = %ctx.session_id,
+                        expected_generation,
+                        "硬软编码切换提交偏好时会话已退出或代次已变化，跳过过期状态覆写与回执"
+                    );
+                    return;
+                }
                 let effective_cfg = ctx
                     .cfg_for_ctrl
                     .lock()
@@ -314,9 +329,6 @@ pub(super) fn spawn_hardware_codec_toggle_op(ctx: Arc<ControlRxContext>, enabled
                 *ctx.saved_hw_format
                     .lock()
                     .unwrap_or_else(|p| p.into_inner()) = prev_saved_hw;
-                let _ = ctx
-                    .orchestrator
-                    .set_session_hardware_codec(ctx.session_id, prev_prefer_hw);
                 send_system_control_ack(
                     &ctx.peer_ctrl,
                     &ctx.webrtc_slot,
@@ -479,7 +491,16 @@ pub(super) fn spawn_hot_profile_update_op(
             (prev_codec, prev_chroma, prev_depth, next_cfg, next_abr)
         };
 
-        if clamped.selected_codec != prev_codec {
+        let prev_runner_hw_allowed = ctx.active_runner_hw_allowed.load(Ordering::Acquire);
+        // `commit_effective_stream` 在正常无硬编软启动时也会写入 `reasons: []` 的约束记录；
+        // 仅当 `reasons` 非空时才视为发生过真实硬编/格式回退，避免误锁死重测后的同编码 `UpdateProfile` 恢复。
+        let has_effective_fallback = ctx
+            .orchestrator
+            .session_effective_fallback(ctx.session_id)
+            .flatten()
+            .is_some_and(|constraint| !constraint.reasons.is_empty());
+        let hw_recovery_needed = prefer_hw && !prev_runner_hw_allowed && !has_effective_fallback;
+        if clamped.selected_codec != prev_codec || hw_recovery_needed {
             match rebuild_desktop_media_runner(
                 &ctx,
                 clamped.selected_codec,
@@ -794,6 +815,8 @@ async fn rebuild_desktop_media_runner_with_request(
     *ctx.cfg_for_ctrl.lock().unwrap_or_else(|p| p.into_inner()) = committed_cfg;
     ctx.active_hw_encode
         .store(effective.hw_accelerated, Ordering::Release);
+    ctx.active_runner_hw_allowed
+        .store(prefer_hw, Ordering::Release);
     started.runner.request_idr();
     let old_runner = ctx
         .runner_for_ctrl

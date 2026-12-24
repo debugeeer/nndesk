@@ -265,6 +265,8 @@ pub async fn spawn_session_pumps(
     };
 
     let active_hw_encode = Arc::new(AtomicBool::new(initial_hw_encode));
+    // 记录启动时刻门控后的主屏硬编准入值，确保重测恢复后同编码 `UpdateProfile` 可识别需要重建恢复。
+    let active_runner_hw_allowed = Arc::new(AtomicBool::new(deps.prefer_hardware_encoder));
     // 音视频会话或对端握手中已发送 PeerCapabilitiesExt 的 v3 轻量池立即回发扩展能力；纯单发 RPC 保持静默按需回包。
     let push_initial_ext = interactive
         || deps
@@ -415,6 +417,7 @@ pub async fn spawn_session_pumps(
         cfg_for_ctrl: Arc::clone(&active_enc_cfg),
         active_codec,
         active_hw_encode: Arc::clone(&active_hw_encode),
+        active_runner_hw_allowed: Arc::clone(&active_runner_hw_allowed),
         capture_backend,
         audio_enabled: Arc::clone(&audio_enabled),
         selected_output_device: Arc::clone(&selected_output_device),

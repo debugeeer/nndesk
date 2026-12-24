@@ -223,7 +223,7 @@ pub(crate) fn spawn_hardware_codec_toggle_op(ctx: Arc<ControlContext>, enabled: 
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let (prev_saved_hw, display_id, desired_profile) = {
+        let (prev_saved_hw, expected_generation, display_id, desired_profile) = {
             let mut saved_guard = st.saved_hw_format.lock().unwrap_or_else(|p| p.into_inner());
             let prev_saved = *saved_guard;
             let record_opt = ctx
@@ -231,6 +231,7 @@ pub(crate) fn spawn_hardware_codec_toggle_op(ctx: Arc<ControlContext>, enabled: 
                 .active_sessions()
                 .into_iter()
                 .find(|r| r.session_id == ctx.session_id);
+            let expected_gen = record_opt.as_ref().map(|r| r.session_generation);
             let disp_id = record_opt.as_ref().map_or(0, |r| r.active_display_id);
             let mut profile = record_opt
                 .map(|r| r.current_profile)
@@ -257,7 +258,7 @@ pub(crate) fn spawn_hardware_codec_toggle_op(ctx: Arc<ControlContext>, enabled: 
                 profile.chroma = ch;
                 profile.color_depth = d;
             }
-            (prev_saved, disp_id, profile)
+            (prev_saved, expected_gen, disp_id, profile)
         };
 
         let host_caps = ctx.orchestrator.host_capabilities();
@@ -285,10 +286,9 @@ pub(crate) fn spawn_hardware_codec_toggle_op(ctx: Arc<ControlContext>, enabled: 
         next_neg.audio_enabled = audio_on;
         next_neg.true_opus_enabled = audio_on;
         let target_codec = next_neg.selected_codec;
-        let _ = ctx
-            .orchestrator
-            .set_session_hardware_codec(ctx.session_id, enabled);
 
+        // 重建完成前绝不提前修改权威 `prefer_hardware_codec` / `effective_fallback` / `negotiated`，
+        // 确保失败路径零污染，成功路径按代次安全落盘偏好且保留既有回退约束。
         match rebuild_media_runner(
             &ctx,
             target_codec,
@@ -300,6 +300,21 @@ pub(crate) fn spawn_hardware_codec_toggle_op(ctx: Arc<ControlContext>, enabled: 
         .await
         {
             Ok(effective_neg) => {
+                let committed_pref = expected_generation.is_some_and(|generation| {
+                    ctx.orchestrator.set_session_hardware_codec_if_generation(
+                        ctx.session_id,
+                        generation,
+                        enabled,
+                    )
+                });
+                if !committed_pref {
+                    warn!(
+                        session_id = %ctx.session_id,
+                        expected_generation,
+                        "无头宿主硬软编码切换提交偏好时会话已退出或代次已变化，跳过过期状态覆写与回执"
+                    );
+                    return;
+                }
                 let effective_codec = effective_neg.selected_codec;
                 let effective_cfg = ctx
                     .active_enc_cfg
@@ -345,9 +360,6 @@ pub(crate) fn spawn_hardware_codec_toggle_op(ctx: Arc<ControlContext>, enabled: 
                     .saved_hw_format
                     .lock()
                     .unwrap_or_else(|p| p.into_inner()) = prev_saved_hw;
-                let _ = ctx
-                    .orchestrator
-                    .set_session_hardware_codec(ctx.session_id, prev_prefer_hw);
                 send_system_control_ack(
                     &ctx.peer,
                     &ctx.webrtc_slot,

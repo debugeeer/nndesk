@@ -403,11 +403,11 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                     .orchestrator
                     .handle_profile_update_control(ctx.session_id, profile)
                     .map(|tx| media_profile_transaction = Some(tx)),
-                // 开启硬编先仅做无副作用授权检查，待 `spawn_hardware_codec_toggle_op` 在 `runner_op_lock`
-                // 内完成实时能力复核后再提交应用层会话状态，彻底消除拒绝路径与 TOCTOU 状态分叉。
-                ControlMessage::SetHardwareCodec { enabled: true } => ctx
+                // 开启与关闭硬编统一先做无副作用授权检查，待 `spawn_hardware_codec_toggle_op` 在 `runner_op_lock`
+                // 内完成能力校验与运行器重建后按会话代次提交偏好，避免失败或 TOCTOU 丢失 `effective_fallback` / `negotiated`。
+                ControlMessage::SetHardwareCodec { enabled } => ctx
                     .orchestrator
-                    .authorize_hardware_codec_change(ctx.session_id),
+                    .authorize_hardware_codec_change(ctx.session_id, *enabled),
                 _ => {
                     let mut inj = ctx.injector.lock().unwrap_or_else(|p| p.into_inner());
                     ctx.orchestrator

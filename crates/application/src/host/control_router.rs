@@ -268,10 +268,14 @@ impl HostSessionOrchestrator {
 
     /// 预检指定会话是否允许执行 `SetHardwareCodec` 控制操作而不修改任何会话状态。
     ///
-    /// 设计原因：桌面与无头宿主必须在持有 `runner_op_lock` 完成实时硬编能力校验后才提交
-    /// `prefer_hardware_codec`、`effective_fallback` 与协商结果；先执行无副作用授权检查
-    /// 可避免 `SetHardwareCodec(true)` 被拒时（含 TOCTOU 窗口）提前污染权威会话状态。
-    pub fn authorize_hardware_codec_change(&self, session_id: SessionId) -> Result<(), AppError> {
+    /// 设计原因：桌面与无头宿主必须在持有 `runner_op_lock` 完成实时硬编能力校验与运行器重建后，
+    /// 再按会话代次提交 `prefer_hardware_codec`；开启与关闭统一先走无副作用授权检查，
+    /// 可避免拒绝路径、重建失败与 TOCTOU 窗口提前污染权威会话状态或丢失既有 `effective_fallback`。
+    pub fn authorize_hardware_codec_change(
+        &self,
+        session_id: SessionId,
+        enabled: bool,
+    ) -> Result<(), AppError> {
         let guard = self.state.lock().expect("host state mutex poisoned");
         let entry = guard
             .sessions
@@ -280,7 +284,7 @@ impl HostSessionOrchestrator {
         if !entry
             .record
             .connection_purpose
-            .allows_host_control(&ControlMessage::SetHardwareCodec { enabled: true })
+            .allows_host_control(&ControlMessage::SetHardwareCodec { enabled })
         {
             return Err(AppError::PermissionDenied(
                 "该连接用途不允许此控制消息".into(),

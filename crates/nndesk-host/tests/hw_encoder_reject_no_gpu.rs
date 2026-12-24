@@ -3,15 +3,21 @@
 //! @author kongweiguang
 
 use std::{
-    sync::{Arc, LazyLock, atomic::AtomicU32},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use nndesk_application::{
-    AuthMethod, CodecCapabilities, ControlMessage, ReliableInputEvent, ShutdownDeadline,
+    AppError, AuthMethod, CodecCapabilities, ControlMessage, ReliableInputEvent, ShutdownDeadline,
     ViewerConnectRequest, ViewerSessionOrchestrator,
-    ports::media::{
-        CaptureOutcome, CapturedFrame, DisplayInfo, InputInjector, PixelFormat, ScreenCapturer,
+    ports::{
+        media::{
+            CaptureOutcome, CapturedFrame, DisplayInfo, InputInjector, PixelFormat, ScreenCapturer,
+        },
+        transport::PeerTransport,
     },
 };
 use nndesk_domain::{AccessMode, StreamProfile, VideoCodecKind};
@@ -22,7 +28,8 @@ use nndesk_host::{
 };
 use nndesk_infrastructure::{DataDirLayout, MemoryMasterKeyProvider};
 use nndesk_media::{
-    HardwareCodecGuardState, clear_hardware_codec_probe_unavailable, hardware_codec_block_reason,
+    EncoderBackendChoice, EncoderFactory, EncoderSelectionOverride, HardwareCodecGuardState,
+    clear_hardware_codec_probe_unavailable, hardware_codec_block_reason,
     platform_supports_hardware_codecs, set_guard_state_snapshot,
     set_hardware_codec_disabled_by_cli, set_hardware_codec_driver_fault,
     set_hardware_codec_user_enabled, software_only_codec_probe_report,
@@ -354,6 +361,273 @@ async fn headless_host_rejects_enable_hw_codec_without_gpu_encoder() {
         !host.prefer_hardware_encoder(),
         "拒绝后不得篡改宿主机硬编偏好状态"
     );
+
+    let sd = ShutdownDeadline::from_timeout(Duration::from_secs(3));
+    let _ = viewer_orch.disconnect("done", sd).await;
+    let _ = host.shutdown(sd).await;
+    let _ = viewer_ep.shutdown(sd.as_instant()).await;
+}
+
+/// 在超时窗口内等待无头主控端收到 `SystemControlAck::HardwareCodec` 回执。
+async fn wait_for_hw_codec_ack(transport: &dyn PeerTransport) -> (bool, Option<String>) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(Ok(Some(ControlMessage::SystemControlAck {
+            action: SystemControlKind::HardwareCodec,
+            accepted,
+            detail,
+        }))) = tokio::time::timeout(Duration::from_millis(200), transport.recv_control()).await
+        {
+            return (accepted, detail);
+        }
+    }
+    panic!("等待无头宿主 HardwareCodec 回执超时");
+}
+
+/// 验证无头端 `SetHardwareCodec` 在持有非空 `effective_fallback` 时遭遇重建失败会完整回滚：
+/// 权威 `prefer_hardware_codec`、`effective_fallback` 与 `negotiated` 三者零变化，
+/// 且支持平台上按代次成功提交偏好后仍保留既有非空 `effective_fallback`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headless_host_hardware_codec_toggle_failure_preserves_orchestrator_state() {
+    let _lock = HOST_HW_REJECT_LOCK.lock().await;
+    let _reset = GuardResetOnDrop;
+    set_hardware_codec_driver_fault(None);
+    set_hardware_codec_disabled_by_cli(false);
+    set_hardware_codec_user_enabled(true);
+    clear_hardware_codec_probe_unavailable();
+    set_guard_state_snapshot(HardwareCodecGuardState::Active {
+        hw_encoder: true,
+        hw_decoder: true,
+    });
+
+    let fail_all = Arc::new(AtomicBool::new(false));
+    let fail_all_ctor = Arc::clone(&fail_all);
+    let encoder_override: EncoderSelectionOverride = Arc::new(move |candidate| {
+        if fail_all_ctor.load(Ordering::SeqCst) {
+            return Err(AppError::Media(
+                "injected headless rebuild failure".to_owned(),
+            ));
+        }
+        match candidate.backend {
+            EncoderBackendChoice::Hardware => Err(AppError::Media(
+                "simulated headless hw init failure".to_owned(),
+            )),
+            EncoderBackendChoice::OpenH264Software => {
+                EncoderFactory::create_software_h264(candidate.config.clone())
+            }
+        }
+    });
+
+    let dir = TempDir::new().expect("temp");
+    let layout = DataDirLayout::from_root(dir.path()).expect("layout");
+    let seq = Arc::new(AtomicU32::new(0));
+    let seq_cap = Arc::clone(&seq);
+    let capturer_factory: CapturerFactoryFn = Arc::new(move |_, _| {
+        Ok(Box::new(SyntheticCapturer {
+            seq: Arc::clone(&seq_cap),
+        }))
+    });
+    let injector_factory: InjectorFactoryFn = Arc::new(|_| Ok(Box::new(DummyInjector)));
+
+    let mut cfg = HeadlessHostConfig::production(layout, true);
+    cfg.master_key_provider = Some(Arc::new(MemoryMasterKeyProvider::new()));
+    cfg.displays_override = Some(vec![DisplayInfo {
+        id: 0,
+        name: "Host-0".to_owned(),
+        model_name: None,
+        width: 320,
+        height: 240,
+        refresh_hz: 60,
+        x: 0,
+        y: 0,
+        is_primary: true,
+        is_virtual: false,
+        scale_percent: 100,
+        dpi_scale_percent: 100,
+    }]);
+    cfg.prefer_hardware_encoder = true;
+    cfg.prefer_vram_zero_copy = false;
+    cfg.enable_audio_capture = false;
+    cfg.capturer_factory = Some(capturer_factory);
+    cfg.injector_factory = Some(injector_factory);
+    cfg.encoder_override = Some(encoder_override);
+
+    let host = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), cfg)
+        .await
+        .expect("start host");
+    let pin = host.initial_pin().to_owned();
+    let host_addr = host.endpoint().local_peer_address().expect("host addr");
+    let viewer_ep = Arc::new(
+        IrohTransportEndpoint::bind(EndpointConfig::loopback())
+            .await
+            .expect("viewer ep"),
+    );
+    let viewer_orch = ViewerSessionOrchestrator::new(
+        Arc::clone(&viewer_ep) as Arc<dyn TransportEndpoint>,
+        host_addr.endpoint_id.clone(),
+        None,
+        AccessMode::FullControl,
+        StreamProfile::balanced(),
+    )
+    .expect("viewer orch");
+    let h264_caps = CodecCapabilities {
+        supported_codecs: vec![VideoCodecKind::H264],
+        max_width: 1920,
+        max_height: 1080,
+        max_fps: 60,
+        ..CodecCapabilities::default()
+    };
+    viewer_orch
+        .connect(
+            ViewerConnectRequest {
+                target: host_addr,
+                device_id: None,
+                access_mode: AccessMode::FullControl,
+                profile: StreamProfile::balanced(),
+                auth_method: AuthMethod::TemporaryPin,
+                credential: pin.into_bytes(),
+                capabilities: h264_caps,
+                client_name: "issue55-host-rollback-viewer".to_owned(),
+                client_os: nndesk_domain::DeviceOs::Linux,
+            },
+            ShutdownDeadline::from_timeout(Duration::from_secs(8)),
+        )
+        .await
+        .expect("connect");
+
+    let sid = host
+        .orchestrator()
+        .active_sessions()
+        .into_iter()
+        .next()
+        .expect("active headless session")
+        .session_id;
+    let settle_deadline = Instant::now() + Duration::from_secs(5);
+    while !matches!(
+        host.orchestrator().session_effective_fallback(sid),
+        Some(Some(_))
+    ) {
+        assert!(
+            Instant::now() < settle_deadline,
+            "等待无头宿主启动期提交初始 effective_fallback 超时"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let session_gen = host
+        .orchestrator()
+        .active_sessions()
+        .into_iter()
+        .find(|r| r.session_id == sid)
+        .expect("session record")
+        .session_generation;
+
+    // 若运行环境无硬编导致启动期 reasons 为空，显式提交非空回退约束以杜绝空洞断言。
+    if !matches!(
+        host.orchestrator().session_effective_fallback(sid),
+        Some(Some(ref c)) if !c.reasons.is_empty()
+    ) {
+        let mut neg = host
+            .orchestrator()
+            .active_sessions()
+            .into_iter()
+            .find(|r| r.session_id == sid)
+            .expect("session for fallback")
+            .negotiated;
+        neg.adjustment_reasons
+            .push("硬件编码暂不可用，已自动切换至 H.264 软件编码。".to_owned());
+        host.orchestrator()
+            .commit_effective_stream(sid, session_gen, neg)
+            .expect("commit deterministic non-empty fallback");
+    }
+
+    let before_pref = host.orchestrator().session_prefers_hardware_codec(sid);
+    let before_fallback = host.orchestrator().session_effective_fallback(sid);
+    let before_neg = host
+        .orchestrator()
+        .active_sessions()
+        .into_iter()
+        .find(|r| r.session_id == sid)
+        .expect("session before fail-off")
+        .negotiated;
+    assert!(
+        matches!(before_fallback, Some(Some(ref c)) if !c.reasons.is_empty()),
+        "无头回滚测试必须持有非空 effective_fallback"
+    );
+
+    let transport = viewer_orch.active_transport().expect("transport");
+    fail_all.store(true, Ordering::SeqCst);
+    transport
+        .send_control(&ControlMessage::SetHardwareCodec { enabled: false })
+        .await
+        .expect("send failing SetHardwareCodec(false)");
+    let (accepted, _) = wait_for_hw_codec_ack(transport.as_ref()).await;
+    assert!(!accepted);
+    assert_eq!(
+        host.orchestrator().session_prefers_hardware_codec(sid),
+        before_pref
+    );
+    assert_eq!(
+        host.orchestrator().session_effective_fallback(sid),
+        before_fallback
+    );
+    let after_off_fail_neg = host
+        .orchestrator()
+        .active_sessions()
+        .into_iter()
+        .find(|r| r.session_id == sid)
+        .expect("session after fail-off")
+        .negotiated;
+    assert_eq!(after_off_fail_neg, before_neg);
+
+    if platform_supports_hardware_codecs() {
+        fail_all.store(false, Ordering::SeqCst);
+        transport
+            .send_control(&ControlMessage::SetHardwareCodec { enabled: false })
+            .await
+            .expect("send succeeding SetHardwareCodec(false)");
+        let (ok_off, _) = wait_for_hw_codec_ack(transport.as_ref()).await;
+        assert!(ok_off);
+        assert_eq!(
+            host.orchestrator().session_prefers_hardware_codec(sid),
+            Some(false)
+        );
+        assert_eq!(
+            host.orchestrator().session_effective_fallback(sid),
+            before_fallback,
+            "无头宿主按代次提交偏好不得清空既有 effective_fallback"
+        );
+
+        let before_on_neg = host
+            .orchestrator()
+            .active_sessions()
+            .into_iter()
+            .find(|r| r.session_id == sid)
+            .expect("session before fail-on")
+            .negotiated;
+        fail_all.store(true, Ordering::SeqCst);
+        transport
+            .send_control(&ControlMessage::SetHardwareCodec { enabled: true })
+            .await
+            .expect("send failing SetHardwareCodec(true)");
+        let (ok_on, _) = wait_for_hw_codec_ack(transport.as_ref()).await;
+        assert!(!ok_on);
+        assert_eq!(
+            host.orchestrator().session_prefers_hardware_codec(sid),
+            Some(false)
+        );
+        assert_eq!(
+            host.orchestrator().session_effective_fallback(sid),
+            before_fallback
+        );
+        let after_on_fail_neg = host
+            .orchestrator()
+            .active_sessions()
+            .into_iter()
+            .find(|r| r.session_id == sid)
+            .expect("session after fail-on")
+            .negotiated;
+        assert_eq!(after_on_fail_neg, before_on_neg);
+    }
 
     let sd = ShutdownDeadline::from_timeout(Duration::from_secs(3));
     let _ = viewer_orch.disconnect("done", sd).await;

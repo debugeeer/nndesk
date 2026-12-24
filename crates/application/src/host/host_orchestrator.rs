@@ -1030,6 +1030,27 @@ impl HostSessionOrchestrator {
         Some(entry.record.negotiated.clone())
     }
 
+    /// 仅当会话存在且代次匹配时更新硬/软编解码偏好，绝不清空已提交的 `effective_fallback` 或覆写 `negotiated`。
+    ///
+    /// 设计原因：`SetHardwareCodec` 在运行器重建提交成功后才回写权威偏好，
+    /// 既避免切换失败丢失既有回退约束，也防止跨重连代次误写新会话。
+    pub fn set_session_hardware_codec_if_generation(
+        &self,
+        session_id: SessionId,
+        expected_generation: u64,
+        enabled: bool,
+    ) -> bool {
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        let Some(entry) = guard.sessions.get_mut(&session_id) else {
+            return false;
+        };
+        if entry.record.session_generation != expected_generation {
+            return false;
+        }
+        entry.prefer_hardware_codec = enabled;
+        true
+    }
+
     /// 兼容旧 unfenced 调用；候选 pending 时只更新运行协商，不提升 profile、不更新已提交 fallback、不清rollback快照。
     pub fn commit_effective_stream(
         &self,
