@@ -114,6 +114,21 @@ fn devices_response_json(devices: &[(&str, &str)]) -> String {
     format!(r#"{{"devices":[{items}],"controller_endpoint_ids":[]}}"#)
 }
 
+/// 注册成功后把本机 Host upsert 进 mock 清单，保留原有远端设备与控制器字段。
+fn upsert_registered_host_json(devices_json: &mut String, endpoint_id: &str) {
+    let mut response: serde_json::Value =
+        serde_json::from_str(devices_json).expect("parse mock devices response");
+    let devices = response["devices"]
+        .as_array_mut()
+        .expect("mock devices array");
+    devices.retain(|item| item["endpoint_id"].as_str() != Some(endpoint_id));
+    let host: serde_json::Value =
+        serde_json::from_str(&device_view_json(endpoint_id, "Desktop-Test"))
+            .expect("parse registered host");
+    devices.push(host);
+    *devices_json = response.to_string();
+}
+
 /// 生成登录成功响应 JSON。
 fn login_response_json(token: &str, username: &str) -> String {
     format!(
@@ -409,6 +424,7 @@ async fn stale_restore_unauthorized_cannot_wipe_newer_logged_in_session() {
     let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind B");
     let url_b = format!("http://{}", listener_b.local_addr().expect("addr B"));
     let registering_endpoint = mgr.registering_endpoint_id_for_test().as_str().to_string();
+    let mut devices_json = devices_response_json(&[]);
     let srv_b = tokio::spawn(async move {
         for _ in 0..5 {
             let (mut stream, _) = listener_b.accept().await.expect("accept B");
@@ -428,6 +444,7 @@ async fn stale_restore_unauthorized_cannot_wipe_newer_logged_in_session() {
                 )
                 .await;
             } else if line.starts_with("POST /api/v1/devices") {
+                upsert_registered_host_json(&mut devices_json, &registering_endpoint);
                 write_json(
                     &mut stream,
                     "200 OK",
@@ -435,12 +452,7 @@ async fn stale_restore_unauthorized_cannot_wipe_newer_logged_in_session() {
                 )
                 .await;
             } else if line.starts_with("GET /api/v1/devices") {
-                write_json(
-                    &mut stream,
-                    "200 OK",
-                    r#"{"devices":[],"controller_endpoint_ids":[]}"#,
-                )
-                .await;
+                write_json(&mut stream, "200 OK", &devices_json).await;
             } else {
                 write_json(&mut stream, "404 Not Found", "{}").await;
             }
@@ -498,7 +510,7 @@ async fn stale_successful_cloud_response_cannot_leak_previous_account_trust() {
     let (stale_list_entered_tx, stale_list_entered_rx) = oneshot::channel::<()>();
     let release_stale = Arc::new(Notify::new());
     let release_stale_srv = Arc::clone(&release_stale);
-    let a_devices_srv = a_devices.clone();
+    let mut a_devices_srv = a_devices.clone();
     let registering_endpoint_a = mgr.registering_endpoint_id_for_test().as_str().to_string();
     let srv_a = tokio::spawn(async move {
         let mut stale_list_entered_tx = Some(stale_list_entered_tx);
@@ -522,6 +534,7 @@ async fn stale_successful_cloud_response_cannot_leak_previous_account_trust() {
                 )
                 .await;
             } else if line.starts_with("POST /api/v1/devices") {
+                upsert_registered_host_json(&mut a_devices_srv, &registering_endpoint_a);
                 write_json(
                     &mut stream,
                     "200 OK",
@@ -568,7 +581,7 @@ async fn stale_successful_cloud_response_cannot_leak_previous_account_trust() {
     // 服务器 B：bob 登录并返回自己的设备列表。
     let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind B");
     let url_b = format!("http://{}", listener_b.local_addr().expect("addr B"));
-    let b_devices_srv = b_devices.clone();
+    let mut b_devices_srv = b_devices.clone();
     let registering_endpoint_b = mgr.registering_endpoint_id_for_test().as_str().to_string();
     let srv_b = tokio::spawn(async move {
         for _ in 0..5 {
@@ -589,6 +602,7 @@ async fn stale_successful_cloud_response_cannot_leak_previous_account_trust() {
                 )
                 .await;
             } else if line.starts_with("POST /api/v1/devices") {
+                upsert_registered_host_json(&mut b_devices_srv, &registering_endpoint_b);
                 write_json(
                     &mut stream,
                     "200 OK",
@@ -680,7 +694,7 @@ async fn logout_surfaces_vault_delete_failure_after_revoking_memory_trust() {
     let dir = tempdir().expect("tempdir");
     let (mgr, orchestrator) = build_account_manager_with_orchestrator(dir.path()).await;
     let endpoint_a = "cccc3333cccc3333";
-    let a_devices = devices_response_json(&[(endpoint_a, "Alice Workstation")]);
+    let mut a_devices = devices_response_json(&[(endpoint_a, "Alice Workstation")]);
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -709,6 +723,7 @@ async fn logout_surfaces_vault_delete_failure_after_revoking_memory_trust() {
                 )
                 .await;
             } else if line.starts_with("POST /api/v1/devices") {
+                upsert_registered_host_json(&mut a_devices, &registering_endpoint);
                 write_json(
                     &mut stream,
                     "200 OK",

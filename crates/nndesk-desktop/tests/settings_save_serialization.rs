@@ -29,6 +29,13 @@ use tempfile::TempDir;
 /// 串行化同二进制内所有依赖进程全局 `GUI_THREAD_ID` 的测试，消除并发线程登记竞态。
 static GUI_THREAD_LOCK: Mutex<()> = Mutex::new(());
 
+/// 将注册成功的设备按 endpoint_id upsert 进 mock 清单，避免重复记录并保留其他设备。
+fn upsert_mock_device(devices: &mut Vec<serde_json::Value>, view: serde_json::Value) {
+    let endpoint_id = view["endpoint_id"].as_str().unwrap_or_default().to_string();
+    devices.retain(|item| item["endpoint_id"].as_str() != Some(endpoint_id.as_str()));
+    devices.push(view);
+}
+
 /// `GUI_THREAD_ID` 作用域守卫：加锁进入测试并在 `Drop` 时恢复非 GUI 初始状态。
 struct GuiThreadTestGuard(Option<MutexGuard<'static, ()>>);
 
@@ -871,12 +878,20 @@ async fn concurrent_cloud_sync_cannot_overwrite_newly_disabled_allow_incoming() 
     ));
     let peer_ep = EndpointIdentity::parse("b".repeat(64)).expect("peer ep");
     let peer_ep_str = peer_ep.as_str().to_owned();
+    let endpoint = Arc::new(
+        IrohTransportEndpoint::bind(EndpointConfig::loopback())
+            .await
+            .expect("bind loopback endpoint"),
+    );
+    let local_ep_str = endpoint.local_endpoint_id().as_str().to_string();
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind mock devices server");
     let server_url = format!("http://{}", listener.local_addr().expect("server addr"));
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let devices = Arc::new(Mutex::new(Vec::new()));
+    let devices_for_server = Arc::clone(&devices);
     let srv_task = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -884,6 +899,8 @@ async fn concurrent_cloud_sync_cannot_overwrite_newly_disabled_allow_incoming() 
                 res = listener.accept() => {
                     let Ok((mut stream, _)) = res else { break; };
                     let peer_ep = peer_ep_str.clone();
+                    let local_ep = local_ep_str.clone();
+                    let devices = Arc::clone(&devices_for_server);
                     tokio::spawn(async move {
                         let mut buf = [0u8; 4096];
                         let n = stream.read(&mut buf).await.unwrap_or(0);
@@ -897,8 +914,8 @@ async fn concurrent_cloud_sync_cannot_overwrite_newly_disabled_allow_incoming() 
                             })
                             .to_string()
                         } else if req.starts_with("POST /api/v1/devices/register") {
-                            serde_json::json!({
-                                "endpoint_id": peer_ep,
+                            let view = serde_json::json!({
+                                "endpoint_id": local_ep,
                                 "name": "P1-05-Host",
                                 "os": "windows",
                                 "role": "host",
@@ -909,23 +926,29 @@ async fn concurrent_cloud_sync_cannot_overwrite_newly_disabled_allow_incoming() 
                                 "direct_addrs": [],
                                 "last_seen_at": "2026-01-01T00:00:00Z",
                                 "online": true
-                            })
-                            .to_string()
+                            });
+                            {
+                                let mut guard = devices.lock().unwrap_or_else(|p| p.into_inner());
+                                upsert_mock_device(&mut guard, view.clone());
+                            }
+                            view.to_string()
                         } else {
+                            let mut devices = devices.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                            devices.push(serde_json::json!({
+                                "endpoint_id": peer_ep,
+                                "name": "Peer-PC",
+                                "os": "windows",
+                                "role": "host",
+                                "online": true,
+                                "favorite": false,
+                                "wol_mac": null,
+                                "wol_broadcast": null,
+                                "direct_addrs": [],
+                                "relay_url": null,
+                                "last_seen_at": "2026-01-01T00:00:00Z"
+                            }));
                             serde_json::json!({
-                                "devices": [{
-                                    "endpoint_id": peer_ep,
-                                    "name": "Peer-PC",
-                                    "os": "windows",
-                                    "role": "host",
-                                    "online": true,
-                                    "favorite": false,
-                                    "wol_mac": null,
-                                    "wol_broadcast": null,
-                                    "direct_addrs": [],
-                                    "relay_url": null,
-                                    "last_seen_at": "2026-01-01T00:00:00Z"
-                                }],
+                                "devices": devices,
                                 "controller_endpoint_ids": []
                             })
                             .to_string()
@@ -954,11 +977,6 @@ async fn concurrent_cloud_sync_cannot_overwrite_newly_disabled_allow_incoming() 
         .await
         .expect("store session");
 
-    let endpoint = Arc::new(
-        IrohTransportEndpoint::bind(EndpointConfig::loopback())
-            .await
-            .expect("bind loopback endpoint"),
-    );
     let orchestrator = Arc::new(
         HostSessionOrchestrator::new(
             AccessPolicy {
@@ -1066,6 +1084,8 @@ async fn auto_apply_advertised_relay_drains_queued_gui_saves_before_cas_save() {
     let server_url = format!("http://{}", listener.local_addr().expect("server addr"));
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
     let local_ep_str = rt.endpoint.local_endpoint_id().as_str().to_owned();
+    let devices = Arc::new(Mutex::new(Vec::new()));
+    let devices_for_server = Arc::clone(&devices);
     let srv_task = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -1073,6 +1093,7 @@ async fn auto_apply_advertised_relay_drains_queued_gui_saves_before_cas_save() {
                 res = listener.accept() => {
                     let Ok((mut stream, _)) = res else { break; };
                     let local_ep = local_ep_str.clone();
+                    let devices = Arc::clone(&devices_for_server);
                     tokio::spawn(async move {
                         let mut buf = [0u8; 4096];
                         let n = stream.read(&mut buf).await.unwrap_or(0);
@@ -1092,7 +1113,7 @@ async fn auto_apply_advertised_relay_drains_queued_gui_saves_before_cas_save() {
                                 "user": { "id": "u-p2-01", "username": "p2-01-user" }
                             }).to_string()
                         } else if req.starts_with("POST /api/v1/devices/register") {
-                            serde_json::json!({
+                            let view = serde_json::json!({
                                 "endpoint_id": local_ep,
                                 "name": "Gui-Queued-Edit",
                                 "os": "windows",
@@ -1104,10 +1125,16 @@ async fn auto_apply_advertised_relay_drains_queued_gui_saves_before_cas_save() {
                                 "direct_addrs": [],
                                 "last_seen_at": "2026-01-01T00:00:00Z",
                                 "online": true
-                            }).to_string()
+                            });
+                            {
+                                let mut guard = devices.lock().unwrap_or_else(|p| p.into_inner());
+                                upsert_mock_device(&mut guard, view.clone());
+                            }
+                            view.to_string()
                         } else {
+                            let devices = devices.lock().unwrap_or_else(|p| p.into_inner()).clone();
                             serde_json::json!({
-                                "devices": [],
+                                "devices": devices,
                                 "controller_endpoint_ids": []
                             }).to_string()
                         };
@@ -1246,6 +1273,8 @@ async fn auto_apply_advertised_relay_never_commits_optimistic_autostart_to_rollb
     let server_url = format!("http://{}", listener.local_addr().expect("server addr"));
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
     let local_ep_str = rt.endpoint.local_endpoint_id().as_str().to_owned();
+    let devices = Arc::new(Mutex::new(Vec::new()));
+    let devices_for_server = Arc::clone(&devices);
     let srv_task = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -1253,6 +1282,7 @@ async fn auto_apply_advertised_relay_never_commits_optimistic_autostart_to_rollb
                 res = listener.accept() => {
                     let Ok((mut stream, _)) = res else { break; };
                     let local_ep = local_ep_str.clone();
+                    let devices = Arc::clone(&devices_for_server);
                     tokio::spawn(async move {
                         let mut buf = [0u8; 4096];
                         let n = stream.read(&mut buf).await.unwrap_or(0);
@@ -1272,7 +1302,7 @@ async fn auto_apply_advertised_relay_never_commits_optimistic_autostart_to_rollb
                                 "user": { "id": "u-p2-autostart", "username": "p2-autostart-user" }
                             }).to_string()
                         } else if req.starts_with("POST /api/v1/devices/register") {
-                            serde_json::json!({
+                            let view = serde_json::json!({
                                 "endpoint_id": local_ep,
                                 "name": "P2-Autostart-Host",
                                 "os": "windows",
@@ -1284,10 +1314,16 @@ async fn auto_apply_advertised_relay_never_commits_optimistic_autostart_to_rollb
                                 "direct_addrs": [],
                                 "last_seen_at": "2026-01-01T00:00:00Z",
                                 "online": true
-                            }).to_string()
+                            });
+                            {
+                                let mut guard = devices.lock().unwrap_or_else(|p| p.into_inner());
+                                upsert_mock_device(&mut guard, view.clone());
+                            }
+                            view.to_string()
                         } else {
+                            let devices = devices.lock().unwrap_or_else(|p| p.into_inner()).clone();
                             serde_json::json!({
-                                "devices": [],
+                                "devices": devices,
                                 "controller_endpoint_ids": []
                             }).to_string()
                         };

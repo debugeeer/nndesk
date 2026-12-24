@@ -33,6 +33,7 @@ const ADVERTISED_RELAY_URL: &str = "https://relay.example.internal";
 struct RelayMockState {
     users: HashMap<String, String>,
     tokens: HashMap<String, String>,
+    devices: Vec<Value>,
 }
 
 /// 启动带 `relay_url` / `relay_quic_port` / `relay_quic_cert_pem` 的环回模拟自建服。
@@ -116,7 +117,7 @@ async fn serve_conn(mut stream: TcpStream, state: Arc<Mutex<RelayMockState>>) {
     let _ = stream.shutdown().await;
 }
 
-/// 设备列表 mock 需兼容查询字符串与控制器字段，避免新客户端契约误判路由或反序列化失败。
+/// 设备列表 mock 需兼容查询字符串与控制器字段，并在注册成功后 upsert 本机 Host。
 fn route_req(
     method: &str,
     path: &str,
@@ -179,12 +180,12 @@ fn route_req(
             }
             ("200 OK", json!({ "ok": true }))
         }
-        ("POST", "/api/v1/devices/register") => (
-            "200 OK",
-            json!({
+        ("POST", "/api/v1/devices/register") => {
+            let view = json!({
                 "endpoint_id": body["endpoint_id"].as_str().unwrap_or_default(),
                 "name": body["name"].as_str().unwrap_or("Host"),
                 "os": body["os"].as_str().unwrap_or("windows"),
+                "role": body["role"].as_str().unwrap_or("host"),
                 "favorite": false,
                 "wol_mac": null,
                 "wol_broadcast": null,
@@ -192,11 +193,17 @@ fn route_req(
                 "direct_addrs": body["direct_addrs"],
                 "last_seen_at": "2026-12-02T00:00:00Z",
                 "online": true
-            }),
-        ),
+            });
+            let endpoint_id = view["endpoint_id"].as_str().unwrap_or_default().to_string();
+            guard
+                .devices
+                .retain(|item| item["endpoint_id"].as_str() != Some(endpoint_id.as_str()));
+            guard.devices.push(view.clone());
+            ("200 OK", view)
+        }
         ("GET", p) if p.starts_with("/api/v1/devices") => (
             "200 OK",
-            json!({ "devices": [], "controller_endpoint_ids": [] }),
+            json!({ "devices": guard.devices.clone(), "controller_endpoint_ids": [] }),
         ),
         _ => (
             "404 Not Found",
