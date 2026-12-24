@@ -23,7 +23,7 @@ use nndesk_application::{
 };
 use nndesk_domain::{AccessMode, AccessPolicy, EndpointIdentity, TrustRecord};
 use nndesk_infrastructure::{
-    EncryptedSecretVault,
+    EncryptedSecretVault, HostCloudBindingStateDto,
     cloud::{
         is_device_unbound_error,
         server_client::{
@@ -49,13 +49,35 @@ const PRE_HANDSHAKE_SYNC_TIMEOUT: Duration = Duration::from_millis(1_800);
 const UNKNOWN_PEER_SYNC_DEBOUNCE: Duration = Duration::from_millis(300);
 const KNOWN_PEER_SYNC_DEBOUNCE: Duration = Duration::from_millis(500);
 
+/// 当前活跃云端账号会话及其派生的同步/解绑状态。
+/// 所有字段绑定同一会话代次，安装或撤销会话时必须一次性原子重置，避免旧账号的解绑标记或端点残留。
 #[derive(Default)]
-struct CloudSyncState {
+struct ActiveCloudSessionState {
     session: Option<StoredHostAccountSession>,
     last_synced_instant: Option<Instant>,
     synced_endpoints: Vec<EndpointIdentity>,
     controller_endpoints: Vec<EndpointIdentity>,
     local_host_unbound: bool,
+}
+
+impl ActiveCloudSessionState {
+    /// 原子安装新会话并清空所有旧会话派生态：新账号默认视为已绑定，直到服务端明确返回解绑。
+    fn install(&mut self, session: StoredHostAccountSession) {
+        self.session = Some(session);
+        self.local_host_unbound = false;
+        self.last_synced_instant = None;
+        self.synced_endpoints.clear();
+        self.controller_endpoints.clear();
+    }
+
+    /// 原子撤销会话并重置全部会话派生态。
+    fn clear(&mut self) {
+        self.session = None;
+        self.local_host_unbound = false;
+        self.last_synced_instant = None;
+        self.synced_endpoints.clear();
+        self.controller_endpoints.clear();
+    }
 }
 
 /// 可合并去重的云端后台同步与中继热切换调度状态：同一时刻至多存在一个执行中的后台工作循环，
@@ -75,7 +97,7 @@ pub struct HostCloudSyncManager {
     vault: Arc<EncryptedSecretVault>,
     endpoint: Arc<IrohTransportEndpoint>,
     orchestrator: Arc<HostSessionOrchestrator>,
-    state: Mutex<CloudSyncState>,
+    state: Mutex<ActiveCloudSessionState>,
     base_policy: Mutex<AccessPolicy>,
     allow_same_account: Mutex<bool>,
     device_name: Mutex<String>,
@@ -110,7 +132,7 @@ impl HostCloudSyncManager {
             vault,
             endpoint,
             orchestrator,
-            state: Mutex::new(CloudSyncState::default()),
+            state: Mutex::new(ActiveCloudSessionState::default()),
             base_policy: Mutex::new(initial_policy),
             allow_same_account: Mutex::new(allow_same_account),
             device_name: Mutex::new(clean_name),
@@ -158,25 +180,14 @@ impl HostCloudSyncManager {
     /// 更新内存中的云端会话；若与原会话账号身份不同（或原本无会话但残留端点），
     /// 立即清空动态信任端点并重算有效访问策略，防止旧账号设备越权保留至新账号。
     fn apply_stored_session_memory(&self, stored: StoredHostAccountSession) -> Result<(), String> {
-        let need_policy_refresh = {
+        {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             self.session_generation.fetch_add(1, Ordering::SeqCst);
-            let identity_changed = guard.session.as_ref().is_some_and(|prev| {
-                prev.server_url != stored.server_url || prev.username != stored.username
-            });
-            let had_stale_endpoints =
-                !guard.synced_endpoints.is_empty() || !guard.controller_endpoints.is_empty();
-            guard.session = Some(stored);
-            if identity_changed || had_stale_endpoints {
-                guard.synced_endpoints.clear();
-                guard.controller_endpoints.clear();
-                guard.last_synced_instant = None;
-            }
-            identity_changed || had_stale_endpoints
-        };
-        if need_policy_refresh {
-            self.apply_effective_access_policy()?;
+            // 安装/替换会话必须无条件重置全部会话派生态，绝不能沿用旧账号的未绑定标记或端点。
+            guard.install(stored);
         }
+        // 会话安装会启用同账号免密策略，必须立即重算并清除旧账号动态信任。
+        self.apply_effective_access_policy()?;
         Ok(())
     }
 
@@ -352,10 +363,7 @@ impl HostCloudSyncManager {
         {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             self.session_generation.fetch_add(1, Ordering::SeqCst);
-            guard.session = None;
-            guard.last_synced_instant = None;
-            guard.synced_endpoints.clear();
-            guard.controller_endpoints.clear();
+            guard.clear();
         }
         self.shutdown().await;
         self.apply_effective_access_policy()
@@ -545,7 +553,7 @@ impl HostCloudSyncManager {
     /// 显式重绑定入口：仅登录/重新绑定携带 `rebind: true`，心跳与恢复始终普通注册。
     async fn register_and_sync_once_with_rebind(
         &self,
-        explicit_rebind: bool,
+        force_rebind: bool,
     ) -> Result<usize, String> {
         let _guard = self.sync_lock.lock().await;
         let (expected_gen, sess, local_unbound) = {
@@ -577,7 +585,7 @@ impl HostCloudSyncManager {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
 
-        if explicit_rebind || !local_unbound {
+        if force_rebind || !local_unbound {
             let reg_req = RegisterDeviceRequest {
                 endpoint_id: local_id.as_str().to_owned(),
                 name,
@@ -589,7 +597,7 @@ impl HostCloudSyncManager {
                 wol_port: None,
                 host_endpoint_id: None,
                 client_kind: Some("desktop".to_owned()),
-                rebind: explicit_rebind,
+                rebind: force_rebind,
                 relay_url,
                 direct_addrs,
             };
@@ -602,21 +610,22 @@ impl HostCloudSyncManager {
                     if self.session_generation.load(Ordering::SeqCst) != expected_gen {
                         return Ok(0);
                     }
-                    if explicit_rebind {
+                    if force_rebind {
                         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                        guard.local_host_unbound = false;
-                        if let Some(session) = guard.session.as_mut() {
-                            session.explicit_rebind = false;
+                        if self.session_generation.load(Ordering::SeqCst) == expected_gen {
+                            guard.local_host_unbound = false;
                         }
                     }
                     self.apply_pulled_host_name(&view.name);
                 }
                 Err(err) if is_device_unbound_error(&err) => {
-                    {
+                    if self.session_generation.load(Ordering::SeqCst) == expected_gen {
                         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                        guard.local_host_unbound = true;
+                        if self.session_generation.load(Ordering::SeqCst) == expected_gen {
+                            guard.local_host_unbound = true;
+                        }
                     }
-                    if explicit_rebind {
+                    if force_rebind {
                         return Err(format!("服务本机仍被账号解绑：{err}"));
                     }
                 }
@@ -666,14 +675,21 @@ impl HostCloudSyncManager {
         }
     }
 
-    /// 供控制面在收到一次性 `_explicit_rebind` 会话后立即触发显式重绑定同步。
-    pub fn schedule_explicit_rebind_sync(self: &Arc<Self>) {
-        let mgr = Arc::clone(self);
-        self.runtime_handle.spawn(async move {
-            if let Err(err) = mgr.register_and_sync_once_with_rebind(true).await {
-                warn!("系统服务显式重新绑定本机失败：{err}");
-            }
-        });
+    /// 显式重新绑定本机主机并重启心跳：仅由 `RebindLocalHost` 控制面请求调用，
+    /// 实际等待服务端确认并向上返回真实结果，绝不以一次性 JSON 标志隐式触发。
+    pub async fn rebind_local_host_and_restart_heartbeat(
+        self: &Arc<Self>,
+        operation_id: impl Into<String>,
+    ) -> Result<(), String> {
+        let operation_id = operation_id.into();
+        if let Err(err) = self.register_and_sync_once_with_rebind(true).await {
+            warn!(%operation_id, "系统服务显式重新绑定本机失败：{err}");
+            return Err(err);
+        }
+        if self.has_session() {
+            self.restart_heartbeat_task().await;
+        }
+        Ok(())
     }
     /// 重启后台 30s 云端心跳任务，并在每次上报与拉取设备列表前后校验会话代次。
     async fn restart_heartbeat_task(self: &Arc<Self>) {
@@ -732,8 +748,12 @@ impl HostCloudSyncManager {
                                 }
                                 Err(err) if is_device_unbound_error(&err) => {
                                     warn!("服务心跳发现本机主机已被账号解绑，停止自动重绑：{err}");
-                                    let mut guard = mgr.state.lock().unwrap_or_else(|p| p.into_inner());
-                                    guard.local_host_unbound = true;
+                                    if mgr.session_generation.load(Ordering::SeqCst) == expected_gen {
+                                        let mut guard = mgr.state.lock().unwrap_or_else(|p| p.into_inner());
+                                        if mgr.session_generation.load(Ordering::SeqCst) == expected_gen {
+                                            guard.local_host_unbound = true;
+                                        }
+                                    }
                                 }
                                 Err(err) if err.contains("not_found") => {
                                     if mgr.session_generation.load(Ordering::SeqCst) == expected_gen {
@@ -782,6 +802,14 @@ impl HostCloudSyncManager {
         expected_gen: u64,
         cloud: &ServerDevicesListResponse,
     ) -> bool {
+        {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if self.session_generation.load(Ordering::SeqCst) != expected_gen
+                || guard.session.is_none()
+            {
+                return false;
+            }
+        }
         let local_id = self.endpoint.local_endpoint_id();
         let mut controller_eps = Vec::new();
         for raw in &cloud.controller_endpoint_ids {
@@ -793,13 +821,14 @@ impl HostCloudSyncManager {
             }
         }
         let mut synced_eps = Vec::new();
+        let mut pulled_host_name = None;
         for item in &cloud.devices {
             let Ok(ep) = EndpointIdentity::parse(&item.endpoint_id) else {
                 continue;
             };
             if ep == local_id {
                 if !is_controller_device_view(item) {
-                    self.apply_pulled_host_name(&item.name);
+                    pulled_host_name = Some(item.name.clone());
                 }
                 continue;
             }
@@ -811,15 +840,59 @@ impl HostCloudSyncManager {
                 synced_eps.push(ep);
             }
         }
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if self.session_generation.load(Ordering::SeqCst) != expected_gen || guard.session.is_none()
         {
-            return false;
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if self.session_generation.load(Ordering::SeqCst) != expected_gen
+                || guard.session.is_none()
+            {
+                return false;
+            }
+            guard.synced_endpoints = synced_eps;
+            guard.controller_endpoints = controller_eps;
+            guard.last_synced_instant = Some(Instant::now());
         }
-        guard.synced_endpoints = synced_eps;
-        guard.controller_endpoints = controller_eps;
-        guard.last_synced_instant = Some(Instant::now());
+        if let Some(name) = pulled_host_name {
+            self.apply_pulled_host_name(&name);
+        }
         true
+    }
+
+    /// 返回当前云端绑定状态，供控制面快照让桌面端准确决定是否展示「重新绑定本机」。
+    pub fn binding_state(&self) -> HostCloudBindingStateDto {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        match (&guard.session, guard.local_host_unbound) {
+            (None, _) => HostCloudBindingStateDto::Unauthenticated,
+            (Some(_), true) => HostCloudBindingStateDto::Unbound,
+            (Some(_), false) => HostCloudBindingStateDto::Bound,
+        }
+    }
+
+    /// 校验当前活跃会话是否与显式重绑定目标一致；仅在服务器地址（忽略尾部斜杠）及双方均已知用户 ID 匹配时放行。
+    pub fn ensure_rebind_target(
+        &self,
+        server_url: &str,
+        user_id: Option<&str>,
+    ) -> Result<(), String> {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(session) = guard.session.as_ref() else {
+            return Err("系统服务当前未登录自建服务器账号，无法重新绑定本机".to_owned());
+        };
+        let normalize = |url: &str| url.trim().trim_end_matches('/').to_ascii_lowercase();
+        if normalize(&session.server_url) != normalize(server_url) {
+            return Err("重新绑定目标服务器与当前登录服务器不一致".to_owned());
+        }
+        if let (Some(requested_user), Some(current_user)) = (
+            user_id.map(str::trim).filter(|value| !value.is_empty()),
+            session
+                .user_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty()),
+        ) && requested_user != current_user
+        {
+            return Err("重新绑定目标账号与当前登录账号不一致".to_owned());
+        }
+        Ok(())
     }
 
     /// 串行汇总基础访问策略与同账号免密端点并发布到 `HostSessionOrchestrator`。

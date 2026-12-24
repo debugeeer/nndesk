@@ -92,6 +92,7 @@ fn snapshot(
             PatchValue::Clear => Some(false),
             PatchValue::Unchanged => None,
         },
+        local_host_binding_state: None,
     }
 }
 

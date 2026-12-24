@@ -50,7 +50,7 @@ use nndesk_application::{
         transport::{LanDiscovery, PeerTransport},
     },
 };
-use nndesk_domain::{Device, DeviceId, EndpointIdentity};
+use nndesk_domain::{DeviceId, EndpointIdentity};
 use nndesk_infrastructure::{
     DataDirLayout, DriverHealthReport, EncryptedSecretVault, LocalSealedKeyFileProvider,
     NodeIdentityStore, SqliteDeviceRepository, SystemClipboardPort, SystemVirtualDisplayPort,
@@ -151,7 +151,7 @@ pub struct DesktopRuntime {
     pub(crate) cached_peripheral_drivers: Mutex<PeripheralDriverSnapshot>,
     pub(crate) cached_host_service_status: Mutex<HostServiceStatusSnapshot>,
     pub(crate) host_service_status_refreshed_at: Mutex<Instant>,
-    pub(crate) cached_devices: RwLock<Vec<Device>>,
+    pub(crate) cached_devices: RwLock<types::AccountDeviceCacheSnapshot>,
     pub(crate) app_edit_lock: tokio::sync::Mutex<()>,
     pub(crate) app_resources: crate::app_catalog::AppResources,
     pub(crate) devices_refreshed_at: Mutex<Instant>,
@@ -267,6 +267,7 @@ impl DesktopRuntime {
         let (window_cmd_tx, window_cmd_rx) = unbounded();
 
         let loaded_secrets = bootstrap::load_vault_service_secrets(vault.as_ref()).await;
+        let has_saved_account_session = loaded_secrets.account_session_json.is_some();
         let startup_relay_hint = if isolated_env {
             nndesk_transport::CustomRelayHint::default()
         } else {
@@ -367,7 +368,13 @@ impl DesktopRuntime {
         let repo_port: Arc<dyn DeviceRepository> = device_repo.clone();
         let wol_port: Option<Arc<dyn WakeOnLanPort>> = Some(wol.clone());
         let directory = Arc::new(DeviceDirectoryService::new(repo_port, lan_port, wol_port));
-        let raw_initial_devices = directory.list_merged_devices().await.unwrap_or_default();
+        // P0-05：有已保存账号会话时启动缓存必须为空，等待 `restore_saved_session` 完成账号范围加载；
+        // 未登录时也只读取本地来源，绝不把全局设备表或旧账号残留行投影到启动界面。
+        let raw_initial_devices = if has_saved_account_session {
+            Vec::new()
+        } else {
+            device_repo.list_local_devices().await.unwrap_or_default()
+        };
 
         let bootstrap::TransferAndPortForwardServices {
             file_transfer,
@@ -553,7 +560,7 @@ impl DesktopRuntime {
             cached_peripheral_drivers: Mutex::new(initial_peripheral_drivers),
             cached_host_service_status: Mutex::new(initial_host_service_status),
             host_service_status_refreshed_at: Mutex::new(Instant::now()),
-            cached_devices: RwLock::new(Vec::new()),
+            cached_devices: RwLock::new(types::AccountDeviceCacheSnapshot::default()),
             app_edit_lock: tokio::sync::Mutex::new(()),
             app_resources: Default::default(),
             devices_refreshed_at: Mutex::new(Instant::now()),

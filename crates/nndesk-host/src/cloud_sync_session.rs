@@ -27,9 +27,6 @@ pub struct StoredHostAccountSession {
     pub relay_quic_cert_pem: Option<String>,
     #[serde(default)]
     pub nat_discovery: Option<nndesk_infrastructure::cloud::server_client::NatDiscovery>,
-    /// 桌面端一次性显式重绑定授权，仅经瞬时 IPC JSON 传递，绝不写入服务 Vault。
-    #[serde(default, rename = "_explicit_rebind", skip_serializing)]
-    pub explicit_rebind: bool,
 }
 
 impl StoredHostAccountSession {
@@ -162,7 +159,7 @@ impl HostCloudSyncManager {
             if self.session_generation.load(Ordering::SeqCst) != initial_gen {
                 return;
             }
-            guard.session = Some(parsed.clone());
+            guard.install(parsed.clone());
             parsed
         };
         if let Ok((health, _)) = self.api.health(&stored.server_url).await {

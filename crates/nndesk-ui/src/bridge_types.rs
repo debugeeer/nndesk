@@ -93,6 +93,8 @@ pub struct AccountSessionSnapshot {
     pub last_synced_at: Option<String>,
     pub advertised_relay_url: Option<String>,
     pub relay_quic_port: Option<u16>,
+    /// 当前本机主机是否已被账号解绑，供 UI 直接展示「重新绑定本机」入口。
+    pub local_host_unbound: bool,
 }
 
 impl Default for AccountSessionSnapshot {
@@ -106,6 +108,7 @@ impl Default for AccountSessionSnapshot {
             last_synced_at: None,
             advertised_relay_url: None,
             relay_quic_port: None,
+            local_host_unbound: false,
         }
     }
 }

@@ -142,6 +142,10 @@ impl UiAppBridge for DesktopUiBridge {
         self.save_settings_impl(draft, expected_revision)
     }
 
+    fn rename_local_device(&self, new_name: String) -> Result<AppSettings, String> {
+        self.rename_local_device_impl(new_name)
+    }
+
     fn open_session(&self, request: SessionLaunchRequest) -> Result<(), String> {
         self.runtime
             .launch_viewer_session(request)
@@ -167,6 +171,14 @@ impl UiAppBridge for DesktopUiBridge {
 
     fn remove_device(&self, device_id: DeviceId) -> Result<(), String> {
         self.remove_device_impl(device_id)
+    }
+
+    fn configure_device_wol(
+        &self,
+        device_id: DeviceId,
+        wol: Option<nndesk_domain::WakeOnLanConfig>,
+    ) -> Result<Device, String> {
+        self.configure_device_wol_impl(device_id, wol)
     }
 
     fn upsert_preset(

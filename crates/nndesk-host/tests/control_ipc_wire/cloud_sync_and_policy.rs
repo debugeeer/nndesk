@@ -87,7 +87,6 @@ fn make_stored_session(
         relay_stun_ports: None,
         relay_quic_cert_pem: None,
         nat_discovery: None,
-        explicit_rebind: false,
     }
 }
 

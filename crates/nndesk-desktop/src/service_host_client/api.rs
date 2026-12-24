@@ -10,6 +10,7 @@ use nndesk_infrastructure::{
     HostServiceSnapshot, PatchValue, encode_host_secret_b64, endpoint_id_from_ed25519_seed,
 };
 use tracing::{debug, info, warn};
+use uuid::Uuid;
 
 use super::{
     ServiceHostClient, ServiceHostClientInit, ipc, lock_unpoison, state::DesiredConfigState,
@@ -80,6 +81,7 @@ impl ServiceHostClient {
             assist_auth_mode: None,
             allow_same_account: None,
             unattended_password_configured: None,
+            local_host_binding_state: None,
         };
         let client = Self::assemble(ServiceHostClientInit {
             pipe_name: pipe_name.clone(),
@@ -223,6 +225,61 @@ impl ServiceHostClient {
             account_session_json: nndesk_infrastructure::PatchValue::from_clearable(session_json),
             ..HostServiceConfigPatch::default()
         });
+    }
+
+    /// 显式请求系统服务重新绑定本机主机并等待服务端确认快照，成功后将权威快照写入本地缓存。
+    /// 设计约束：每次请求生成全新 `operation_id`，绝不通过普通 `UpdateConfig` 夹带一次性标志。
+    pub async fn rebind_local_host(
+        &self,
+        server_url: &str,
+        user_id: Option<&str>,
+    ) -> Result<HostServiceSnapshot, String> {
+        let request = HostServiceRequest::RebindLocalHost {
+            server_url: server_url.to_owned(),
+            user_id: user_id.map(str::to_owned),
+            operation_id: Uuid::new_v4().to_string(),
+        };
+        let _guard = self.mutation_lock.lock().await;
+        let start_stamp = self.capture_snapshot_stamp();
+        match ipc::send_request(
+            &self.pipe_name,
+            &request,
+            ipc::REBIND_LOCAL_HOST_IPC_TIMEOUT,
+        )
+        .await
+        {
+            Ok(HostServiceResponse::Snapshot(snapshot)) => {
+                let snapshot = *snapshot;
+                let rejected = snapshot.clone();
+                match self.apply_snapshot_and_notify(
+                    snapshot,
+                    None,
+                    Some(start_stamp.generation),
+                    true,
+                ) {
+                    super::convergence::SnapshotApply::EndpointMismatch => {
+                        Err(self.endpoint_mismatch_error(&rejected))
+                    }
+                    super::convergence::SnapshotApply::Stale => {
+                        Err("连接代次已变化，拒绝采纳过期服务快照".to_owned())
+                    }
+                    super::convergence::SnapshotApply::DeferredAdopt(snapshot) => Ok(*snapshot),
+                    super::convergence::SnapshotApply::Applied => {
+                        self.mark_mutation_roundtrip_online();
+                        let _ = self
+                            .window_cmd_tx
+                            .send(WindowCommand::RefreshConsoleSnapshots);
+                        Ok(self.snapshot())
+                    }
+                }
+            }
+            Ok(HostServiceResponse::Error { message }) => Err(message),
+            Ok(other) => Err(format!("重新绑定本机返回异常响应：{other:?}")),
+            Err(err) => {
+                self.mark_offline_if_stamp_fresh(start_stamp);
+                Err(format!("重新绑定本机失败：{err}"))
+            }
+        }
     }
 
     /// 异步通知系统服务立即清空云端会话并停止心跳；登出意图必须同步清除完整 desired 中的旧会话。

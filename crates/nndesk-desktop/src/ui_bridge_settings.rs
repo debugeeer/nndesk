@@ -73,7 +73,6 @@ impl DesktopUiBridge {
                         draft.access_policy.clone(),
                         draft.device_name.clone(),
                         false,
-                        false,
                     )
                 {
                     // 策略应用可能在返回错误前改写 base_policy；缓存与队列尚未变化，
@@ -85,7 +84,6 @@ impl DesktopUiBridge {
                         .update_base_policy_and_name_with_service_sync(
                             confirmed.access_policy.clone(),
                             confirmed.device_name.clone(),
-                            false,
                             false,
                         )
                     {
@@ -171,7 +169,6 @@ impl DesktopUiBridge {
                         saved.access_policy.clone(),
                         saved.device_name.clone(),
                         false,
-                        true,
                     )?;
                 if let Some(ref svc) = rt.service_host {
                     svc.update_config(nndesk_infrastructure::HostServiceConfigPatch {
@@ -197,6 +194,25 @@ impl DesktopUiBridge {
                 rt.notify_theme_changed(saved.theme, saved.reduce_motion);
                 Ok(saved)
             },
+        )
+    }
+
+    /// 本机改名权威入口：非 GUI 线程等待服务端优先/本地落盘结果；真实 GPUI 线程拒绝同步 I/O，
+    /// 待 Wave C 将 UI 调用改为后台异步后再放开。
+    pub(super) fn rename_local_device_impl(&self, new_name: String) -> Result<AppSettings, String> {
+        if is_real_gui_thread() {
+            return Err("本机名称修改需在后台执行器中运行，请稍后重试".to_owned());
+        }
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err("本机名称不能为空".to_owned());
+        }
+        let clean: String = trimmed.chars().take(64).collect();
+        let sync = Arc::clone(&self.runtime.account_sync);
+        await_off_gui(
+            &self.runtime.runtime_handle,
+            Duration::from_secs(12),
+            async move { sync.rename_local_host_authoritative(clean).await },
         )
     }
 

@@ -214,6 +214,7 @@ impl DesktopUiBridge {
                 .write()
                 .unwrap_or_else(|err| err.into_inner());
             if let Some(entry) = cache
+                .devices
                 .iter_mut()
                 .find(|entry| entry.endpoint_id == updated.endpoint_id)
             {
@@ -223,7 +224,7 @@ impl DesktopUiBridge {
                 entry.last_app_tab = updated.last_app_tab;
                 entry.updated_at = updated.updated_at;
             } else {
-                cache.push(updated.clone());
+                cache.devices.push(updated.clone());
             }
             Ok(updated)
         };

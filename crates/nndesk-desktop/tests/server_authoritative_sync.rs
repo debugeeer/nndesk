@@ -8,17 +8,24 @@ use std::{
     time::Duration,
 };
 
+use chrono::Utc;
 use crossbeam_channel::unbounded;
 use nndesk_application::{
     ShutdownDeadline,
-    ports::{storage::DeviceRepository, transport::TransportEndpoint},
+    ports::{
+        storage::{DeviceRepository, SecretVault, SettingsStore},
+        transport::TransportEndpoint,
+    },
 };
 use nndesk_desktop::{runtime::DesktopRuntime, service_host_client::ServiceHostClient};
 use nndesk_domain::{
-    AccessMode, EndpointIdentity, MacAddress, QuickAppLaunchMode, QuickLaunchApp,
-    QuickLaunchPreset, StreamProfile, WakeOnLanConfig,
+    AccessMode, Device, DeviceOs, EndpointIdentity, LocalDeviceProvenance, MacAddress,
+    QuickAppLaunchMode, QuickLaunchApp, QuickLaunchPreset, StreamProfile, WakeOnLanConfig,
 };
-use nndesk_infrastructure::{DataDirLayout, HostServiceSnapshot};
+use nndesk_infrastructure::{
+    DataDirLayout, EncryptedSecretVault, HostServiceSnapshot, LocalSealedKeyFileProvider,
+    SqliteDeviceRepository,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{
@@ -38,6 +45,8 @@ struct SyncMockState {
     fail_patch: bool,
     malformed_get: bool,
     unbound_register: bool,
+    fail_register: bool,
+    canonical_patch_name: Option<String>,
     devices_override: Option<Vec<Value>>,
 }
 
@@ -189,6 +198,12 @@ fn route(
                 );
             }
             guard.register_requests.push(body.clone());
+            if guard.fail_register {
+                return (
+                    "500 Internal Server Error",
+                    json!({ "error": { "code": "internal", "message": "模拟注册失败" } }),
+                );
+            }
             if guard.unbound_register {
                 return (
                     "409 Conflict",
@@ -283,9 +298,10 @@ fn route(
                     json!({ "error": { "code": "internal", "message": "模拟补丁失败" } }),
                 );
             }
+            let canonical_name = guard.canonical_patch_name.clone();
             if let Some(entry) = guard.devices.get_mut(&ep) {
                 if let Some(name) = body["name"].as_str() {
-                    entry["name"] = json!(name);
+                    entry["name"] = json!(canonical_name.as_deref().unwrap_or(name));
                 }
                 if let Some(fav) = body["favorite"].as_bool() {
                     entry["favorite"] = json!(fav);
@@ -639,6 +655,7 @@ fn delegated_desktop_controller_association_fold_and_account_switch_isolation() 
         assist_auth_mode: None,
         allow_same_account: None,
         unattended_password_configured: None,
+        local_host_binding_state: None,
     };
     let (tx, _rx) = unbounded();
     let client = ServiceHostClient::from_test_snapshot(
@@ -811,6 +828,489 @@ fn unbound_409_stops_auto_register_and_explicit_rebind_clears_state() {
         .expect("rebind reg");
     assert_eq!(last_reg["rebind"], json!(true));
     assert!(!desktop.account_sync.local_host_unbound());
+    rt_handle
+        .block_on(desktop.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(3))))
+        .expect("shutdown");
+    task.abort();
+}
+
+#[test]
+fn rename_local_host_authoritative_is_server_first_with_canonical_name() {
+    let rt_handle = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (url, server, task) = rt_handle.block_on(spawn_sync_mock());
+    let dir = TempDir::new().expect("dir");
+    let layout = DataDirLayout::from_root(dir.path()).expect("layout");
+    let desktop = rt_handle
+        .block_on(DesktopRuntime::start(
+            rt_handle.handle().clone(),
+            layout,
+            true,
+        ))
+        .expect("desktop");
+    let bridge = desktop.ui_bridge();
+    bridge
+        .register_account(&url, "alice", "pass-123", None)
+        .expect("register");
+    let self_ep = desktop.endpoint.local_endpoint_id();
+    server
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .canonical_patch_name = Some("Canonical-Studio".to_string());
+    let patches_before = server
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .patch_requests
+        .len();
+    let updated = bridge
+        .rename_local_device("Requested-Name".to_string())
+        .expect("authoritative rename");
+    assert_eq!(updated.device_name, "Canonical-Studio");
+    assert_eq!(bridge.settings().device_name, "Canonical-Studio");
+    assert_eq!(desktop.cached_settings().device_name, "Canonical-Studio");
+    assert_eq!(desktop.host_orchestrator.host_name(), "Canonical-Studio");
+    let disk = rt_handle
+        .block_on(desktop.settings_store.load())
+        .expect("load settings");
+    assert_eq!(disk.device_name, "Canonical-Studio");
+    {
+        let guard = server.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(guard.patch_requests.len(), patches_before + 1);
+        let (ep, body) = guard.patch_requests.last().expect("rename patch");
+        assert_eq!(ep, self_ep.as_str());
+        assert_eq!(body["name"], json!("Requested-Name"));
+    }
+
+    // 普通设置保存只更新本地设置，绝不隐式发送设备名 PATCH。
+    let mut draft = bridge.settings();
+    let expected_rev = draft.revision;
+    draft.device_name = "Local-Save-Only".to_string();
+    let saved = bridge
+        .save_settings(draft, expected_rev)
+        .expect("ordinary save");
+    assert_eq!(saved.device_name, "Local-Save-Only");
+    let patches_after_save = server
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .patch_requests
+        .len();
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        server
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .patch_requests
+            .len(),
+        patches_after_save,
+        "普通设置保存不得触发设备名 PATCH"
+    );
+
+    // 服务端失败时本地设置、缓存与被控编排器名称均保持不变。
+    server.lock().unwrap_or_else(|p| p.into_inner()).fail_patch = true;
+    let before = bridge.settings();
+    let err = bridge
+        .rename_local_device("Should-Not-Apply".to_string())
+        .expect_err("server patch failure must fail");
+    assert!(err.contains("模拟补丁失败"), "err={err}");
+    assert_eq!(bridge.settings().device_name, before.device_name);
+    assert_eq!(bridge.settings().revision, before.revision);
+    assert_eq!(desktop.cached_settings().device_name, before.device_name);
+    assert_eq!(desktop.host_orchestrator.host_name(), before.device_name);
+    let disk_after = rt_handle
+        .block_on(desktop.settings_store.load())
+        .expect("load settings after failure");
+    assert_eq!(disk_after.device_name, before.device_name);
+
+    rt_handle
+        .block_on(desktop.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(3))))
+        .expect("shutdown");
+    task.abort();
+}
+
+#[test]
+fn startup_device_cache_never_leaks_global_or_account_only_rows() {
+    let rt_handle = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+
+    // 1. 未登录启动：只允许显式本地/旧版本地来源，账号隔离行绝不泄漏。
+    let dir_signed_out = TempDir::new().expect("dir signed out");
+    let layout_signed_out = DataDirLayout::from_root(dir_signed_out.path()).expect("layout");
+    let repo =
+        SqliteDeviceRepository::open(layout_signed_out.devices_db_path()).expect("open repo");
+    let local_ep = EndpointIdentity::parse("1".repeat(64)).expect("local ep");
+    let account_ep = EndpointIdentity::parse("2".repeat(64)).expect("account ep");
+    let local_dev =
+        Device::new("Local-Only", local_ep, DeviceOs::Windows, Utc::now()).expect("local dev");
+    let account_only_dev = Device::new("Account-Only", account_ep, DeviceOs::Windows, Utc::now())
+        .expect("account dev");
+    let local_id = local_dev.id;
+    let account_only_id = account_only_dev.id;
+    rt_handle.block_on(async {
+        repo.save_device(&local_dev).await.expect("save local");
+        repo.save_device(&account_only_dev)
+            .await
+            .expect("save account only");
+        repo.set_device_provenance(account_only_id, LocalDeviceProvenance::AccountOnly)
+            .await
+            .expect("mark account only");
+    });
+    drop(repo);
+    let signed_out = rt_handle
+        .block_on(DesktopRuntime::start(
+            rt_handle.handle().clone(),
+            layout_signed_out,
+            true,
+        ))
+        .expect("start signed-out runtime");
+    let cached = signed_out.cached_devices();
+    assert!(cached.iter().any(|d| d.id == local_id));
+    assert!(
+        cached.iter().all(|d| d.id != account_only_id),
+        "未登录启动缓存不得泄漏账号隔离设备行：{cached:?}"
+    );
+    rt_handle
+        .block_on(signed_out.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(3))))
+        .expect("shutdown signed-out");
+
+    // 2. Vault 中已有保存会话：启动缓存必须为空，直到 restore_saved_session 完成；
+    //    服务端 401 后只回退加载本地来源，不泄漏账号隔离行。
+    let dir_saved = TempDir::new().expect("dir saved");
+    let layout_saved = DataDirLayout::from_root(dir_saved.path()).expect("layout");
+    let repo = SqliteDeviceRepository::open(layout_saved.devices_db_path()).expect("open repo");
+    let local_ep2 = EndpointIdentity::parse("3".repeat(64)).expect("local ep2");
+    let account_ep2 = EndpointIdentity::parse("4".repeat(64)).expect("account ep2");
+    let local_dev2 =
+        Device::new("Local-Saved", local_ep2, DeviceOs::Windows, Utc::now()).expect("local dev2");
+    let account_dev2 = Device::new("Account-Stale", account_ep2, DeviceOs::Windows, Utc::now())
+        .expect("account dev2");
+    let local_id2 = local_dev2.id;
+    let account_id2 = account_dev2.id;
+    rt_handle.block_on(async {
+        repo.save_device(&local_dev2).await.expect("save local2");
+        repo.save_device(&account_dev2)
+            .await
+            .expect("save account2");
+        repo.set_device_provenance(account_id2, LocalDeviceProvenance::AccountOnly)
+            .await
+            .expect("mark account2");
+    });
+    drop(repo);
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let listener =
+        rt_handle.block_on(async { TcpListener::bind("127.0.0.1:0").await.expect("bind") });
+    let port = listener.local_addr().expect("addr").port();
+    let server_task = rt_handle.spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept auth me");
+        let mut buf = [0u8; 2048];
+        let _ = stream.read(&mut buf).await;
+        let _ = entered_tx.send(());
+        let _ = release_rx.await;
+        let body = r#"{"error":{"code":"unauthorized","message":"expired"}}"#;
+        let resp = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    });
+
+    let vault = EncryptedSecretVault::new(
+        layout_saved.vault_path(),
+        Arc::new(LocalSealedKeyFileProvider::new(
+            layout_saved.local_vault_key_path(),
+        )),
+    );
+    let session_json = json!({
+        "server_url": format!("http://127.0.0.1:{port}"),
+        "username": "alice",
+        "token": "saved-token",
+        "user_id": "u-alice",
+        "relay_url": null
+    })
+    .to_string();
+    rt_handle.block_on(async {
+        vault
+            .store_secret("nndesk/account/session/v1", session_json.as_bytes())
+            .await
+            .expect("seed saved session");
+    });
+
+    let desktop = rt_handle
+        .block_on(DesktopRuntime::start(
+            rt_handle.handle().clone(),
+            layout_saved,
+            true,
+        ))
+        .expect("start saved-session runtime");
+    assert!(
+        desktop.cached_devices().is_empty(),
+        "存在已保存账号会话时启动缓存必须先为空，不得闪现全局设备表"
+    );
+    rt_handle
+        .block_on(async { tokio::time::timeout(Duration::from_secs(4), entered_rx).await })
+        .expect("restore reaches /auth/me")
+        .expect("entered signal");
+    assert!(desktop.cached_devices().is_empty());
+    let _ = release_tx.send(());
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let signed_in = desktop.account_sync.snapshot().signed_in;
+        let cached = desktop.cached_devices();
+        if !signed_in && cached.iter().any(|d| d.id == local_id2) {
+            assert!(
+                cached.iter().all(|d| d.id != account_id2),
+                "401 清理后不得把账号隔离行泄漏到本地列表"
+            );
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "等待 401 清理超时");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    rt_handle
+        .block_on(desktop.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(3))))
+        .expect("shutdown saved");
+    let _ = rt_handle.block_on(server_task);
+}
+
+#[test]
+fn failed_login_during_initial_sync_leaves_desktop_logged_out() {
+    let rt_handle = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (url, server, task) = rt_handle.block_on(spawn_sync_mock());
+    server
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .fail_register = true;
+    let dir = TempDir::new().expect("dir");
+    let layout = DataDirLayout::from_root(dir.path()).expect("layout");
+    let desktop = rt_handle
+        .block_on(DesktopRuntime::start(
+            rt_handle.handle().clone(),
+            layout,
+            true,
+        ))
+        .expect("desktop");
+    let bridge = desktop.ui_bridge();
+    let err = bridge
+        .register_account(&url, "alice", "pass-123", None)
+        .expect_err("initial register failure must fail login");
+    assert!(
+        err.message.contains("模拟注册失败"),
+        "unexpected error: {err:?}"
+    );
+    assert!(!desktop.account_sync.snapshot().signed_in);
+    assert!(!bridge.account_snapshot().signed_in);
+    let stored = rt_handle
+        .block_on(desktop.vault.load_secret("nndesk/account/session/v1"))
+        .expect("load vault");
+    assert!(
+        stored.is_none(),
+        "初始同步失败绝不能把账号会话写入加密 Vault"
+    );
+    assert!(desktop.cached_devices().is_empty());
+    rt_handle
+        .block_on(desktop.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(3))))
+        .expect("shutdown");
+    task.abort();
+}
+
+#[test]
+fn stale_generation_device_cache_write_is_rejected_after_logout_and_login() {
+    let rt_handle = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (url, _server, task) = rt_handle.block_on(spawn_sync_mock());
+    let dir = TempDir::new().expect("dir");
+    let layout = DataDirLayout::from_root(dir.path()).expect("layout");
+    let desktop = rt_handle
+        .block_on(DesktopRuntime::start(
+            rt_handle.handle().clone(),
+            layout,
+            true,
+        ))
+        .expect("desktop");
+    let bridge = desktop.ui_bridge();
+    bridge
+        .register_account(&url, "alice", "pass-123", None)
+        .expect("register");
+    let scope_a = desktop
+        .account_sync
+        .active_account_scope()
+        .expect("scope A");
+    let gen_a = desktop.account_sync.current_session_generation();
+    let marker_ep = EndpointIdentity::parse("f".repeat(64)).expect("marker ep");
+    let marker = Device::new(
+        "Late-Stale-Account",
+        marker_ep,
+        DeviceOs::Windows,
+        Utc::now(),
+    )
+    .expect("marker device");
+
+    bridge.logout_account().expect("logout");
+    let scope_out = desktop.account_sync.active_account_scope();
+    let gen_out = desktop.account_sync.current_session_generation();
+    assert!(scope_out.is_none());
+    assert!(gen_out > gen_a);
+    assert!(
+        !desktop.set_cached_devices_if_matches(Some(scope_a.clone()), gen_a, vec![marker.clone()]),
+        "登出后旧账号代次缓存写入必须被拒绝"
+    );
+    assert!(desktop.cached_devices().is_empty());
+
+    bridge
+        .login_account(&url, "alice", "pass-123")
+        .expect("login again");
+    let scope_b = desktop
+        .account_sync
+        .active_account_scope()
+        .expect("scope B");
+    let gen_b = desktop.account_sync.current_session_generation();
+    assert!(gen_b > gen_out);
+    assert!(!desktop.set_cached_devices_if_matches(Some(scope_a), gen_a, vec![marker.clone()]));
+    assert!(!desktop.set_cached_devices_if_matches(None, gen_out, vec![marker.clone()]));
+    assert!(desktop.cached_devices().iter().all(|d| d.id != marker.id));
+    assert!(desktop.set_cached_devices_if_matches(Some(scope_b), gen_b, vec![marker.clone()]));
+    assert!(desktop.cached_devices().iter().any(|d| d.id == marker.id));
+
+    rt_handle
+        .block_on(desktop.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(3))))
+        .expect("shutdown");
+    task.abort();
+}
+
+#[test]
+fn device_actions_use_account_projection_when_signed_in() {
+    let rt_handle = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (url, server, task) = rt_handle.block_on(spawn_sync_mock());
+    let remote_ep = EndpointIdentity::parse("b".repeat(64)).expect("remote ep");
+    server
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .devices
+        .insert(
+            remote_ep.as_str().to_string(),
+            json!({
+                "endpoint_id": remote_ep.as_str(),
+                "name": "Remote-Server",
+                "os": "windows",
+                "role": "host",
+                "favorite": false,
+                "wol_mac": null,
+                "wol_broadcast": null,
+                "wol_port": null,
+                "relay_url": null,
+                "direct_addrs": [],
+                "last_seen_at": "2026-12-05T00:00:00Z",
+                "online": false
+            }),
+        );
+    let dir = TempDir::new().expect("dir");
+    let layout = DataDirLayout::from_root(dir.path()).expect("layout");
+    let desktop = rt_handle
+        .block_on(DesktopRuntime::start(
+            rt_handle.handle().clone(),
+            layout,
+            true,
+        ))
+        .expect("desktop");
+
+    let local_wol =
+        WakeOnLanConfig::new(MacAddress::parse("11:22:33:44:55:66").expect("local mac"));
+    let mut local_row = Device::new(
+        "Local-Row",
+        remote_ep.clone(),
+        DeviceOs::Windows,
+        Utc::now(),
+    )
+    .expect("local row");
+    local_row.favorite = true;
+    local_row
+        .set_wol(Some(local_wol), Utc::now())
+        .expect("set local wol");
+    let device_id = local_row.id;
+    rt_handle
+        .block_on(desktop.device_repo.save_device(&local_row))
+        .expect("save local row");
+
+    let bridge = desktop.ui_bridge();
+    bridge
+        .register_account(&url, "alice", "pass-123", None)
+        .expect("register");
+    let scope = desktop.account_sync.active_account_scope().expect("scope");
+    let local_row_after = rt_handle
+        .block_on(desktop.device_repo.get_device(device_id))
+        .expect("query local")
+        .expect("local row preserved");
+    assert!(local_row_after.favorite);
+    assert_eq!(local_row_after.wol.as_ref().map(|w| w.port), Some(9));
+    let account_view = rt_handle
+        .block_on(desktop.device_repo.get_account_device(&scope, device_id))
+        .expect("query account")
+        .expect("account row exists");
+    assert_eq!(account_view.name, "Remote-Server");
+    assert!(!account_view.favorite);
+    assert!(account_view.wol.is_none());
+
+    // 账号投影无 WoL：绝不能回退读取本地行的 WoL 发出魔术包。
+    let wake_err = bridge
+        .wake_device(device_id)
+        .expect_err("account device without WoL must fail");
+    assert!(
+        wake_err.contains("WoL") || wake_err.contains("MAC"),
+        "err={wake_err}"
+    );
+
+    // 收藏切换必须基于账号投影值 false -> true，而非本地行的 true -> false。
+    let toggled = bridge.toggle_favorite(device_id).expect("toggle favorite");
+    assert!(toggled.favorite);
+    {
+        let guard = server.lock().unwrap_or_else(|p| p.into_inner());
+        let (ep, body) = guard.patch_requests.last().expect("favorite patch");
+        assert_eq!(ep, remote_ep.as_str());
+        assert_eq!(body, &json!({ "favorite": true }));
+    }
+
+    // WoL 配置走账号 PATCH，且使用账号投影目标而非本地行旧配置。
+    let mut account_wol =
+        WakeOnLanConfig::new(MacAddress::parse("AA:BB:CC:DD:EE:FF").expect("account mac"));
+    account_wol.port = 7;
+    let configured = bridge
+        .configure_device_wol(device_id, Some(account_wol))
+        .expect("configure account wol");
+    assert_eq!(configured.wol.as_ref().map(|w| w.port), Some(7));
+    {
+        let guard = server.lock().unwrap_or_else(|p| p.into_inner());
+        let (ep, body) = guard.patch_requests.last().expect("wol patch");
+        assert_eq!(ep, remote_ep.as_str());
+        assert_eq!(body["wol_mac"], json!("AA:BB:CC:DD:EE:FF"));
+        assert_eq!(body["wol_broadcast"], json!("255.255.255.255"));
+        assert_eq!(body["wol_port"], json!(7));
+    }
+    let local_row_still = rt_handle
+        .block_on(desktop.device_repo.get_device(device_id))
+        .expect("query local again")
+        .expect("local row still present");
+    assert_eq!(
+        local_row_still.wol.as_ref().map(|w| w.port),
+        Some(9),
+        "账号 WoL 变更不得把本地设备行旧配置覆盖或删除"
+    );
+
     rt_handle
         .block_on(desktop.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(3))))
         .expect("shutdown");

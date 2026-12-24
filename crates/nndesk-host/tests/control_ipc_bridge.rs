@@ -1281,7 +1281,6 @@ async fn host_cloud_sync_restore_saved_session_does_not_resurrect_session_after_
         relay_stun_ports: None,
         relay_quic_cert_pem: None,
         nat_discovery: None,
-        explicit_rebind: false,
     };
     let encoded_session = serde_json::to_vec(&saved_session).expect("encode saved session");
     host.vault()
@@ -1590,4 +1589,582 @@ async fn relay_policy_switch_acks_within_ipc_budget_without_blocking_on_old_endp
     host.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(4)))
         .await
         .expect("shutdown host");
+}
+
+/// 测试用云端 HTTP 服务：支持注册成功/409 解绑/500 失败与可门控设备列表响应。
+#[derive(Default)]
+struct HostCloudMockState {
+    register_requests: Vec<serde_json::Value>,
+    list_requests: usize,
+    unbound_register: bool,
+    fail_register: bool,
+    register_name: String,
+    devices: Vec<serde_json::Value>,
+    list_gate: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::Arc<tokio::sync::Notify>,
+    )>,
+}
+
+fn host_cloud_mock(name: &str) -> HostCloudMockState {
+    HostCloudMockState {
+        register_name: name.to_string(),
+        ..HostCloudMockState::default()
+    }
+}
+
+async fn spawn_host_cloud_mock(
+    initial: HostCloudMockState,
+) -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<HostCloudMockState>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+
+    async fn read_request(stream: &mut TcpStream) -> (String, String) {
+        let mut buf = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 2048];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                return (String::new(), String::new());
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let content_len = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let body_start = header_end + 4;
+        while buf.len() < body_start + content_len {
+            let n = stream.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let line = head.lines().next().unwrap_or_default().to_string();
+        let body =
+            String::from_utf8_lossy(&buf[body_start..(body_start + content_len).min(buf.len())])
+                .into_owned();
+        (line, body)
+    }
+
+    async fn write_json(stream: &mut TcpStream, status: &str, body: &serde_json::Value) {
+        let payload = serde_json::to_vec(body).unwrap_or_default();
+        let header = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        let _ = stream.write_all(header.as_bytes()).await;
+        let _ = stream.write_all(&payload).await;
+        let _ = stream.shutdown().await;
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind host cloud mock");
+    let url = format!("http://{}", listener.local_addr().expect("mock addr"));
+    let state = std::sync::Arc::new(std::sync::Mutex::new(initial));
+    let state_loop = std::sync::Arc::clone(&state);
+    let task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let state_conn = std::sync::Arc::clone(&state_loop);
+            tokio::spawn(async move {
+                let mut stream = stream;
+                let (line, body) = read_request(&mut stream).await;
+                if line.starts_with("POST /api/v1/devices/register") {
+                    let request: serde_json::Value =
+                        serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                    let (unbound, fail, name, endpoint_id, role) = {
+                        let mut guard = state_conn.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.register_requests.push(request.clone());
+                        (
+                            guard.unbound_register,
+                            guard.fail_register,
+                            guard.register_name.clone(),
+                            request["endpoint_id"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_string(),
+                            request["role"].as_str().unwrap_or("host").to_string(),
+                        )
+                    };
+                    if unbound {
+                        write_json(
+                            &mut stream,
+                            "409 Conflict",
+                            &serde_json::json!({
+                                "error": {
+                                    "code": "device_unbound",
+                                    "message": "设备已被账号解绑"
+                                }
+                            }),
+                        )
+                        .await;
+                    } else if fail {
+                        write_json(
+                            &mut stream,
+                            "500 Internal Server Error",
+                            &serde_json::json!({
+                                "error": { "code": "internal", "message": "模拟注册失败" }
+                            }),
+                        )
+                        .await;
+                    } else {
+                        write_json(
+                            &mut stream,
+                            "200 OK",
+                            &serde_json::json!({
+                                "endpoint_id": endpoint_id,
+                                "name": name,
+                                "os": "windows",
+                                "role": role,
+                                "favorite": false,
+                                "wol_mac": null,
+                                "wol_broadcast": null,
+                                "wol_port": null,
+                                "relay_url": null,
+                                "direct_addrs": [],
+                                "last_seen_at": "2026-01-01T00:00:00Z",
+                                "online": true
+                            }),
+                        )
+                        .await;
+                    }
+                } else if line.starts_with("GET /api/v1/devices") {
+                    let gate = {
+                        let mut guard = state_conn.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.list_requests += 1;
+                        guard.list_gate.take()
+                    };
+                    if let Some((entered, release)) = gate {
+                        let _ = entered.send(());
+                        release.notified().await;
+                    }
+                    let devices = {
+                        let guard = state_conn.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.devices.clone()
+                    };
+                    write_json(
+                        &mut stream,
+                        "200 OK",
+                        &serde_json::json!({
+                            "devices": devices,
+                            "controller_endpoint_ids": []
+                        }),
+                    )
+                    .await;
+                } else {
+                    write_json(
+                        &mut stream,
+                        "404 Not Found",
+                        &serde_json::json!({
+                            "error": { "code": "not_found", "message": "未知接口" }
+                        }),
+                    )
+                    .await;
+                }
+            });
+        }
+    });
+    (url, state, task)
+}
+
+async fn wait_for_host_cloud_requests(
+    state: &std::sync::Arc<std::sync::Mutex<HostCloudMockState>>,
+    min_register: usize,
+    min_list: usize,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        {
+            let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.register_requests.len() >= min_register && guard.list_requests >= min_list {
+                return;
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+            panic!(
+                "等待云端请求超时：register={} list={}",
+                guard.register_requests.len(),
+                guard.list_requests
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+async fn start_cloud_test_host() -> (tempfile::TempDir, Arc<HeadlessHostRuntime>) {
+    let dir = tempdir().expect("tempdir");
+    let layout = DataDirLayout::from_root(dir.path().to_path_buf()).expect("layout");
+    let master_key_path = layout.local_vault_key_path();
+    let mut cfg = HeadlessHostConfig::production(layout, true);
+    cfg.master_key_provider = Some(Arc::new(LocalSealedKeyFileProvider::new(master_key_path)));
+    cfg.displays_override = Some(Vec::new());
+    let host = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), cfg)
+        .await
+        .expect("start host");
+    (dir, host)
+}
+
+fn cloud_session_json(server_url: &str, username: &str, user_id: Option<&str>) -> String {
+    serde_json::json!({
+        "server_url": server_url,
+        "username": username,
+        "token": format!("token-{username}"),
+        "user_id": user_id,
+        "relay_url": null
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn update_config_legacy_explicit_rebind_json_does_not_trigger_rebind() {
+    let _lock = CONTROL_IPC_TEST_LOCK.lock().await;
+    use nndesk_infrastructure::HostCloudBindingStateDto;
+
+    let (url, state, server_task) = spawn_host_cloud_mock(host_cloud_mock("Legacy-Host")).await;
+    let (_dir, host) = start_cloud_test_host().await;
+    let legacy_session = serde_json::json!({
+        "server_url": url,
+        "username": "legacy-user",
+        "user_id": "user-1",
+        "token": "legacy-token",
+        "relay_url": null,
+        "_explicit_rebind": true
+    })
+    .to_string();
+    let (resp, _) = execute_control_request(
+        &host,
+        HostServiceRequest::UpdateConfig(HostServiceConfigPatch {
+            account_session_json: nndesk_infrastructure::PatchValue::Set(legacy_session),
+            ..HostServiceConfigPatch::default()
+        }),
+    )
+    .await;
+    assert_eq!(resp, HostServiceResponse::Ok);
+    wait_for_host_cloud_requests(&state, 1, 1).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    {
+        let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(
+            guard.register_requests.len(),
+            1,
+            "旧 _explicit_rebind 字段不得触发额外显式重绑定请求"
+        );
+        assert!(
+            !guard.register_requests[0]["rebind"]
+                .as_bool()
+                .unwrap_or(false)
+        );
+    }
+    let snap = receive_snapshot(&host).await;
+    assert_eq!(
+        snap.local_host_binding_state,
+        Some(HostCloudBindingStateDto::Bound)
+    );
+    host.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(4)))
+        .await
+        .expect("shutdown host");
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn rebind_local_host_ipc_validates_target_and_returns_bound_snapshot_or_error() {
+    let _lock = CONTROL_IPC_TEST_LOCK.lock().await;
+    use nndesk_infrastructure::HostCloudBindingStateDto;
+
+    let (url, state, server_task) = spawn_host_cloud_mock(host_cloud_mock("Bound-Host")).await;
+    let (_dir, host) = start_cloud_test_host().await;
+    let (resp, _) = execute_control_request(
+        &host,
+        HostServiceRequest::UpdateConfig(HostServiceConfigPatch {
+            account_session_json: nndesk_infrastructure::PatchValue::Set(cloud_session_json(
+                &url,
+                "bound-user",
+                Some("user-1"),
+            )),
+            ..HostServiceConfigPatch::default()
+        }),
+    )
+    .await;
+    assert_eq!(resp, HostServiceResponse::Ok);
+    wait_for_host_cloud_requests(&state, 1, 1).await;
+    let registrations_before = state
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .register_requests
+        .len();
+
+    // 服务器地址不匹配 / 用户 ID 不匹配均直接拒绝且不触发任何注册请求。
+    let (mismatch_url, _) = execute_control_request(
+        &host,
+        HostServiceRequest::RebindLocalHost {
+            server_url: "http://127.0.0.1:9".to_string(),
+            user_id: Some("user-1".to_string()),
+            operation_id: "op-mismatch-url".to_string(),
+        },
+    )
+    .await;
+    assert!(matches!(mismatch_url, HostServiceResponse::Error { .. }));
+    let (mismatch_user, _) = execute_control_request(
+        &host,
+        HostServiceRequest::RebindLocalHost {
+            server_url: url.clone(),
+            user_id: Some("user-other".to_string()),
+            operation_id: "op-mismatch-user".to_string(),
+        },
+    )
+    .await;
+    assert!(matches!(mismatch_user, HostServiceResponse::Error { .. }));
+    assert_eq!(
+        state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .register_requests
+            .len(),
+        registrations_before
+    );
+
+    // 成功路径：末尾斜杠归一化后匹配，等待真实注册成功并返回 Bound 快照。
+    let (success, _) = execute_control_request(
+        &host,
+        HostServiceRequest::RebindLocalHost {
+            server_url: format!("{url}/"),
+            user_id: Some("user-1".to_string()),
+            operation_id: "op-success".to_string(),
+        },
+    )
+    .await;
+    match success {
+        HostServiceResponse::Snapshot(snapshot) => {
+            assert_eq!(
+                snapshot.local_host_binding_state,
+                Some(HostCloudBindingStateDto::Bound)
+            );
+            assert_eq!(snapshot.host_name, "Bound-Host");
+        }
+        other => panic!("expected Snapshot, got {other:?}"),
+    }
+    {
+        let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(guard.register_requests.len(), registrations_before + 1);
+        assert_eq!(
+            guard.register_requests.last().unwrap()["rebind"],
+            serde_json::json!(true)
+        );
+    }
+
+    // 服务端 500 失败必须向调用方返回 Error。
+    state
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .fail_register = true;
+    let (failed, _) = execute_control_request(
+        &host,
+        HostServiceRequest::RebindLocalHost {
+            server_url: url.clone(),
+            user_id: Some("user-1".to_string()),
+            operation_id: "op-500".to_string(),
+        },
+    )
+    .await;
+    assert!(matches!(failed, HostServiceResponse::Error { .. }));
+
+    // 服务端 409 device_unbound 必须返回 Error 并同步反映 Unbound 状态。
+    {
+        let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.fail_register = false;
+        guard.unbound_register = true;
+    }
+    let (unbound, _) = execute_control_request(
+        &host,
+        HostServiceRequest::RebindLocalHost {
+            server_url: url.clone(),
+            user_id: Some("user-1".to_string()),
+            operation_id: "op-409".to_string(),
+        },
+    )
+    .await;
+    assert!(matches!(unbound, HostServiceResponse::Error { .. }));
+    assert_eq!(
+        receive_snapshot(&host).await.local_host_binding_state,
+        Some(HostCloudBindingStateDto::Unbound)
+    );
+
+    host.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(4)))
+        .await
+        .expect("shutdown host");
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn cloud_session_switch_logout_and_stale_list_do_not_leak_binding_or_name() {
+    let _lock = CONTROL_IPC_TEST_LOCK.lock().await;
+    use nndesk_application::ports::transport::TransportEndpoint;
+    use nndesk_domain::AccessPolicy;
+    use nndesk_host::cloud_sync::{HostCloudSyncManager, StoredHostAccountSession};
+    use nndesk_infrastructure::HostCloudBindingStateDto;
+    use std::sync::Arc;
+
+    let (url_a, state_a, task_a) = spawn_host_cloud_mock(HostCloudMockState {
+        unbound_register: true,
+        register_name: "A-Host".to_string(),
+        ..HostCloudMockState::default()
+    })
+    .await;
+    let (url_b, state_b, task_b) = spawn_host_cloud_mock(host_cloud_mock("B-Host")).await;
+    let (_dir, host) = start_cloud_test_host().await;
+    let make_session = |url: &str, username: &str, user_id: &str| StoredHostAccountSession {
+        server_url: url.to_string(),
+        username: username.to_string(),
+        token: format!("token-{username}"),
+        user_id: Some(user_id.to_string()),
+        relay_url: None,
+        relay_quic_port: None,
+        relay_stun_ports: None,
+        relay_quic_cert_pem: None,
+        nat_discovery: None,
+    };
+    let mgr = HostCloudSyncManager::new(
+        tokio::runtime::Handle::current(),
+        Arc::clone(host.vault()),
+        Arc::clone(host.endpoint()),
+        Arc::clone(host.orchestrator()),
+        AccessPolicy::default(),
+        true,
+        "Initial-Host".to_string(),
+    )
+    .expect("create manager");
+
+    // 账号 A 注册返回 409：进入 Unbound；切换 B 时无条件重置为 Bound。
+    mgr.store_session_without_sync(make_session(&url_a, "user-a", "user-a-id"))
+        .await
+        .expect("store A");
+    mgr.sync_and_restart_heartbeat().await;
+    assert_eq!(mgr.binding_state(), HostCloudBindingStateDto::Unbound);
+    mgr.apply_session(Some(make_session(&url_b, "user-b", "user-b-id")))
+        .await
+        .expect("switch to B");
+    assert_eq!(
+        mgr.binding_state(),
+        HostCloudBindingStateDto::Bound,
+        "切换账号必须重置旧账号的解绑标记"
+    );
+    wait_for_host_cloud_requests(&state_b, 1, 1).await;
+
+    // 再次制造 B 的 Unbound 后登出：会话清除后未登录，且重新安装新会话立即为 Bound。
+    state_b
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .unbound_register = true;
+    mgr.sync_and_restart_heartbeat().await;
+    assert_eq!(mgr.binding_state(), HostCloudBindingStateDto::Unbound);
+    mgr.clear_session().await.expect("clear session");
+    assert_eq!(
+        mgr.binding_state(),
+        HostCloudBindingStateDto::Unauthenticated
+    );
+    state_b
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .unbound_register = false;
+    mgr.store_session_without_sync(make_session(&url_b, "user-b2", "user-b2-id"))
+        .await
+        .expect("reinstall session");
+    assert_eq!(
+        mgr.binding_state(),
+        HostCloudBindingStateDto::Bound,
+        "登出后安装新会话不得残留旧解绑标记"
+    );
+    mgr.clear_session().await.expect("clear before stale test");
+    let name_before_stale = host.orchestrator().host_name();
+
+    // 旧代次 list 响应迟到：不得覆盖新会话的名称或解绑标记。
+    let local_ep = host.endpoint().local_endpoint_id();
+    let stale_ep = local_ep.as_str().to_string();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let release = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut guard = state_a.lock().unwrap_or_else(|p| p.into_inner());
+        guard.register_requests.clear();
+        guard.list_requests = 0;
+        guard.devices = vec![serde_json::json!({
+            "endpoint_id": stale_ep,
+            "name": "Stale-Name",
+            "os": "windows",
+            "role": "host",
+            "favorite": false,
+            "wol_mac": null,
+            "wol_broadcast": null,
+            "wol_port": null,
+            "relay_url": null,
+            "direct_addrs": [],
+            "last_seen_at": "2026-01-01T00:00:00Z",
+            "online": true
+        })];
+        guard.list_gate = Some((entered_tx, Arc::clone(&release)));
+    }
+    mgr.store_session_without_sync(make_session(&url_a, "user-a2", "user-a2-id"))
+        .await
+        .expect("store A stale");
+    let mgr_for_stale = Arc::clone(&mgr);
+    let stale_task = tokio::spawn(async move {
+        mgr_for_stale.sync_and_restart_heartbeat().await;
+    });
+    tokio::time::timeout(Duration::from_secs(4), entered_rx)
+        .await
+        .expect("wait stale list entered")
+        .expect("stale list signal");
+    assert_eq!(mgr.binding_state(), HostCloudBindingStateDto::Unbound);
+
+    // 切换到不可达服务器 B（后台同步不会写入本机名称），只验证旧 A 响应被丢弃。
+    mgr.apply_session(Some(make_session(
+        "http://127.0.0.1:9",
+        "user-c",
+        "user-c-id",
+    )))
+    .await
+    .expect("switch to unreachable B");
+    assert_eq!(mgr.binding_state(), HostCloudBindingStateDto::Bound);
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(4), stale_task)
+        .await
+        .expect("stale sync join timeout")
+        .expect("stale sync join");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        mgr.binding_state(),
+        HostCloudBindingStateDto::Bound,
+        "旧代次 list 响应不得把新会话标记为 Unbound"
+    );
+    assert_eq!(
+        host.orchestrator().host_name(),
+        name_before_stale,
+        "旧代次 list 响应不得覆盖新会话的本机名称"
+    );
+    assert_ne!(host.orchestrator().host_name(), "Stale-Name");
+
+    mgr.shutdown().await;
+    host.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(4)))
+        .await
+        .expect("shutdown host");
+    task_a.abort();
+    task_b.abort();
 }

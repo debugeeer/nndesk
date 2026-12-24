@@ -97,7 +97,8 @@ impl AccountSyncManager {
             .await
         {
             Ok(device) => {
-                self.refresh_account_cache(scope, device.clone()).await;
+                self.refresh_account_cache(scope, device.clone(), expected_gen)
+                    .await;
                 Ok(device)
             }
             Err(err) => {
@@ -109,18 +110,24 @@ impl AccountSyncManager {
         }
     }
 
-    /// 立即从账号范围重读并刷新运行期缓存，同时唤醒主控制台快照。
-    async fn refresh_account_cache(&self, scope: &AccountScope, fallback: Device) {
+    /// 立即从账号范围重读并以代次门禁刷新运行期缓存，同时唤醒主控制台快照。
+    async fn refresh_account_cache(
+        &self,
+        scope: &AccountScope,
+        fallback: Device,
+        expected_gen: u64,
+    ) {
         if let Some(rt) = self.runtime_weak.get().and_then(std::sync::Weak::upgrade) {
             let devices = self
                 .device_repo
                 .list_account_devices(scope)
                 .await
                 .unwrap_or_else(|_| vec![fallback]);
-            rt.set_cached_devices(devices);
-            let _ = rt
-                .window_cmd_tx
-                .send(WindowCommand::RefreshConsoleSnapshots);
+            if rt.set_cached_devices_if_matches(Some(scope.clone()), expected_gen, devices) {
+                let _ = rt
+                    .window_cmd_tx
+                    .send(WindowCommand::RefreshConsoleSnapshots);
+            }
         }
     }
 
@@ -253,16 +260,17 @@ impl AccountSyncManager {
                 .list_account_devices(&scope)
                 .await
                 .unwrap_or_default();
-            rt.set_cached_devices(devices);
-            let _ = rt
-                .window_cmd_tx
-                .send(WindowCommand::RefreshConsoleSnapshots);
+            if rt.set_cached_devices_if_matches(Some(scope.clone()), expected_gen, devices) {
+                let _ = rt
+                    .window_cmd_tx
+                    .send(WindowCommand::RefreshConsoleSnapshots);
+            }
         }
         Ok(())
     }
 
     /// 用户显式触发本机主机重新绑定：独立桌面直接 `rebind: true` 注册；
-    /// 委派桌面通过既有会话 IPC 携带一次性授权，由系统服务 `H` 完成 `rebind`（等服务确认后刷新）。
+    /// 委派桌面通过显式 `RebindLocalHost` IPC 由系统服务 `H` 完成并等待真实确认快照。
     pub async fn rebind_local_host(self: &Arc<Self>) -> Result<(), String> {
         let sess = {
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -272,10 +280,14 @@ impl AccountSyncManager {
                 .ok_or_else(|| "请先登录自建服务器账号后再重新绑定本机".to_owned())?
         };
         if let Some(svc) = &self.service_host {
-            let session_json =
-                serde_json::to_string(&sess).map_err(|err| format!("编码账号会话失败：{err}"))?;
-            let patch = self.session_sync_patch(Some(session_json), true);
-            svc.update_config(patch).await?;
+            let snapshot = svc
+                .rebind_local_host(&sess.server_url, sess.user_id.as_deref())
+                .await?;
+            if snapshot.local_host_binding_state
+                == Some(nndesk_infrastructure::HostCloudBindingStateDto::Unbound)
+            {
+                return Err("系统服务返回本机仍处于账号解绑状态".to_owned());
+            }
             self.set_local_host_unbound(false);
             let _ = self.register_local_and_sync_with_rebind(false).await;
             if let Some(rt) = self.runtime_weak.get().and_then(std::sync::Weak::upgrade) {
@@ -372,16 +384,6 @@ impl AccountSyncManager {
         }
         sort_actionable_devices(&mut devices);
         Ok(devices)
-    }
-
-    /// 强制用指定权威设备列表刷新运行期缓存（绕过 450ms 节流）并唤醒主控制台。
-    pub(crate) fn publish_runtime_device_cache(&self, devices: Vec<Device>) {
-        if let Some(rt) = self.runtime_weak.get().and_then(std::sync::Weak::upgrade) {
-            rt.set_cached_devices(devices);
-            let _ = rt
-                .window_cmd_tx
-                .send(WindowCommand::RefreshConsoleSnapshots);
-        }
     }
 }
 

@@ -15,12 +15,41 @@ use nndesk_application::{
         transport::{DiscoveredLanPeer, RelayPolicy, TransportEndpoint},
     },
 };
-use nndesk_domain::{AccessMode, Device, DeviceId, LocalDeviceProvenance, QuickLaunchPreset};
+use nndesk_domain::{
+    AccessMode, Device, DeviceId, LocalDeviceProvenance, QuickLaunchPreset, WakeOnLanConfig,
+};
 use nndesk_ui::LocalNodeStatus;
 use tracing::warn;
 
 use super::{DesktopUiBridge, await_off_gui};
-use crate::{runtime::WindowCommand, session_bridge::is_real_gui_thread};
+use crate::{
+    runtime::{DesktopRuntime, WindowCommand},
+    session_bridge::is_real_gui_thread,
+};
+
+/// 按当前账号作用域解析目标设备：已登录时只读账号关联投影，绝不回退全局本地设备行。
+async fn resolve_device_for_action(
+    rt: &Arc<DesktopRuntime>,
+    device_id: DeviceId,
+) -> Result<(Device, bool), String> {
+    if let Some(scope) = rt.account_sync.active_account_scope() {
+        let device = rt
+            .device_repo
+            .get_account_device(&scope, device_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "未找到目标设备".to_string())?;
+        Ok((device, true))
+    } else {
+        let device = rt
+            .device_repo
+            .get_device(device_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "未找到目标设备".to_string())?;
+        Ok((device, false))
+    }
+}
 
 impl DesktopUiBridge {
     /// 读取设备列表（自动剔除本机自身节点）：GPUI 主线程 0ms 返回缓存并触发后台刷新，非 GUI 线程走有界查询。
@@ -274,36 +303,26 @@ impl DesktopUiBridge {
         }
     }
 
-    /// 发送局域网 WoL 幻数据包唤醒目标设备。
+    /// 发送局域网 WoL 幻数据包唤醒目标设备；仅在后台执行器运行并返回真实发送错误。
     pub(super) fn wake_device_impl(&self, device_id: DeviceId) -> Result<(), String> {
         if is_real_gui_thread() {
-            let dev = self
-                .runtime
-                .resolve_device_record(device_id)
-                .ok_or_else(|| "未找到目标设备".to_owned())?;
-            if dev.wol.is_none() {
-                return Err("该设备尚未记录 WoL MAC 地址，无法发送局域网唤醒包".to_owned());
-            }
-            let rt = Arc::clone(&self.runtime);
-            self.runtime.runtime_handle.spawn(async move {
-                let _ = rt.directory.wake_device(device_id).await;
-            });
-            return Ok(());
+            return Err("设备局域网唤醒需在后台执行器中运行，请稍后重试".to_owned());
         }
         let rt = Arc::clone(&self.runtime);
         await_off_gui(
             &self.runtime.runtime_handle,
             Duration::from_secs(5),
             async move {
-                rt.directory
-                    .wake_device(device_id)
-                    .await
-                    .map_err(|e| e.to_string())
+                let (device, _) = resolve_device_for_action(&rt, device_id).await?;
+                let wol = device.wol.as_ref().ok_or_else(|| {
+                    "该设备尚未记录 WoL MAC 地址，无法发送局域网唤醒包".to_string()
+                })?;
+                rt.directory.wake_wol(wol).await.map_err(|e| e.to_string())
             },
         )
     }
 
-    /// 重命名设备：账号设备先等服务端 PATCH 确认，再用服务端规范记录更新本地；本地设备走目录更新。
+    /// 重命名设备：账号设备从账号投影解析并等待服务端 PATCH 确认；本地设备走目录更新并标记本地来源。
     pub(super) fn rename_device_impl(
         &self,
         device_id: DeviceId,
@@ -317,21 +336,8 @@ impl DesktopUiBridge {
             &self.runtime.runtime_handle,
             Duration::from_secs(8),
             async move {
-                let device = rt
-                    .device_repo
-                    .get_device(device_id)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| "未找到目标设备".to_owned())?;
+                let (device, scoped) = resolve_device_for_action(&rt, device_id).await?;
                 let endpoint = device.endpoint_id.clone();
-                let scoped = match rt.account_sync.active_account_scope() {
-                    Some(scope) => rt
-                        .device_repo
-                        .is_device_in_account_scope(&scope, &endpoint)
-                        .await
-                        .map_err(|e| e.to_string())?,
-                    None => false,
-                };
                 let updated = if scoped {
                     rt.account_sync
                         .rename_synced_device(&endpoint, new_name)
@@ -354,7 +360,7 @@ impl DesktopUiBridge {
         )
     }
 
-    /// 切换设备收藏：账号设备仅 PATCH `favorite`，服务端确认后更新本地；本地收藏标记显式本地来源。
+    /// 切换设备收藏：账号设备仅按账号投影值 PATCH `favorite`；本地收藏标记显式本地来源。
     pub(super) fn toggle_favorite_impl(&self, device_id: DeviceId) -> Result<Device, String> {
         if is_real_gui_thread() {
             return Err("设备收藏变更需在后台执行器中运行，请稍后重试".to_owned());
@@ -364,21 +370,8 @@ impl DesktopUiBridge {
             &self.runtime.runtime_handle,
             Duration::from_secs(8),
             async move {
-                let current = rt
-                    .device_repo
-                    .get_device(device_id)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| "未找到目标设备".to_owned())?;
+                let (current, scoped) = resolve_device_for_action(&rt, device_id).await?;
                 let endpoint = current.endpoint_id.clone();
-                let scoped = match rt.account_sync.active_account_scope() {
-                    Some(scope) => rt
-                        .device_repo
-                        .is_device_in_account_scope(&scope, &endpoint)
-                        .await
-                        .map_err(|e| e.to_string())?,
-                    None => false,
-                };
                 let updated = if scoped {
                     rt.account_sync
                         .set_synced_device_favorite(&endpoint, !current.favorite)
@@ -401,7 +394,7 @@ impl DesktopUiBridge {
         )
     }
 
-    /// 删除设备：账号设备先等服务端 DELETE 确认，再移除本地账号关联；本地设备直接删本地记录。
+    /// 删除设备：账号设备只按账号投影解析并等待服务端 DELETE；本地设备直接删本地记录。
     pub(super) fn remove_device_impl(&self, device_id: DeviceId) -> Result<(), String> {
         if is_real_gui_thread() {
             return Err("删除设备需在后台执行器中运行，请稍后重试".to_owned());
@@ -411,32 +404,68 @@ impl DesktopUiBridge {
             &self.runtime.runtime_handle,
             Duration::from_secs(8),
             async move {
-                let device = rt
+                if let Some(scope) = rt.account_sync.active_account_scope() {
+                    if let Some(device) = rt
+                        .device_repo
+                        .get_account_device(&scope, device_id)
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        rt.account_sync
+                            .delete_synced_device(&device.endpoint_id)
+                            .await?;
+                    }
+                } else if rt
                     .device_repo
                     .get_device(device_id)
                     .await
-                    .map_err(|e| e.to_string())?;
-                if let Some(device) = device {
-                    let endpoint = device.endpoint_id.clone();
-                    let scoped = match rt.account_sync.active_account_scope() {
-                        Some(scope) => rt
-                            .device_repo
-                            .is_device_in_account_scope(&scope, &endpoint)
-                            .await
-                            .map_err(|e| e.to_string())?,
-                        None => false,
-                    };
-                    if scoped {
-                        rt.account_sync.delete_synced_device(&endpoint).await?;
-                    } else {
-                        rt.directory
-                            .delete_device(device_id)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                    }
+                    .map_err(|e| e.to_string())?
+                    .is_some()
+                {
+                    rt.directory
+                        .delete_device(device_id)
+                        .await
+                        .map_err(|e| e.to_string())?;
                 }
                 rt.refresh_devices_cache_from_source().await?;
                 Ok(())
+            },
+        )
+    }
+
+    /// 配置或清除设备 WoL：账号设备通过服务端 PATCH 确认并更新关联，本地设备更新本地资料。
+    pub(super) fn configure_device_wol_impl(
+        &self,
+        device_id: DeviceId,
+        wol: Option<WakeOnLanConfig>,
+    ) -> Result<Device, String> {
+        if is_real_gui_thread() {
+            return Err("配置设备 WoL 需在后台执行器中运行，请稍后重试".to_owned());
+        }
+        let rt = Arc::clone(&self.runtime);
+        await_off_gui(
+            &self.runtime.runtime_handle,
+            Duration::from_secs(8),
+            async move {
+                let (device, scoped) = resolve_device_for_action(&rt, device_id).await?;
+                let updated = if scoped {
+                    rt.account_sync
+                        .configure_synced_device_wol(&device.endpoint_id, wol)
+                        .await?
+                } else {
+                    let updated = rt
+                        .directory
+                        .configure_wol(device_id, wol)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let _ = rt
+                        .device_repo
+                        .set_device_provenance(device_id, LocalDeviceProvenance::ExplicitLocal)
+                        .await;
+                    updated
+                };
+                rt.refresh_devices_cache_from_source().await?;
+                Ok(updated)
             },
         )
     }

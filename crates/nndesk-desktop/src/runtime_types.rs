@@ -17,7 +17,7 @@ use nndesk_application::{
         transport::{LanDiscovery, TransportEndpoint},
     },
 };
-use nndesk_domain::{Device, DeviceId, DeviceOs, EndpointIdentity, SessionId};
+use nndesk_domain::{AccountScope, Device, DeviceId, DeviceOs, EndpointIdentity, SessionId};
 use nndesk_ui::{AssistAuthMode as UiAssistAuthMode, UiAppBridge};
 use tracing::warn;
 
@@ -25,6 +25,14 @@ use super::DesktopRuntime;
 use crate::{
     shared_peer::current_device_os, ui_bridge::DesktopUiBridge, viewer_session::LiveViewerSession,
 };
+
+/// 带账号范围与代次戳记的设备缓存快照，避免旧账号异步查询结果在切换/登出后覆盖新会话缓存。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AccountDeviceCacheSnapshot {
+    pub(crate) scope: Option<AccountScope>,
+    pub(crate) generation: u64,
+    pub(crate) devices: Vec<Device>,
+}
 
 /// 待按提交顺序串行落盘的核心设置任务；在 GUI 主线程同步入队以保证严格 FIFO 顺序。
 pub(crate) struct PendingSettingsSave {
@@ -534,7 +542,6 @@ impl DesktopRuntime {
                 confirmed.access_policy.clone(),
                 confirmed.device_name.clone(),
                 false,
-                false,
             )
         {
             warn!("设置保存失败回滚被控端策略与设备名失败：{err}");
@@ -602,7 +609,6 @@ impl DesktopRuntime {
 
             match persist_res {
                 Ok(saved) => {
-                    let previous_device_name = self.last_confirmed_settings().device_name;
                     self.update_cached_settings_if_not_stale(&saved);
                     self.host_orchestrator.update_host_name(&saved.device_name);
                     let relay_hint = self
@@ -634,10 +640,6 @@ impl DesktopRuntime {
                         .await
                     {
                         warn!("后台设置保存后更新局域网 mDNS 广播状态失败：{err}");
-                    }
-                    if saved.device_name != previous_device_name {
-                        let mgr = Arc::clone(&self.account_sync);
-                        mgr.sync_local_host_name_async();
                     }
                     let _ = self
                         .window_cmd_tx
@@ -739,7 +741,17 @@ impl DesktopRuntime {
         self.cached_devices
             .read()
             .unwrap_or_else(|p| p.into_inner())
+            .devices
             .clone()
+    }
+
+    /// 返回当前设备缓存绑定的账号范围与代次，供诊断与测试核验异步写入隔离。
+    pub fn cached_devices_generation(&self) -> (Option<AccountScope>, u64) {
+        let guard = self
+            .cached_devices
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        (guard.scope.clone(), guard.generation)
     }
 
     /// 仅从可操作列表中剔除本机端点，不再按 IP 启发式删除本地或账号记录；
@@ -826,35 +838,84 @@ impl DesktopRuntime {
         });
     }
 
-    /// 从账号范围或本地来源重读可操作设备并强制刷新缓存，供桥接后台调用。
+    /// 从账号范围或本地来源重读可操作设备并以发起查询时的账号代次门禁刷新缓存。
     pub(crate) async fn refresh_devices_cache_from_source(&self) -> Result<Vec<Device>, String> {
+        let (expected_scope, expected_gen) = self.account_sync.current_scope_and_generation();
         let fresh = self.account_sync.load_actionable_devices().await?;
         let filtered = self.filter_out_self_devices(fresh);
-        *self
-            .cached_devices
-            .write()
-            .unwrap_or_else(|p| p.into_inner()) = filtered.clone();
-        *self
-            .devices_refreshed_at
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Instant::now();
-        let _ = self
-            .window_cmd_tx
-            .send(WindowCommand::RefreshConsoleSnapshots);
-        Ok(filtered)
+        if self.set_cached_devices_if_matches(expected_scope, expected_gen, filtered.clone()) {
+            let _ = self
+                .window_cmd_tx
+                .send(WindowCommand::RefreshConsoleSnapshots);
+            Ok(filtered)
+        } else {
+            // 查询期间账号已切换或登出：丢弃旧账号结果，返回当前新会话缓存。
+            Ok(self.cached_devices())
+        }
     }
 
-    /// 用最新合并设备列表原子刷新内存缓存（自动剔除本机自身节点）并更新时间水位。
-    pub fn set_cached_devices(&self, devices: Vec<Device>) {
+    /// 仅在当前活跃账号范围与会话代次仍等于期望值时原子替换设备缓存，返回是否提交成功。
+    pub fn set_cached_devices_if_matches(
+        &self,
+        expected_scope: Option<AccountScope>,
+        expected_gen: u64,
+        devices: Vec<Device>,
+    ) -> bool {
         let filtered = self.filter_out_self_devices(devices);
-        *self
+        let (current_scope, current_gen) = self.account_sync.current_scope_and_generation();
+        if current_scope != expected_scope || current_gen != expected_gen {
+            return false;
+        }
+        let mut cache = self
             .cached_devices
             .write()
-            .unwrap_or_else(|p| p.into_inner()) = filtered;
+            .unwrap_or_else(|p| p.into_inner());
+        let (current_scope, current_gen) = self.account_sync.current_scope_and_generation();
+        if current_scope != expected_scope || current_gen != expected_gen {
+            return false;
+        }
+        *cache = AccountDeviceCacheSnapshot {
+            scope: expected_scope,
+            generation: expected_gen,
+            devices: filtered,
+        };
+        drop(cache);
         *self
             .devices_refreshed_at
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Instant::now();
+        true
+    }
+
+    /// 用最新合并设备列表原子刷新内存缓存（自动剔除本机自身节点）并写入当前会话戳记。
+    pub fn set_cached_devices(&self, devices: Vec<Device>) {
+        let filtered = self.filter_out_self_devices(devices);
+        let (scope, generation) = self.account_sync.current_scope_and_generation();
+        *self
+            .cached_devices
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = AccountDeviceCacheSnapshot {
+            scope,
+            generation,
+            devices: filtered,
+        };
+        *self
+            .devices_refreshed_at
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Instant::now();
+    }
+
+    /// 会话代次推进时同步清空缓存并绑定到新账号戳记，确保旧异步结果不能再写入。
+    pub(crate) fn reset_cached_devices_for_current_session(&self) {
+        let (scope, generation) = self.account_sync.current_scope_and_generation();
+        *self
+            .cached_devices
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = AccountDeviceCacheSnapshot {
+            scope,
+            generation,
+            devices: Vec::new(),
+        };
     }
 
     /// 异步从 SQLite + mDNS 合并刷新设备缓存并在变化时唤醒主控制台。
@@ -875,14 +936,15 @@ impl DesktopRuntime {
         let rt = Arc::clone(self);
         self.runtime_handle.spawn(async move {
             let _guard = rt.app_edit_lock.lock().await;
+            let (expected_scope, expected_gen) = rt.account_sync.current_scope_and_generation();
             if let Ok(raw_fresh) = rt.account_sync.load_actionable_devices().await {
                 let fresh = rt.filter_out_self_devices(raw_fresh);
                 let changed = {
                     let prev = rt.cached_devices.read().unwrap_or_else(|p| p.into_inner());
-                    *prev != fresh
+                    prev.devices != fresh
                 };
-                *rt.cached_devices.write().unwrap_or_else(|p| p.into_inner()) = fresh;
-                if changed {
+                if rt.set_cached_devices_if_matches(expected_scope, expected_gen, fresh) && changed
+                {
                     let _ = rt
                         .window_cmd_tx
                         .send(WindowCommand::RefreshConsoleSnapshots);

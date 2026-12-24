@@ -18,6 +18,7 @@ use tracing::{debug, info, warn};
 use super::{
     ACCOUNT_SESSION_LOGOUT_MARKER_JSON, ACCOUNT_SESSION_VAULT_KEY, AccountSyncManager,
     DiscoveredRelayInfo, HEARTBEAT_INTERVAL, StoredAccountSession, relay::hint_from_health,
+    trust::PreparedCloudSync,
 };
 use crate::{
     server_client::{
@@ -85,11 +86,11 @@ impl AccountSyncManager {
         }
     }
 
-    /// 绑定本机节点并拉取完整账号设备列表；`rebind` 仅用于显式登录/注册或用户主动重新绑定。
+    /// 绑定本机节点并拉取完整账号设备列表；`force_rebind` 仅用于独立模式显式登录/注册或用户主动重新绑定。
     /// 设计约束：跨网络 `.await` 绑定起始会话代次；被解绑失败绝不自动重注册，但仍允许拉取设备列表。
     pub(super) async fn register_local_and_sync_with_rebind(
         &self,
-        explicit_rebind: bool,
+        force_rebind: bool,
     ) -> Result<usize, String> {
         let _sync_guard = self.sync_lock.lock().await;
         let (sess, expected_gen, local_unbound) = {
@@ -126,7 +127,7 @@ impl AccountSyncManager {
         self.host_orchestrator.update_host_name(&effective_name);
 
         // 被解绑后绝不自动重注册；只有显式登录/注册/重新绑定才能恢复上绑。
-        if explicit_rebind || !local_unbound {
+        if force_rebind || !local_unbound {
             let host_endpoint_id = self
                 .service_host
                 .as_ref()
@@ -147,8 +148,8 @@ impl AccountSyncManager {
                 wol_port: None,
                 host_endpoint_id,
                 client_kind: Some("desktop".to_owned()),
-                // 委派模式下显式重绑定通过系统服务 `H` 完成，桌面 `V` 始终普通注册。
-                rebind: if delegated { false } else { explicit_rebind },
+                // 委派模式下显式重绑定通过 `RebindLocalHost` 由系统服务 `H` 完成，桌面 `V` 始终普通注册。
+                rebind: if delegated { false } else { force_rebind },
                 relay_url,
                 direct_addrs,
             };
@@ -162,8 +163,8 @@ impl AccountSyncManager {
                         debug!("账号本机注册响应到达时登录会话已切换，已丢弃旧代次结果");
                         return Ok(0);
                     }
-                    if explicit_rebind {
-                        self.set_local_host_unbound(false);
+                    if force_rebind {
+                        self.set_local_host_unbound_if_generation(expected_gen, false);
                     }
                     if !delegated && let Ok(endpoint) = EndpointIdentity::parse(&view.endpoint_id) {
                         let _ = self
@@ -176,8 +177,8 @@ impl AccountSyncManager {
                     }
                 }
                 Err(err) if is_device_unbound_error(&err) => {
-                    self.set_local_host_unbound(true);
-                    if explicit_rebind {
+                    self.set_local_host_unbound_if_generation(expected_gen, true);
+                    if force_rebind {
                         return Err(format!("本机设备仍被服务端解绑，请重新登录后再试：{err}"));
                     }
                 }
@@ -211,6 +212,15 @@ impl AccountSyncManager {
     pub(super) fn set_local_host_unbound(&self, unbound: bool) {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         guard.local_host_unbound = unbound;
+    }
+
+    /// 仅在会话代次仍匹配且会话存在时写入解绑标记，防止旧账号迟到 409 污染新会话。
+    pub(super) fn set_local_host_unbound_if_generation(&self, expected_gen: u64, unbound: bool) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if self.session_generation.load(Ordering::SeqCst) == expected_gen && guard.session.is_some()
+        {
+            guard.local_host_unbound = unbound;
+        }
     }
 
     /// 恢复旧版 Vault 会话时补回 `user_id` 并持久化，全程核查会话代次避免覆盖新登录。
@@ -305,7 +315,9 @@ impl AccountSyncManager {
                                 }
                                 Err(err) if is_device_unbound_error(&err) => {
                                     warn!("30s 心跳发现本机主机已被账号解绑，停止自动重绑：{err}");
-                                    mgr.set_local_host_unbound(true);
+                                    if mgr.session_generation.load(Ordering::SeqCst) == expected_gen {
+                                        mgr.set_local_host_unbound_if_generation(expected_gen, true);
+                                    }
                                 }
                                 Err(err) if err.contains("not_found") => {
                                     let _ = mgr.register_local_and_sync_with_rebind(false).await;
@@ -427,10 +439,16 @@ impl AccountSyncManager {
             guard.local_host_unbound = false;
             guard.more_devices.clear();
         }
-        if let Some(rt) = self.runtime_weak.get().and_then(std::sync::Weak::upgrade)
+        let runtime = self.runtime_weak.get().and_then(std::sync::Weak::upgrade);
+        let cleared_gen = self.session_generation.load(Ordering::SeqCst);
+        // 推进代次后立即同步清空旧账号缓存，绝不等待数据库查询完成再覆盖。
+        if let Some(rt) = &runtime {
+            rt.reset_cached_devices_for_current_session();
+        }
+        if let Some(rt) = runtime
             && let Ok(devices) = self.device_repo.list_local_devices().await
+            && rt.set_cached_devices_if_matches(None, cleared_gen, devices)
         {
-            rt.set_cached_devices(devices);
             let _ = rt
                 .window_cmd_tx
                 .send(crate::runtime::WindowCommand::RefreshConsoleSnapshots);
@@ -438,6 +456,96 @@ impl AccountSyncManager {
         let policy_res = self.apply_effective_access_policy();
         self.shutdown().await;
         policy_res
+    }
+
+    /// 暂存阶段使用候选会话完成桌面节点注册、设备清单拉取与账号范围对账，
+    /// 全程不写入 Vault、不安装 `guard.session`，使失败时桌面端保持未登录。
+    async fn stage_auth_sync_with_candidate(
+        &self,
+        sess: &StoredAccountSession,
+        expected_gen: u64,
+        force_rebind: bool,
+    ) -> Result<(Option<String>, PreparedCloudSync), String> {
+        let delegated = self.service_host.is_some();
+        let local_id = self.endpoint.local_endpoint_id();
+        let local_addr = self.endpoint.local_peer_address().ok();
+        let direct_addrs = local_addr
+            .as_ref()
+            .map(|a| a.direct_addrs.clone())
+            .unwrap_or_default();
+        let relay_url = local_addr
+            .as_ref()
+            .and_then(|a| a.relay_url.clone())
+            .or_else(|| sess.relay_url.clone());
+        let raw_name = self
+            .device_name
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let effective_name = resolve_effective_device_name(&raw_name);
+        let host_endpoint_id = self
+            .service_host
+            .as_ref()
+            .map(|service| service.endpoint_id().as_str().to_owned());
+        let reg_req = RegisterDeviceRequest {
+            endpoint_id: local_id.as_str().to_owned(),
+            name: effective_name,
+            os: device_os_to_api(current_device_os()).to_owned(),
+            role: Some(if delegated {
+                "controller".to_owned()
+            } else {
+                "host".to_owned()
+            }),
+            favorite: None,
+            wol_mac: None,
+            wol_broadcast: None,
+            wol_port: None,
+            host_endpoint_id,
+            client_kind: Some("desktop".to_owned()),
+            rebind: if delegated { false } else { force_rebind },
+            relay_url,
+            direct_addrs,
+        };
+        let registered_host_name = match self
+            .api
+            .register_device(&sess.server_url, &sess.token, &reg_req)
+            .await
+        {
+            Ok(view) => {
+                if self.session_generation.load(Ordering::SeqCst) != expected_gen {
+                    return Err("登录期间账号会话已被替代，已放弃过期登录结果".to_owned());
+                }
+                if !delegated && !nndesk_application::is_placeholder_device_name(&view.name) {
+                    Some(view.name)
+                } else {
+                    None
+                }
+            }
+            Err(err) if is_device_unbound_error(&err) => {
+                if force_rebind {
+                    return Err(format!("本机设备仍被服务端解绑，请重新登录后再试：{err}"));
+                }
+                None
+            }
+            Err(err) => return Err(err),
+        };
+        let cloud_resp = self
+            .api
+            .list_devices_full(&sess.server_url, &sess.token)
+            .await?;
+        let scope = sess
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|user_id| nndesk_domain::AccountScope::new(&sess.server_url, user_id));
+        let Some(prepared) = self
+            .prepare_cloud_sync(&cloud_resp, scope, expected_gen, false)
+            .await?
+        else {
+            return Err("登录期间账号会话已被替代，已放弃过期登录结果".to_owned());
+        };
+        Ok((registered_host_name, prepared))
     }
 
     /// 登录/注册成功后的公共落盘、中继发现与自动切换、设备同步与心跳启动流程。
@@ -449,7 +557,11 @@ impl AccountSyncManager {
         user_id: String,
         token: String,
     ) -> Result<AccountSessionSnapshot, String> {
-        let attempt_gen = self.session_generation.load(Ordering::SeqCst);
+        // 先在 session_op_lock 保护下捕获预提交代次，后续网络阶段绝不安装会话或写入 Vault。
+        let attempt_gen = {
+            let _op_guard = self.session_op_lock.lock().await;
+            self.session_generation.load(Ordering::SeqCst)
+        };
         let health_opt = self.api.health(&server_url).await.ok().map(|(h, _)| h);
         let relay_url = health_opt.as_ref().and_then(|h| h.relay_url.clone());
         let relay_quic_port = health_opt.as_ref().and_then(|h| h.relay_quic_port);
@@ -480,8 +592,17 @@ impl AccountSyncManager {
                 nat_discovery: health.nat_discovery.clone(),
             })
             .unwrap_or_default();
+
+        // 初始注册/重绑定、设备列表拉取与账号范围对账全部在暂存态完成；任一失败都不留下登录态。
+        let (registered_host_name, prepared) = self
+            .stage_auth_sync_with_candidate(&stored, attempt_gen, true)
+            .await?;
+        let reconciled_devices = prepared.reconciled_devices.clone();
+        let prepared_scope = prepared.scope.clone();
+        let pulled_host_name = prepared.pulled_host_name.clone().or(registered_host_name);
         let encoded =
             serde_json::to_vec(&stored).map_err(|err| format!("编码账号会话失败：{err}"))?;
+
         let installed_gen = {
             let _op_guard = self.session_op_lock.lock().await;
             if self.session_generation.load(Ordering::SeqCst) != attempt_gen {
@@ -495,22 +616,39 @@ impl AccountSyncManager {
                 let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 guard.session = Some(stored);
                 guard.discovered_relay = discovered;
-                guard.last_synced_at = None;
-                guard.last_synced_instant = None;
-                guard.last_sync_count = 0;
-                guard.peer_hints.clear();
-                guard.synced_endpoints.clear();
-                guard.controller_endpoints.clear();
+                guard.last_synced_at = Some(chrono::Local::now().format("%H:%M:%S").to_string());
+                guard.last_synced_instant = Some(std::time::Instant::now());
+                guard.last_sync_count = prepared.remote_count;
+                guard.peer_hints = prepared.peer_hints;
+                guard.synced_endpoints = prepared.synced_endpoints;
+                guard.controller_endpoints = prepared.controller_endpoints;
                 guard.local_host_unbound = false;
-                guard.more_devices.clear();
+                guard.more_devices = prepared.more_devices;
                 self.session_generation.fetch_add(1, Ordering::SeqCst) + 1
             };
+            if let Some(rt) = self.runtime_weak.get().and_then(std::sync::Weak::upgrade) {
+                rt.reset_cached_devices_for_current_session();
+            }
             // 安装/替换会话后立即清除旧账号的动态信任策略，再继续后续中继与应用同步。
             self.apply_effective_access_policy()?;
-            self.push_current_session_to_service_host_with_rebind(true);
+            self.push_current_session_to_service_host();
             installed_gen
         };
 
+        if let (Some(devices), Some(scope)) = (reconciled_devices, prepared_scope)
+            && let Some(rt) = self.runtime_weak.get().and_then(std::sync::Weak::upgrade)
+            && rt.set_cached_devices_if_matches(Some(scope), installed_gen, devices)
+        {
+            let _ = rt
+                .window_cmd_tx
+                .send(crate::runtime::WindowCommand::RefreshConsoleSnapshots);
+        }
+        if let Some(name) = pulled_host_name {
+            let effective_host = self.effective_host_endpoint_id();
+            let _ = self
+                .apply_server_pulled_host_name(&effective_host, &name, Some(installed_gen))
+                .await;
+        }
         if let Some(url) = &relay_url {
             self.auto_apply_advertised_relay(url).await;
         }
@@ -519,7 +657,6 @@ impl AccountSyncManager {
             self.apply_health_hint(health).await;
         }
 
-        let _ = self.register_local_and_sync_with_rebind(true).await?;
         if self.session_generation.load(Ordering::SeqCst) == installed_gen {
             self.restart_heartbeat_task().await;
         }

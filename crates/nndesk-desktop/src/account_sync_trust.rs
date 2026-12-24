@@ -19,8 +19,8 @@ use nndesk_application::ports::{
     transport::{PeerAddress, TransportEndpoint},
 };
 use nndesk_domain::{
-    AccessMode, AccessPolicy, AccountHostSnapshot, CloudControllerEntry, EndpointIdentity,
-    TrustRecord,
+    AccessMode, AccessPolicy, AccountHostSnapshot, AccountScope, CloudControllerEntry,
+    EndpointIdentity, TrustRecord,
 };
 use tracing::{debug, warn};
 
@@ -45,19 +45,38 @@ pub(crate) fn strip_dynamic_same_account_trusted_peers(mut policy: AccessPolicy)
     policy
 }
 
+/// 已从云端设备列表解析并完成账号范围数据库对账的待提交状态。
+/// 登录暂存阶段先完成对账，再一次性把该状态提交到新会话，避免失败时遗留已登录内存态。
+pub(super) struct PreparedCloudSync {
+    pub(super) scope: Option<AccountScope>,
+    pub(super) peer_hints: HashMap<String, PeerAddress>,
+    pub(super) synced_endpoints: Vec<EndpointIdentity>,
+    pub(super) controller_endpoints: Vec<EndpointIdentity>,
+    pub(super) more_devices: Vec<nndesk_domain::DeviceInfoItem>,
+    pub(super) remote_count: usize,
+    pub(super) pulled_host_name: Option<String>,
+    pub(super) reconciled_devices: Option<Vec<nndesk_domain::Device>>,
+}
+
 impl AccountSyncManager {
-    /// 将服务端完整设备列表（主机 + 主控）合并入当前账号范围，并提取同账号广播信任白名单。
-    /// 设计约束：写入前与发布前均校验 `expected_gen`；同账号主控白名单仍收集全部主控 ID，仅在展示层折叠。
-    pub(super) async fn merge_cloud_devices(
+    /// 解析服务端完整设备列表并在存在账号范围时原子对账 SQLite；
+    /// `require_session` 为真时要求当前内存会话仍存在，登录暂存阶段传假仅核验代次。
+    pub(super) async fn prepare_cloud_sync(
         &self,
-        expected_gen: u64,
         cloud: &ServerDevicesListResponse,
-    ) -> Result<bool, String> {
-        if !self.session_generation_matches(expected_gen) {
-            return Ok(false);
+        scope: Option<AccountScope>,
+        expected_gen: u64,
+        require_session: bool,
+    ) -> Result<Option<PreparedCloudSync>, String> {
+        let is_stale = || {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            self.session_generation.load(Ordering::SeqCst) != expected_gen
+                || (require_session && guard.session.is_none())
+        };
+        if is_stale() {
+            return Ok(None);
         }
         let now = Utc::now();
-        let scope = self.active_account_scope();
         let effective_host = self.effective_host_endpoint_id();
         let desktop_endpoint = self.endpoint.local_endpoint_id();
 
@@ -81,8 +100,8 @@ impl AccountSyncManager {
         let mut pulled_host_name: Option<String> = None;
 
         for item in &cloud.devices {
-            if !self.session_generation_matches(expected_gen) {
-                return Ok(false);
+            if is_stale() {
+                return Ok(None);
             }
             let Ok(ep) = EndpointIdentity::parse(&item.endpoint_id) else {
                 continue;
@@ -145,30 +164,21 @@ impl AccountSyncManager {
 
         // 原子对账失败必须向上返回，不得发布部分状态或推进 last_synced_instant。
         let reconciled_devices = if let Some(scope) = &scope {
-            if !self.session_generation_matches(expected_gen) {
-                return Ok(false);
+            if is_stale() {
+                return Ok(None);
             }
             let devices = self
                 .device_repo
                 .reconcile_account_hosts(scope, &hosts, now)
                 .await
                 .map_err(|err| format!("原子对账账号设备失败：{err}"))?;
-            if !self.session_generation_matches(expected_gen) {
-                return Ok(false);
+            if is_stale() {
+                return Ok(None);
             }
             Some(devices)
         } else {
             None
         };
-
-        if let Some(name) = pulled_host_name {
-            let _ = self
-                .apply_server_pulled_host_name(&effective_host, &name, Some(expected_gen))
-                .await;
-        }
-        if !self.session_generation_matches(expected_gen) {
-            return Ok(false);
-        }
 
         let mut self_endpoints = vec![desktop_endpoint];
         if let Some(service) = &self.service_host {
@@ -180,7 +190,45 @@ impl AccountSyncManager {
             &cloud_host_endpoints,
             &cloud_controllers,
         );
+        Ok(Some(PreparedCloudSync {
+            scope,
+            peer_hints,
+            synced_endpoints,
+            controller_endpoints,
+            more_devices,
+            remote_count,
+            pulled_host_name,
+            reconciled_devices,
+        }))
+    }
 
+    /// 将服务端完整设备列表（主机 + 主控）合并入当前账号范围，并提取同账号广播信任白名单。
+    /// 设计约束：写入前与发布前均校验 `expected_gen`；同账号主控白名单仍收集全部主控 ID，仅在展示层折叠。
+    pub(super) async fn merge_cloud_devices(
+        &self,
+        expected_gen: u64,
+        cloud: &ServerDevicesListResponse,
+    ) -> Result<bool, String> {
+        if !self.session_generation_matches(expected_gen) {
+            return Ok(false);
+        }
+        let scope = self.active_account_scope();
+        let Some(prepared) = self
+            .prepare_cloud_sync(cloud, scope.clone(), expected_gen, true)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if let Some(name) = &prepared.pulled_host_name {
+            let effective_host = self.effective_host_endpoint_id();
+            let _ = self
+                .apply_server_pulled_host_name(&effective_host, name, Some(expected_gen))
+                .await;
+        }
+        if !self.session_generation_matches(expected_gen) {
+            return Ok(false);
+        }
+        let reconciled_devices = prepared.reconciled_devices.clone();
         {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if self.session_generation.load(Ordering::SeqCst) != expected_gen
@@ -188,17 +236,22 @@ impl AccountSyncManager {
             {
                 return Ok(false);
             }
-            guard.peer_hints = peer_hints;
-            guard.synced_endpoints = synced_endpoints;
-            guard.controller_endpoints = controller_endpoints;
-            guard.more_devices = more_devices;
-            guard.last_sync_count = remote_count;
+            guard.peer_hints = prepared.peer_hints;
+            guard.synced_endpoints = prepared.synced_endpoints;
+            guard.controller_endpoints = prepared.controller_endpoints;
+            guard.more_devices = prepared.more_devices;
+            guard.last_sync_count = prepared.remote_count;
             guard.last_synced_at = Some(Local::now().format("%H:%M:%S").to_string());
             guard.last_synced_instant = Some(Instant::now());
         }
-        // 提交后立即绕过 450ms 节流刷新运行期列表并唤醒主控制台。
-        if let Some(devices) = reconciled_devices {
-            self.publish_runtime_device_cache(devices);
+        // 提交后立即绕过 450ms 节流刷新运行期列表并唤醒主控制台，必须按当前代次门禁写入缓存。
+        if let Some(devices) = reconciled_devices
+            && let Some(rt) = self.runtime_weak.get().and_then(std::sync::Weak::upgrade)
+            && rt.set_cached_devices_if_matches(scope, expected_gen, devices)
+        {
+            let _ = rt
+                .window_cmd_tx
+                .send(crate::runtime::WindowCommand::RefreshConsoleSnapshots);
         }
         Ok(true)
     }

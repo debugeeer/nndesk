@@ -16,6 +16,8 @@ pub(super) const IPC_CALL_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const SNAPSHOT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// 硬件编解码开关同步与强制重测等待超时：覆盖服务端 15s 隔离探针上限并保留传输余量。
 pub const CODEC_PROBE_IPC_TIMEOUT: Duration = Duration::from_secs(20);
+/// 显式重新绑定本机可能触发服务端注册与完整设备列表拉取，使用较长有界 IPC 超时。
+pub(super) const REBIND_LOCAL_HOST_IPC_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// 返回生产环境默认控制管道名，集中管理平台常量，避免测试和启动路径漂移。
 pub(super) fn default_pipe_name() -> String {

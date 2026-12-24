@@ -27,9 +27,9 @@ use nndesk_application::{
 };
 use nndesk_domain::SessionId;
 use nndesk_infrastructure::{
-    EncryptedSecretVault, HOST_CONTROL_PIPE_NAME, HostIncomingControllerDto,
-    HostServiceAdoptPayload, HostServiceConfigPatch, HostServiceRequest, HostServiceResponse,
-    HostServiceSnapshot, NODE_IDENTITY_SEED_KEY, VirtualAudioDriverHealth,
+    EncryptedSecretVault, HOST_CONTROL_PIPE_NAME, HostCloudBindingStateDto,
+    HostIncomingControllerDto, HostServiceAdoptPayload, HostServiceConfigPatch, HostServiceRequest,
+    HostServiceResponse, HostServiceSnapshot, NODE_IDENTITY_SEED_KEY, VirtualAudioDriverHealth,
     VirtualDisplayDriverHealth, decode_host_secret_b64, probe_driver_health, seed_fingerprint,
 };
 use nndesk_media::{
@@ -198,6 +198,14 @@ pub async fn execute_control_request(
             let _codec_guard = host.codec_mutation_lock.lock().await;
             (HostServiceResponse::Ok, false)
         }
+        HostServiceRequest::RebindLocalHost {
+            server_url,
+            user_id,
+            operation_id,
+        } => match rebind_local_host(host, &server_url, user_id.as_deref(), operation_id).await {
+            Ok(snapshot) => (HostServiceResponse::Snapshot(Box::new(snapshot)), false),
+            Err(message) => (HostServiceResponse::Error { message }, false),
+        },
         HostServiceRequest::ClearCloudSession => {
             let _tx_guard = host.config_tx_lock.lock().await;
             if let Some(ref mgr) = host.cloud_sync {
@@ -324,7 +332,29 @@ pub fn build_snapshot(host: &HeadlessHostRuntime) -> HostServiceSnapshot {
         )),
         allow_same_account: Some(allow_same_account),
         unattended_password_configured: Some(host.orchestrator.has_unattended_secret()),
+        local_host_binding_state: Some(
+            host.cloud_sync
+                .as_ref()
+                .map(|mgr| mgr.binding_state())
+                .unwrap_or(HostCloudBindingStateDto::Unauthenticated),
+        ),
     }
+}
+
+/// 处理显式重新绑定本机请求：先校验目标与当前活跃会话一致，再等待服务端真实确认并返回最新快照。
+async fn rebind_local_host(
+    host: &HeadlessHostRuntime,
+    server_url: &str,
+    user_id: Option<&str>,
+    operation_id: String,
+) -> Result<HostServiceSnapshot, String> {
+    let Some(ref mgr) = host.cloud_sync else {
+        return Err("系统服务未启用云端同步，无法重新绑定本机".to_owned());
+    };
+    mgr.ensure_rebind_target(server_url, user_id)?;
+    mgr.rebind_local_host_and_restart_heartbeat(operation_id)
+        .await?;
+    Ok(build_snapshot(host))
 }
 
 async fn handle_adopt_and_sync(
@@ -955,14 +985,10 @@ async fn apply_config_patch_inner(
             }
         }
         DecodedSessionPatch::Set { parsed, .. } => {
-            let explicit_rebind = parsed.explicit_rebind;
             if let Some(ref mgr) = host.cloud_sync
                 && let Some(ref op_guard) = _session_op_guard
             {
                 session_changed = mgr.commit_stored_session_memory_with_guard(op_guard, *parsed)?;
-                if explicit_rebind {
-                    mgr.schedule_explicit_rebind_sync();
-                }
             }
         }
     }

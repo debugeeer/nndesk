@@ -23,6 +23,7 @@ use nndesk_application::{
 };
 use nndesk_domain::{
     Device, DeviceId, QuickAppLaunchMode, QuickLaunchApp, QuickLaunchPreset, SessionId, TransferId,
+    WakeOnLanConfig,
 };
 pub use nndesk_domain::{RegistrationError, RegistrationErrorKind};
 use uuid::Uuid;
@@ -180,6 +181,14 @@ pub trait UiAppBridge: Send + Sync {
     }
     /// 从设备簿移除指定设备。
     fn remove_device(&self, device_id: DeviceId) -> Result<(), String>;
+    /// 配置或清除指定设备的局域网唤醒（WoL）参数，由桌面组合根按当前账号作用域解析目标。
+    fn configure_device_wol(
+        &self,
+        _device_id: DeviceId,
+        _wol: Option<WakeOnLanConfig>,
+    ) -> Result<Device, String> {
+        Err("当前环境不支持配置 WoL".to_string())
+    }
     /// 新增或更新指定设备的快速启动预设。
     fn upsert_preset(
         &self,
