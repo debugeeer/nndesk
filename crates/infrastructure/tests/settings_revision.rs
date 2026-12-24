@@ -8,7 +8,9 @@ use chrono::{SubsecRound, Utc};
 use nndesk_application::{
     AppError,
     ports::{
-        storage::{AppSettings, SettingsStore, ThemePreference},
+        storage::{
+            AppSettings, DEFAULT_CUSTOM_RELAY_CAP_BITRATE_KBPS, SettingsStore, ThemePreference,
+        },
         transport::RelayPolicy,
     },
 };
@@ -41,8 +43,10 @@ async fn settings_roundtrip_and_revision_increment() -> TestResult {
     updated.reduce_motion = true;
     updated.device_name = "Studio-PC".to_owned();
     updated.relay_policy = RelayPolicy::Custom(vec!["https://relay.example.internal".to_owned()]);
+    updated.custom_relay_cap_bitrate_kbps = 24_000;
     updated.default_profile = StreamProfile::office_true_color();
     updated.launch_on_startup = true;
+    updated.launch_minimized_on_startup = false;
     updated.enable_lan_discovery = false;
     updated.access_policy.allow_unattended = true;
     updated.access_policy.pin_rotation = PinRotationPolicy::EveryMinutes(15);
@@ -183,5 +187,102 @@ fn data_dir_layout_resolves_env_override_and_build_defaults() -> TestResult {
 
     let release = DataDirLayout::resolve_with_inputs(Some("   "), Some(home.clone()), false)?;
     assert_eq!(release.root(), home.join(RELEASE_DATA_DIR_NAME).as_path());
+    Ok(())
+}
+
+/// 验证 v1 旧 `settings.toml`（不含静默自启与自建中继码率上限字段）可无损迁移读取为 v2：
+/// 老用户 `launch_minimized_on_startup` 默认 `false` 保留既有弹窗行为，`custom_relay_cap_bitrate_kbps` 默认 `16_000`。
+#[tokio::test]
+async fn settings_v1_migrates_to_v2_preserving_legacy_startup_behavior() -> TestResult {
+    let dir = tempdir()?;
+    let store = TomlSettingsStore::in_root(dir.path())?;
+    assert_eq!(supported_settings_schema_version(), 2);
+
+    let v1_toml = r#"
+schema_version = 1
+revision = 5
+theme = "dark"
+reduce_motion = false
+device_name = "Legacy-PC"
+launch_on_startup = true
+enable_lan_discovery = true
+
+[relay_policy]
+mode = "default_n0"
+
+[default_profile]
+quality_preset = "balanced"
+target_fps = 60
+min_bitrate_kbps = 2000
+max_bitrate_kbps = 45000
+preferred_codec = "hevc"
+chroma = "yuv420"
+color_depth = "bit8"
+cursor_mode = "desktop_local"
+audio_enabled = true
+clipboard_sync = true
+
+[access_policy]
+allow_incoming = true
+allow_unattended = false
+require_confirmation_for_untrusted = true
+default_access_mode = "full_control"
+max_auth_failures_before_lockout = 5
+base_lockout_secs = 30
+max_lockout_secs = 600
+trusted_peers = []
+
+[access_policy.pin_rotation]
+kind = "disabled"
+"#;
+    fs::write(store.settings_path(), v1_toml)?;
+
+    let loaded = store.load().await?;
+    assert_eq!(loaded.revision, 5);
+    assert!(loaded.launch_on_startup);
+    assert!(
+        !loaded.launch_minimized_on_startup,
+        "v1 旧配置缺少静默自启字段时必须保持 false，避免未经确认改变老用户登录行为"
+    );
+    assert_eq!(
+        loaded.custom_relay_cap_bitrate_kbps,
+        DEFAULT_CUSTOM_RELAY_CAP_BITRATE_KBPS
+    );
+
+    let saved = store.save_if_revision_matches(&loaded, 5).await?;
+    assert_eq!(saved.revision, 6);
+    let raw_v2 = fs::read_to_string(store.settings_path())?;
+    assert!(raw_v2.contains("schema_version = 2"));
+    assert!(raw_v2.contains("launch_minimized_on_startup = false"));
+    assert!(raw_v2.contains("custom_relay_cap_bitrate_kbps = 16000"));
+    Ok(())
+}
+
+/// 验证自建中继码率上限越界时拒绝写盘并保留原文件；`schema_version = 3` 仍按未知未来版本失败关闭。
+#[tokio::test]
+async fn settings_rejects_out_of_range_custom_relay_cap_and_v3_future_schema() -> TestResult {
+    let dir = tempdir()?;
+    let store = TomlSettingsStore::in_root(dir.path())?;
+
+    let mut too_low = AppSettings::default();
+    too_low.custom_relay_cap_bitrate_kbps = 3_999;
+    assert!(store.save_if_revision_matches(&too_low, 0).await.is_err());
+
+    let mut too_high = AppSettings::default();
+    too_high.custom_relay_cap_bitrate_kbps = 50_001;
+    assert!(store.save_if_revision_matches(&too_high, 0).await.is_err());
+
+    let v3_toml = "schema_version = 3\nrevision = 7\n";
+    fs::write(store.settings_path(), v3_toml)?;
+    assert!(matches!(
+        store.inspect_recovery_state().await?,
+        SettingsRecoveryState::UnsupportedFutureVersion {
+            found_version: 3,
+            supported_version: 2,
+            original_preserved: true,
+            ..
+        }
+    ));
+    assert_eq!(fs::read_to_string(store.settings_path())?, v3_toml);
     Ok(())
 }

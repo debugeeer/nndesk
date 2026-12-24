@@ -7,7 +7,10 @@
 
 use chrono::{DateTime, Utc};
 use nndesk_application::ports::{
-    storage::{AppSettings, ThemePreference},
+    storage::{
+        AppSettings, DEFAULT_CUSTOM_RELAY_CAP_BITRATE_KBPS, MAX_CUSTOM_RELAY_CAP_BITRATE_KBPS,
+        MIN_CUSTOM_RELAY_CAP_BITRATE_KBPS, ThemePreference,
+    },
     transport::RelayPolicy,
 };
 use nndesk_domain::{
@@ -18,8 +21,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::InfraError;
 
-/// 当前 `settings.toml` 支持的最高 schema 版本号。
-pub const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 1;
+/// 当前 `settings.toml` 支持的最高 schema 版本号（v2 新增静默自启动与自建中继码率上限，兼容读取 v1）。
+pub const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 2;
 
 /// 仅解析文档头部的轻量结构，确保在遇到未知未来 schema 版本时先返回明确的版本不兼容错误。
 #[derive(Debug, Deserialize)]
@@ -28,6 +31,9 @@ struct SettingsHeaderDto {
 }
 
 /// 顶层 `settings.toml` 持久化文档 DTO。
+///
+/// v1 旧配置缺少 `launch_minimized_on_startup` 时默认 `false`，保留老用户原有登录后弹出主窗行为，
+/// 直至用户显式开启静默自启；`custom_relay_cap_bitrate_kbps` 缺失时默认 `16_000` kbps。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SettingsDocumentDto {
@@ -37,8 +43,12 @@ pub(crate) struct SettingsDocumentDto {
     pub reduce_motion: bool,
     pub device_name: String,
     pub launch_on_startup: bool,
+    #[serde(default)]
+    pub launch_minimized_on_startup: bool,
     pub enable_lan_discovery: bool,
     pub relay_policy: RelayPolicyDto,
+    #[serde(default = "default_custom_relay_cap_bitrate_kbps")]
+    pub custom_relay_cap_bitrate_kbps: u32,
     pub default_profile: StreamProfileDto,
     pub access_policy: AccessPolicyDto,
 }
@@ -121,6 +131,11 @@ fn default_true() -> bool {
     true
 }
 
+/// Serde 向后兼容默认值：v1 旧配置缺失 `custom_relay_cap_bitrate_kbps` 时使用 16 Mbps 默认值。
+fn default_custom_relay_cap_bitrate_kbps() -> u32 {
+    DEFAULT_CUSTOM_RELAY_CAP_BITRATE_KBPS
+}
+
 /// 先校验 `schema_version` 再完整解码 TOML 配置文档，区分未知未来版本与损坏配置。
 pub(crate) fn parse_settings_toml(raw: &str, path_label: &str) -> Result<AppSettings, InfraError> {
     let header: SettingsHeaderDto =
@@ -147,6 +162,13 @@ pub(crate) fn parse_settings_toml(raw: &str, path_label: &str) -> Result<AppSett
         return Err(InfraError::CorruptConfiguration {
             path: path_label.to_owned(),
             reason: "schema_version 不能为 0".to_owned(),
+        });
+    }
+    if !matches!(version, 1 | 2) {
+        return Err(InfraError::UnsupportedSchemaVersion {
+            target: "settings.toml 配置文件",
+            found: version,
+            supported: CURRENT_SETTINGS_SCHEMA_VERSION,
         });
     }
 
@@ -187,6 +209,18 @@ pub(crate) fn validate_app_settings(settings: &AppSettings) -> Result<(), InfraE
             "自定义中继列表不能为空且不得包含空白地址",
         ));
     }
+    if !(MIN_CUSTOM_RELAY_CAP_BITRATE_KBPS..=MAX_CUSTOM_RELAY_CAP_BITRATE_KBPS)
+        .contains(&settings.custom_relay_cap_bitrate_kbps)
+    {
+        return Err(InfraError::invalid_input(
+            "custom_relay_cap_bitrate_kbps",
+            format!(
+                "自建中继码率上限必须在 {MIN_CUSTOM_RELAY_CAP_BITRATE_KBPS}–{MAX_CUSTOM_RELAY_CAP_BITRATE_KBPS} kbps（{}–{} Mbps）之间",
+                MIN_CUSTOM_RELAY_CAP_BITRATE_KBPS / 1_000,
+                MAX_CUSTOM_RELAY_CAP_BITRATE_KBPS / 1_000
+            ),
+        ));
+    }
     settings
         .default_profile
         .validate()
@@ -209,8 +243,10 @@ impl SettingsDocumentDto {
             reduce_motion: settings.reduce_motion,
             device_name: settings.device_name.trim().to_owned(),
             launch_on_startup: settings.launch_on_startup,
+            launch_minimized_on_startup: settings.launch_minimized_on_startup,
             enable_lan_discovery: settings.enable_lan_discovery,
             relay_policy: RelayPolicyDto::from(&settings.relay_policy),
+            custom_relay_cap_bitrate_kbps: settings.custom_relay_cap_bitrate_kbps,
             default_profile: StreamProfileDto::from(&settings.default_profile),
             access_policy: AccessPolicyDto::from(&settings.access_policy),
         })
@@ -228,9 +264,11 @@ impl SettingsDocumentDto {
             reduce_motion: self.reduce_motion,
             device_name: self.device_name,
             relay_policy: RelayPolicy::from(self.relay_policy),
+            custom_relay_cap_bitrate_kbps: self.custom_relay_cap_bitrate_kbps,
             default_profile: self.default_profile.into_domain().map_err(&corrupt)?,
             access_policy: self.access_policy.into_domain().map_err(&corrupt)?,
             launch_on_startup: self.launch_on_startup,
+            launch_minimized_on_startup: self.launch_minimized_on_startup,
             enable_lan_discovery: self.enable_lan_discovery,
         };
         validate_app_settings(&settings).map_err(|err| corrupt(err.to_string()))?;

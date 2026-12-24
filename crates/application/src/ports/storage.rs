@@ -12,6 +12,13 @@ use uuid::Uuid;
 
 use crate::{error::AppError, ports::transport::RelayPolicy};
 
+/// 自建中继码率上限默认值（kbps），兼顾 2K/4K 桌面清晰度与常规家庭宽带上行余量。
+pub const DEFAULT_CUSTOM_RELAY_CAP_BITRATE_KBPS: u32 = 16_000;
+/// 自建中继码率上限允许配置的最小值（kbps），与默认公共中继 N0 的 4 Mbps 保护线对齐。
+pub const MIN_CUSTOM_RELAY_CAP_BITRATE_KBPS: u32 = 4_000;
+/// 自建中继码率上限允许配置的最大值（kbps）。
+pub const MAX_CUSTOM_RELAY_CAP_BITRATE_KBPS: u32 = 50_000;
+
 /// 应用外观主题偏好，对应 `design.md` 浅色/深色/跟随系统三态。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum ThemePreference {
@@ -29,9 +36,13 @@ pub struct AppSettings {
     pub reduce_motion: bool,
     pub device_name: String,
     pub relay_policy: RelayPolicy,
+    /// 自建私有中继（`RelayPolicy::Custom`）的标称码率上限（kbps）；公共默认 N0 始终维持 4 Mbps。
+    pub custom_relay_cap_bitrate_kbps: u32,
     pub default_profile: StreamProfile,
     pub access_policy: AccessPolicy,
     pub launch_on_startup: bool,
+    /// 随系统登录自启动时是否静默驻留系统托盘而不弹出主控台窗口（不影响手动启动）。
+    pub launch_minimized_on_startup: bool,
     pub enable_lan_discovery: bool,
 }
 
@@ -43,9 +54,11 @@ impl Default for AppSettings {
             reduce_motion: false,
             device_name: "NNDesk-Host".to_owned(),
             relay_policy: RelayPolicy::DefaultN0,
+            custom_relay_cap_bitrate_kbps: DEFAULT_CUSTOM_RELAY_CAP_BITRATE_KBPS,
             default_profile: StreamProfile::balanced(),
             access_policy: AccessPolicy::default(),
             launch_on_startup: false,
+            launch_minimized_on_startup: true,
             enable_lan_discovery: true,
         }
     }
