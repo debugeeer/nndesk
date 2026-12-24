@@ -300,6 +300,54 @@ fn custom_relay_cap_policy_resolution_and_public_default_guard() {
     );
 }
 
+/// 回归测试：已知公共 Iroh/N0 中继域名、混填列表及畸形/歧义 URL 均不得绕过 4 Mbps 保护。
+#[test]
+fn resolve_relay_cap_policy_blocks_public_n0_mixed_and_invalid_urls() {
+    use nndesk_application::ports::transport::RelayPolicy;
+    use nndesk_transport::{RelayCapPolicy, resolve_relay_cap_policy};
+
+    for blocked in [
+        vec!["https://iroh.link"],
+        vec!["https://use1-1.relay.n0.iroh.link."],
+        vec!["https://euc1-1.relay.n0.iroh.link"],
+        vec!["https://use1-1.relay.n0.iroh-canary.iroh.link"],
+        vec!["HTTPS://USE1-1.RELAY.N0.IROH.LINK./"],
+        vec!["https://user:pass@use1-1.relay.n0.iroh.link:443/"],
+        vec![
+            "https://relay.example.com",
+            "https://use1-1.relay.n0.iroh.link.",
+        ],
+        vec!["https://relay.example.com, https://euc1-1.relay.n0.iroh.link"],
+        vec!["https://relay.example.com", "not-a-valid-url"],
+        vec!["ftp://relay.example.com"],
+        vec!["relay.example.com"],
+    ] {
+        let urls = blocked.into_iter().map(str::to_owned).collect();
+        assert_eq!(
+            resolve_relay_cap_policy(&RelayPolicy::Custom(urls), 32_000),
+            RelayCapPolicy::PublicDefault,
+            "must block public/mixed/invalid relay URL from custom cap"
+        );
+    }
+
+    for allowed in [
+        vec!["https://relay.example.com/"],
+        vec!["HTTPS://RELAY.EXAMPLE.COM/"],
+        vec!["https://relay.example.com."],
+        vec!["https://192.0.2.10:3340"],
+        vec!["https://[2001:db8::1]:3340/"],
+        vec!["https://myiroh.link"],
+        vec!["https://relay.example.com", "   "],
+    ] {
+        let urls = allowed.into_iter().map(str::to_owned).collect();
+        assert_eq!(
+            resolve_relay_cap_policy(&RelayPolicy::Custom(urls), 24_000),
+            RelayCapPolicy::Custom { cap_kbps: 24_000 },
+            "valid self-hosted relay URL must keep custom cap"
+        );
+    }
+}
+
 /// 验证 `PublicDefault` 与 `Custom`（4/8/16/20/50 Mbps）在全部 RTT 边界处的码率与帧率阶梯。
 #[test]
 fn custom_relay_cap_rtt_and_fps_ladders_across_boundaries() {

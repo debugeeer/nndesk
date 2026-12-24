@@ -28,7 +28,7 @@ use crate::{
     link_diagnostics_panel::{LinkDiagSectionSpec, render_link_diagnostics_section},
     theme::{
         ThemeTokens,
-        ui_surface::{panel_card, section_header, status_dot},
+        ui_surface::{mono_meta_badge, panel_card, section_header, status_dot},
     },
 };
 
@@ -316,15 +316,11 @@ pub(crate) fn render_network_tab(
                 (50_000, "settings-relay-cap-50m", "50 Mbps"),
             ];
             let is_preset = cap_presets.iter().any(|(kbps, _, _)| *kbps == current_cap);
-            let cap_desc = if is_preset {
-                "仅使用自建私有中继时生效；默认公共中继 N0 始终保持 4 Mbps 保护上限。高分屏建议按服务器上行带宽选择".to_owned()
-            } else {
-                format!(
-                    "仅使用自建私有中继时生效；默认公共中继 N0 始终保持 4 Mbps 保护上限。高分屏建议按服务器上行带宽选择 · 当前配置：{}",
-                    format_relay_cap_mbps(current_cap)
-                )
-            };
-            let mut cap_buttons = div().flex().flex_wrap().items_center().gap(px(6.0));
+            let mut cap_buttons = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(theme.metrics.gap_sm);
             for (kbps, id, label) in cap_presets {
                 cap_buttons = cap_buttons.child(choice_button(
                     id,
@@ -369,13 +365,51 @@ pub(crate) fn render_network_tab(
                             })),
                     ),
             )
-            .child(setting_row(
-                "自建中继码率上限",
-                cap_desc,
-                true,
-                theme,
-                cap_buttons.into_any_element(),
-            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .pb(px(12.0))
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(theme.text_sm)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.foreground)
+                                            .child("自建中继码率上限"),
+                                    )
+                                    .when(!is_preset, |title_row| {
+                                        title_row.child(mono_meta_badge(
+                                            theme,
+                                            format!(
+                                                "当前配置：{}",
+                                                format_relay_cap_mbps(current_cap)
+                                            ),
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme.text_xs)
+                                    .text_color(theme.muted)
+                                    .child("仅使用自建私有中继时生效；默认公共中继 N0 始终保持 4 Mbps 保护上限。高分屏建议按服务器上行带宽选择。"),
+                            ),
+                    )
+                    .child(cap_buttons),
+            )
         })
         .child(setting_row(
             "局域网 mDNS 自动发现",

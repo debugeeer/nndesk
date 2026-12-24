@@ -151,19 +151,24 @@ pub async fn spawn_session_pumps(
         relay_cap_policy,
     );
     let mut abr_cfg = AbrConfig::from_profile_with_relay(&clamped_profile, relay_cap_policy);
-    // 按真实路径与 RTT 的有效边界钳位首帧码率：Relay/Connecting 绝不能被 profile 的
-    // `min_bitrate_kbps`（2~10 Mbps）反向抬升，否则启动瞬间即撑爆中继缓冲区。
+    // 按真实路径与 RTT 的有效边界钳位首帧码率与帧率：Relay/Connecting 绝不能被 profile 的
+    // `min_bitrate_kbps`（2~10 Mbps）反向抬升或从首帧起就跑满 60/120fps，避免启动瞬间撑爆中继缓冲区。
     let (path_floor_kbps, path_cap_kbps) =
         abr_cfg.effective_path_bitrate_bounds(st.path_kind, st.rtt_ms);
     let initial_bitrate_kbps = path_kbps
         .min(record.negotiated.initial_bitrate_kbps)
         .clamp(path_floor_kbps, path_cap_kbps);
+    let (path_min_fps, path_max_fps) = abr_cfg.effective_path_fps_bounds(st.path_kind, st.rtt_ms);
+    let initial_fps = record
+        .negotiated
+        .target_fps
+        .clamp(path_min_fps, path_max_fps);
     abr_cfg.initial_bitrate_kbps = initial_bitrate_kbps;
 
     let enc_cfg = EncoderConfig {
         width: record.negotiated.width,
         height: record.negotiated.height,
-        target_fps: record.negotiated.target_fps,
+        target_fps: initial_fps,
         bitrate_kbps: initial_bitrate_kbps,
         chroma: record.negotiated.chroma,
         color_depth: record.negotiated.color_depth,
@@ -209,7 +214,7 @@ pub async fn spawn_session_pumps(
             let pool = FrameBufferPool::new(4, DEFAULT_FRAME_POOL_MAX_BYTES);
             let media_config = HostMediaConfig {
                 initial_display_id: record.negotiated.display_id,
-                target_fps: record.negotiated.target_fps,
+                target_fps: initial_fps,
                 capture_timeout_ms: 16,
                 encoded_queue_depth: 4,
                 cursor_queue_depth: 16,

@@ -17,11 +17,75 @@ fn encode_mapped_response(req: &[u8], ip: [u8; 4], port: u16) -> [u8; 32] {
     packet
 }
 
+/// 尝试绑定指定回环末段 IPv4 UDP 套接字；默认 macOS CI runner 未配置 `127.0.0.2..4` 别名时
+/// 仅对 `AddrNotAvailable`（含 macOS errno 49）返回 `None`，避免环境缺失导致假失败。
+async fn try_bind_loopback_ip(last_octet: u8) -> Option<UdpSocket> {
+    match UdpSocket::bind(SocketAddr::from(([127, 0, 0, last_octet], 0))).await {
+        Ok(socket) => Some(socket),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::AddrNotAvailable
+                || err.raw_os_error() == Some(49) =>
+        {
+            None
+        }
+        Err(err) => panic!("bind loopback 127.0.0.{last_octet} failed: {err}"),
+    }
+}
+
 /// 绑定指定回环末段 IPv4 UDP 套接字，确保每个模拟 STUN 节点具备独立来源 IP。
 async fn bind_loopback_ip(last_octet: u8) -> UdpSocket {
-    UdpSocket::bind(SocketAddr::from(([127, 0, 0, last_octet], 0)))
+    try_bind_loopback_ip(last_octet)
         .await
         .expect("bind distinct loopback IP")
+}
+
+/// 全平台（含默认无 `127.0.0.2..4` 别名的 macOS runner）验证跨轮观测合并与异源拓扑判定。
+#[test]
+fn distinct_ip_merge_and_classification_covers_cone_symmetric_and_duplicate() {
+    let obs = |ip: [u8; 4], mapped: [u8; 4], port: u16| StunServerObservation {
+        server_ip: IpAddr::V4(Ipv4Addr::from(ip)),
+        mapped_addr: SocketAddr::from((mapped, port)),
+    };
+
+    // 两台异源海外节点同映射 -> Cone。
+    let cone_merged = merge_stun_observations(
+        vec![],
+        vec![
+            obs([198, 51, 100, 1], [203, 0, 113, 10], 51234),
+            obs([198, 51, 100, 2], [203, 0, 113, 10], 51234),
+        ],
+    );
+    let cone = classify_distinct_stun_observations(40000, cone_merged);
+    assert_eq!(cone.topology, StunNatTopology::Cone);
+    assert!(cone.confirmed_cone);
+    assert_eq!(cone.observations.len(), 2);
+
+    // 单国内 + 单海外：同映射为 Cone，异端口为 Symmetric。
+    let dom_overseas_cone = merge_stun_observations(
+        vec![obs([198, 51, 100, 1], [61, 183, 115, 203], 41234)],
+        vec![obs([198, 51, 100, 3], [61, 183, 115, 203], 41234)],
+    );
+    assert_eq!(
+        classify_distinct_stun_observations(40000, dom_overseas_cone).topology,
+        StunNatTopology::Cone
+    );
+    let dom_overseas_sym = merge_stun_observations(
+        vec![obs([198, 51, 100, 1], [61, 183, 115, 203], 41234)],
+        vec![obs([198, 51, 100, 3], [61, 183, 115, 203], 41240)],
+    );
+    let sym = classify_distinct_stun_observations(40000, dom_overseas_sym);
+    assert_eq!(sym.topology, StunNatTopology::Symmetric);
+    assert!(!sym.confirmed_cone);
+
+    // 同一服务器 IP 重复观测必须保持 Unknown，绝不伪造 Cone。
+    let dup = merge_stun_observations(
+        vec![obs([198, 51, 100, 2], [203, 0, 113, 20], 50001)],
+        vec![obs([198, 51, 100, 2], [203, 0, 113, 20], 50001)],
+    );
+    assert_eq!(dup.len(), 1);
+    let dup_probe = classify_distinct_stun_observations(40000, dup);
+    assert_eq!(dup_probe.topology, StunNatTopology::Unknown);
+    assert!(!dup_probe.confirmed_cone);
 }
 
 /// 验证海外回退池覆盖 3 个独立运营商，且总预算严格低于移动端 2.4s 诊断超时。
@@ -46,10 +110,22 @@ async fn fallback_preserves_punch_socket() {
     let socket = bind_loopback_ip(1).await;
     let client_addr = socket.local_addr().unwrap();
     let primary = bind_loopback_ip(1).await;
-    let fallback = bind_loopback_ip(2).await;
-    let fallback_host = fallback.local_addr().unwrap().to_string();
-    let servers = [fallback_host.as_str()];
-    let extras = [primary.local_addr().unwrap()];
+    let (fallback, use_servers) = match try_bind_loopback_ip(2).await {
+        Some(sock) => (sock, true),
+        None => (bind_loopback_ip(1).await, false),
+    };
+    let fallback_addr = fallback.local_addr().unwrap();
+    let fallback_host = fallback_addr.to_string();
+    let servers = if use_servers {
+        vec![fallback_host.as_str()]
+    } else {
+        vec![]
+    };
+    let extras = if use_servers {
+        vec![primary.local_addr().unwrap()]
+    } else {
+        vec![primary.local_addr().unwrap(), fallback_addr]
+    };
     let responder = async {
         for (server, ip) in [(&primary, [0, 0, 0, 0]), (&fallback, [61, 183, 115, 203])] {
             let mut packet = [0u8; 32];
@@ -77,9 +153,14 @@ async fn hairpin_and_domestic_timeout_falls_back_to_two_overseas_cone() {
     let socket = bind_loopback_ip(1).await;
     let client_addr = socket.local_addr().unwrap();
     let domestic_hairpin = bind_loopback_ip(1).await;
-    let domestic_silent = bind_loopback_ip(2).await;
-    let overseas_a = bind_loopback_ip(3).await;
-    let overseas_b = bind_loopback_ip(4).await;
+    let (Some(domestic_silent), Some(overseas_a), Some(overseas_b)) = (
+        try_bind_loopback_ip(2).await,
+        try_bind_loopback_ip(3).await,
+        try_bind_loopback_ip(4).await,
+    ) else {
+        // 默认 macOS runner 未配置 127.0.0.2..4 别名；纯合并判定已由上方跨平台测试覆盖。
+        return;
+    };
 
     let d1 = domestic_hairpin.local_addr().unwrap().to_string();
     let d2 = domestic_silent.local_addr().unwrap().to_string();
@@ -139,8 +220,11 @@ async fn single_domestic_plus_overseas_merges_into_cone_and_symmetric() {
         let socket = bind_loopback_ip(1).await;
         let client_addr = socket.local_addr().unwrap();
         let domestic_ok = bind_loopback_ip(1).await;
-        let domestic_silent = bind_loopback_ip(2).await;
-        let overseas_ok = bind_loopback_ip(3).await;
+        let (Some(domestic_silent), Some(overseas_ok)) =
+            (try_bind_loopback_ip(2).await, try_bind_loopback_ip(3).await)
+        else {
+            return;
+        };
 
         let d1 = domestic_ok.local_addr().unwrap().to_string();
         let d2 = domestic_silent.local_addr().unwrap().to_string();
@@ -180,8 +264,11 @@ async fn duplicate_overseas_server_ip_and_phase1_overlap_stay_unknown() {
     let socket = bind_loopback_ip(1).await;
     let client_addr = socket.local_addr().unwrap();
     let domestic_silent = bind_loopback_ip(1).await;
-    let overseas_same_a = bind_loopback_ip(2).await;
-    let overseas_same_b = bind_loopback_ip(2).await;
+    let (Some(overseas_same_a), Some(overseas_same_b)) =
+        (try_bind_loopback_ip(2).await, try_bind_loopback_ip(2).await)
+    else {
+        return;
+    };
     let overseas_phase1_dup = bind_loopback_ip(1).await;
 
     let d1 = domestic_silent.local_addr().unwrap().to_string();
@@ -192,14 +279,27 @@ async fn duplicate_overseas_server_ip_and_phase1_overlap_stay_unknown() {
     let overseas = [o1.as_str(), o2.as_str(), o_dup.as_str()];
 
     let responder = async {
-        let mut buf = [0u8; 64];
-        let (len, src) = overseas_same_a.recv_from(&mut buf).await.unwrap();
-        assert_eq!(src, client_addr);
-        let resp = encode_mapped_response(&buf[..len], [203, 0, 113, 20], 50001);
-        overseas_same_a.send_to(&resp, src).await.unwrap();
+        let mut buf_a = [0u8; 64];
+        let mut buf_b = [0u8; 64];
+        tokio::select! {
+            res = overseas_same_a.recv_from(&mut buf_a) => {
+                let (len, src) = res.unwrap();
+                assert_eq!(src, client_addr);
+                let resp = encode_mapped_response(&buf_a[..len], [203, 0, 113, 20], 50001);
+                overseas_same_a.send_to(&resp, src).await.unwrap();
+                0u8
+            }
+            res = overseas_same_b.recv_from(&mut buf_b) => {
+                let (len, src) = res.unwrap();
+                assert_eq!(src, client_addr);
+                let resp = encode_mapped_response(&buf_b[..len], [203, 0, 113, 20], 50001);
+                overseas_same_b.send_to(&resp, src).await.unwrap();
+                1u8
+            }
+        }
     };
 
-    let (probe, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+    let (probe, received_idx) = tokio::time::timeout(Duration::from_secs(4), async {
         tokio::join!(probe_routes(&socket, &domestic, &[], &overseas), responder)
     })
     .await
@@ -209,9 +309,20 @@ async fn duplicate_overseas_server_ip_and_phase1_overlap_stay_unknown() {
     assert_eq!(probe.topology, StunNatTopology::Unknown);
     assert!(!probe.confirmed_cone);
     assert_eq!(probe.observations.len(), 1);
+    let (other_received, received_twice) = if received_idx == 0 {
+        (
+            overseas_same_b.try_recv_from(&mut [0u8; 64]).is_ok(),
+            overseas_same_a.try_recv_from(&mut [0u8; 64]).is_ok(),
+        )
+    } else {
+        (
+            overseas_same_a.try_recv_from(&mut [0u8; 64]).is_ok(),
+            overseas_same_b.try_recv_from(&mut [0u8; 64]).is_ok(),
+        )
+    };
     assert!(
-        overseas_same_b.try_recv_from(&mut [0u8; 64]).is_err(),
-        "second overseas server sharing IP must be deduplicated"
+        !other_received && !received_twice,
+        "exactly one overseas server sharing IP must receive a single request"
     );
     assert!(
         overseas_phase1_dup.try_recv_from(&mut [0u8; 64]).is_err(),
@@ -224,8 +335,10 @@ async fn duplicate_overseas_server_ip_and_phase1_overlap_stay_unknown() {
 async fn primary_cone_skips_overseas_fallback() {
     let socket = bind_loopback_ip(1).await;
     let d_a = bind_loopback_ip(1).await;
-    let d_b = bind_loopback_ip(2).await;
-    let overseas = bind_loopback_ip(3).await;
+    let Some(d_b) = try_bind_loopback_ip(2).await else {
+        return;
+    };
+    let overseas = bind_loopback_ip(1).await;
 
     let d1 = d_a.local_addr().unwrap().to_string();
     let d2 = d_b.local_addr().unwrap().to_string();
@@ -272,7 +385,10 @@ async fn primary_cone_skips_overseas_fallback() {
 async fn all_timeout_bounded_under_mobile_budget_and_fake_ip_stays_unknown() {
     let socket = bind_loopback_ip(1).await;
     let silent_a = bind_loopback_ip(1).await;
-    let silent_b = bind_loopback_ip(2).await;
+    let silent_b = match try_bind_loopback_ip(2).await {
+        Some(sock) => sock,
+        None => bind_loopback_ip(1).await,
+    };
     let d1 = silent_a.local_addr().unwrap().to_string();
     let o1 = silent_b.local_addr().unwrap().to_string();
 

@@ -275,6 +275,8 @@ impl DesktopRuntime {
                 }
             } else if actual_mode.is_enabled() && !settings.launch_on_startup {
                 settings.launch_on_startup = true;
+                settings.launch_minimized_on_startup =
+                    actual_mode == AutoStartMode::MinimizedToTray;
             }
         }
         let ui_prefs = prefs.ui_preferences();
@@ -446,6 +448,7 @@ impl DesktopRuntime {
 
         let allow_file_transfer = Arc::new(AtomicBool::new(ui_prefs.allow_assist_file_transfer));
         let cached_settings = Arc::new(Mutex::new(settings.clone()));
+        types::ensure_confirmed_settings_baseline_for_cache(&cached_settings);
         let host_service = build_and_start_host_service(HostServiceStartParams {
             config_root: layout.root().to_path_buf(),
             virtual_display: Arc::clone(&virtual_display),

@@ -58,12 +58,37 @@ pub struct DesktopTray {
     normal_icon: Icon,
     controlled_icon: Icon,
     menu_ids: TrayMenuIds,
+    sni_available: bool,
     state: RefCell<TrayAppliedState>,
+}
+
+/// 探测 Linux 当前会话 D-Bus 上是否真实存在 `org.kde.StatusNotifierWatcher` 宿主。
+///
+/// 设计原因：`tray-icon 0.27` 的 `ksni` 后端硬编码了 `assume_sni_available(true)`，
+/// 必须由外层显式核验宿主在线，复用 `nndesk-infrastructure` 内已有的 `zbus` 探针并在异常时 fail-closed。
+#[cfg(target_os = "linux")]
+fn is_sni_watcher_available() -> bool {
+    nndesk_infrastructure::platform::linux_service::probe_status_notifier_watcher_available()
 }
 
 impl DesktopTray {
     /// 创建带空闲菜单的托盘并缓存两态图标；被控图标失败时复用正常图标，托盘仍可用。
+    ///
+    /// Linux 上若会话总线未检测到 `org.kde.StatusNotifierWatcher`，直接返回 `None`，
+    /// 避免 `tray_active` 误判为 `true` 导致既无托盘也无主窗口且无法常规退出。
     pub fn try_create() -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        let sni_available = is_sni_watcher_available();
+        #[cfg(not(target_os = "linux"))]
+        let sni_available = true;
+        #[cfg(target_os = "linux")]
+        if !sni_available {
+            warn!(
+                "当前 Linux 会话未检测到 org.kde.StatusNotifierWatcher，已降级为无托盘模式并禁用静默启动"
+            );
+            return None;
+        }
+
         let normal_icon = match build_brand_tray_icon() {
             Ok(icon) => icon,
             Err(err) => {
@@ -98,6 +123,7 @@ impl DesktopTray {
                 normal_icon,
                 controlled_icon,
                 menu_ids,
+                sni_available,
                 state: RefCell::new(TrayAppliedState {
                     icon_active: Some(false),
                     menu_active: Some(false),
@@ -111,6 +137,13 @@ impl DesktopTray {
                 None
             }
         }
+    }
+
+    /// 返回当前托盘后端是否支持无主窗口静默启动到托盘。
+    ///
+    /// Windows/macOS 原生托盘恒为 `true`；Linux 仅在 `StatusNotifierWatcher` 真实在线时返回 `true`。
+    pub fn supports_silent_startup(&self) -> bool {
+        self.sni_available
     }
 
     /// 将入站控制器快照同步到图标、菜单和提示；状态未变时不触发系统托盘更新。

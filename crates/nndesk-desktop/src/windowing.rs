@@ -156,7 +156,9 @@ pub fn run_native_windows_with_mode(
             cx,
         );
 
-        let start_silent = launch_mode == LaunchMode::MinimizedToTray && tray_active && enable_tray;
+        let start_silent = launch_mode == LaunchMode::MinimizedToTray
+            && tray.as_ref().is_some_and(|t| t.supports_silent_startup())
+            && enable_tray;
         if !start_silent
             && !open_console_window(
                 Arc::clone(&desktop_runtime),

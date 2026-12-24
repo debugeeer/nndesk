@@ -273,19 +273,26 @@ async fn finalize_probe(
 #[path = "../tests/unit/stun_fallback.rs"]
 mod tests;
 
-/// 一次成功发送对应一条独立事务；保留发包顺序供 NAT 端口分配预测使用。
+/// 一次成功发送对应一条独立事务；受截止时间约束，避免阻塞发送突破阶段总预算。
 async fn send_probe(
     socket: &UdpSocket,
     target: SocketAddr,
+    deadline: tokio::time::Instant,
     sent: &mut Vec<(SocketAddr, [u8; 12])>,
 ) {
+    if tokio::time::Instant::now() >= deadline {
+        return;
+    }
     let mut tx_id = [0u8; 12];
     tx_id.copy_from_slice(&Uuid::new_v4().as_bytes()[..12]);
-    if socket
-        .send_to(&build_stun_binding_request(tx_id), target)
-        .await
-        .is_ok()
-    {
+    if matches!(
+        tokio::time::timeout_at(
+            deadline,
+            socket.send_to(&build_stun_binding_request(tx_id), target),
+        )
+        .await,
+        Ok(Ok(_))
+    ) {
         sent.push((target, tx_id));
     }
 }
@@ -357,12 +364,15 @@ async fn collect_round_on_socket(
     let mut sent_targets: Vec<(SocketAddr, [u8; 12])> =
         Vec::with_capacity(servers.len() + extra_stun_addrs.len());
     for &target in extra_stun_addrs {
+        if tokio::time::Instant::now() >= dns_deadline {
+            break;
+        }
         if target.is_ipv4()
             && target.port() != 0
             && !is_unusable_direct_ip(target.ip())
             && !sent_targets.iter().any(|(addr, _)| *addr == target)
         {
-            send_probe(socket, target, &mut sent_targets).await;
+            send_probe(socket, target, dns_deadline, &mut sent_targets).await;
         }
     }
     while !dns_tasks.is_empty() {
@@ -379,7 +389,7 @@ async fn collect_round_on_socket(
                 {
                     continue;
                 }
-                send_probe(socket, target, &mut sent_targets).await;
+                send_probe(socket, target, dns_deadline, &mut sent_targets).await;
             }
             Ok(Some(_)) => {}
             Ok(None) | Err(_) => break,

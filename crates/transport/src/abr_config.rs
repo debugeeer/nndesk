@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use crate::relay_policy_utils::parse_relay_policy_urls;
 use nndesk_application::ports::{
     storage::{MAX_CUSTOM_RELAY_CAP_BITRATE_KBPS, MIN_CUSTOM_RELAY_CAP_BITRATE_KBPS},
     transport::RelayPolicy,
@@ -46,18 +47,43 @@ impl RelayCapPolicy {
     }
 }
 
+/// 判断主机名是否属于已知公共 Iroh/N0 中继域名（精确 `iroh.link` 或其任意子域）。
+///
+/// 统一去空白、去 IPv6 方括号、去末尾点号并转小写，防止 `use1-1.relay.n0.iroh.link.`、
+/// 大写变体或 `*.iroh-canary.iroh.link` 绕过 4 Mbps 公共中继保护。
+fn is_public_iroh_relay_host(host: &str) -> bool {
+    let normalized = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    normalized == "iroh.link" || normalized.ends_with(".iroh.link")
+}
+
 /// 根据中继策略与用户配置的自建中继码率上限解析生效的 `RelayCapPolicy`。
 ///
-/// 仅当 `RelayPolicy::Custom` 至少包含一个非空白 URL 时启用自定义上限，
-/// 避免 `DefaultN0`、`Disabled` 或空白自定义列表误放宽公共中继带宽。
+/// 仅当 `RelayPolicy::Custom` 至少包含一个非空白 URL，且全部非空白 URL 均能严格解析为
+/// 合法 `http(s)://` 主机且不属于已知公共 Iroh/N0 中继域名（`iroh.link` / `*.iroh.link`）时
+/// 才启用自定义上限；混填公共中继或存在畸形/歧义 URL 时一律回退为 `PublicDefault`。
 pub fn resolve_relay_cap_policy(
     relay_policy: &RelayPolicy,
     custom_cap_kbps: u32,
 ) -> RelayCapPolicy {
-    if matches!(
-        relay_policy,
-        RelayPolicy::Custom(urls) if urls.iter().any(|url| !url.trim().is_empty())
-    ) {
+    let RelayPolicy::Custom(urls) = relay_policy else {
+        return RelayCapPolicy::PublicDefault;
+    };
+    let Ok(parsed) = parse_relay_policy_urls(urls) else {
+        return RelayCapPolicy::PublicDefault;
+    };
+    if parsed.is_empty() {
+        return RelayCapPolicy::PublicDefault;
+    }
+    let all_non_public = parsed.iter().all(|url| {
+        url.host_str()
+            .is_some_and(|host| !host.trim().is_empty() && !is_public_iroh_relay_host(host))
+    });
+    if all_non_public {
         RelayCapPolicy::Custom {
             cap_kbps: custom_cap_kbps.clamp(
                 MIN_CUSTOM_RELAY_CAP_BITRATE_KBPS,

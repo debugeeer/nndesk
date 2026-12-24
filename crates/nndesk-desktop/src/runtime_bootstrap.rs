@@ -316,8 +316,6 @@ pub(super) fn build_and_start_host_service(
         )));
     }
     let clip_port: Option<Arc<dyn ClipboardPort>> = Some(params.clipboard);
-    let endpoint_for_adopt = Arc::clone(&params.endpoint);
-    let orchestrator_for_adopt = Arc::clone(&params.host_orchestrator);
     let prefs_for_adopt = Arc::clone(&params.prefs);
     let vault_for_adopt = Arc::clone(&params.vault);
     let settings_for_adopt = Arc::clone(&params.cached_settings);
@@ -366,36 +364,29 @@ pub(super) fn build_and_start_host_service(
     host_service.set_system_clipboard(sys_clip);
     host_service.set_window_command_sender(tx_for_service);
     host_service.set_service_adopt_patch_builder(Arc::new(move || {
-        let endpoint = Arc::clone(&endpoint_for_adopt);
-        let orchestrator = Arc::clone(&orchestrator_for_adopt);
         let prefs = Arc::clone(&prefs_for_adopt);
         let vault = Arc::clone(&vault_for_adopt);
         let cached_settings = Arc::clone(&settings_for_adopt);
         let allow_ft = Arc::clone(&allow_ft_for_adopt);
         Box::pin(async move {
             let ui_prefs = prefs.ui_preferences();
-            let (enable_lan_discovery, cached_access_policy, cached_custom_relay_cap) = {
-                let guard = cached_settings.lock().unwrap_or_else(|p| p.into_inner());
-                (
-                    guard.enable_lan_discovery,
-                    guard.access_policy.clone(),
-                    guard.custom_relay_cap_bitrate_kbps,
-                )
-            };
+            // 服务接管补丁必须读取已确认落盘基线而非 GUI 乐观缓存，
+            // 防止尚未提交或即将失败的草稿把自定义中继上限/设备名/策略提前泄漏给系统服务。
+            let confirmed = super::types::last_confirmed_settings_for_cache(&cached_settings);
             let loaded_secrets = load_vault_service_secrets(vault.as_ref()).await;
             let startup_auth_mode = resolve_startup_assist_auth_mode(
                 prefs.has_explicit_assist_auth_mode(),
                 ui_prefs.assist_auth_mode,
-                cached_access_policy.allow_unattended,
+                confirmed.access_policy.allow_unattended,
                 loaded_secrets.unattended_secret.is_some(),
             );
 
             HostServiceConfigPatch {
-                device_name: Some(orchestrator.host_name()),
-                relay_policy: Some(endpoint.relay_policy()),
-                custom_relay_cap_bitrate_kbps: Some(cached_custom_relay_cap),
-                access_policy: Some(cached_access_policy),
-                enable_lan_discovery: Some(enable_lan_discovery),
+                device_name: Some(confirmed.device_name),
+                relay_policy: Some(confirmed.relay_policy),
+                custom_relay_cap_bitrate_kbps: Some(confirmed.custom_relay_cap_bitrate_kbps),
+                access_policy: Some(confirmed.access_policy),
+                enable_lan_discovery: Some(confirmed.enable_lan_discovery),
                 assist_auth_mode: Some(map_ui_auth_mode_to_dto(startup_auth_mode)),
                 allow_file_transfer: Some(allow_ft.load(Ordering::Relaxed)),
                 allow_same_account: Some(ui_prefs.allow_same_account_control),

@@ -240,7 +240,10 @@ async fn probe_fast_srflx_round(
                 let mut tx_id = [0u8; 12];
                 tx_id.copy_from_slice(&Uuid::new_v4().as_bytes()[..12]);
                 let req = build_stun_binding_request(tx_id);
-                if socket.send_to(&req, target).await.is_ok() {
+                if matches!(
+                    tokio::time::timeout_at(dns_deadline, socket.send_to(&req, target)).await,
+                    Ok(Ok(_))
+                ) {
                     sent_targets.push((target, tx_id));
                 }
             }

@@ -107,6 +107,58 @@ type GuiOptimisticTransactionHook = Arc<dyn Fn() + Send + Sync + 'static>;
 static GUI_OPTIMISTIC_TRANSACTION_HOOK: OnceLock<Mutex<Option<GuiOptimisticTransactionHook>>> =
     OnceLock::new();
 
+/// 为指定缓存实例补齐 `last_confirmed` 基线（如尚未登记）；
+/// 锁序约束：先释放 `cached_settings` 再获取 `confirmed_settings_registry`，避免与写入事务死锁。
+pub(crate) fn ensure_confirmed_settings_baseline_for_cache(
+    cached_settings: &Arc<Mutex<AppSettings>>,
+) {
+    let current = cached_settings
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let cache = Arc::downgrade(cached_settings);
+    let cache_ptr = cache.as_ptr();
+    let mut registry = confirmed_settings_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    registry.retain(|entry| entry.cache.strong_count() > 0);
+    if !registry
+        .iter()
+        .any(|entry| entry.cache.as_ptr() == cache_ptr)
+    {
+        registry.push(ConfirmedSettingsEntry {
+            cache,
+            settings: current,
+        });
+    }
+}
+
+/// 读取指定缓存实例最近一次确认落盘的完整设置快照。
+///
+/// 锁序约束：必须先释放 `confirmed_settings_registry` 锁再回退读取 `cached_settings`，
+/// 避免与 `settings_save_queue -> cached_settings -> confirmed_settings_registry` 反转死锁。
+pub(crate) fn last_confirmed_settings_for_cache(
+    cached_settings: &Arc<Mutex<AppSettings>>,
+) -> AppSettings {
+    ensure_confirmed_settings_baseline_for_cache(cached_settings);
+    let cache_ptr = Arc::as_ptr(cached_settings);
+    let found = {
+        let registry = confirmed_settings_registry()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        registry
+            .iter()
+            .find(|entry| entry.cache.as_ptr() == cache_ptr && entry.cache.strong_count() > 0)
+            .map(|entry| entry.settings.clone())
+    };
+    found.unwrap_or_else(|| {
+        cached_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    })
+}
+
 /// 获取 GUI 乐观事务测试观察点登记表，中毒时同样恢复内部锁避免影响后续回归测试。
 fn gui_optimistic_transaction_hook() -> &'static Mutex<Option<GuiOptimisticTransactionHook>> {
     GUI_OPTIMISTIC_TRANSACTION_HOOK.get_or_init(|| Mutex::new(None))
@@ -334,46 +386,13 @@ impl DesktopRuntime {
     /// 首次进入保存流程前以当前缓存补齐 `last_confirmed` 基线；
     /// 设计约束：必须发生在任何乐观覆盖之前，否则首笔保存失败时会把未落盘草稿误当权威快照。
     pub(crate) fn ensure_confirmed_settings_baseline(&self) {
-        let current = self
-            .cached_settings
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let cache = Arc::downgrade(&self.cached_settings);
-        let cache_ptr = cache.as_ptr();
-        let mut registry = confirmed_settings_registry()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        registry.retain(|entry| entry.cache.strong_count() > 0);
-        if !registry
-            .iter()
-            .any(|entry| entry.cache.as_ptr() == cache_ptr)
-        {
-            registry.push(ConfirmedSettingsEntry {
-                cache,
-                settings: current,
-            });
-        }
+        ensure_confirmed_settings_baseline_for_cache(&self.cached_settings);
     }
 
     /// 读取该运行时最近一次确认落盘的完整设置快照；供写盘与重读双失败时执行确定性全量回滚。
     #[doc(hidden)]
     pub fn last_confirmed_settings(&self) -> AppSettings {
-        self.ensure_confirmed_settings_baseline();
-        let cache_ptr = Arc::as_ptr(&self.cached_settings);
-        let registry = confirmed_settings_registry()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        registry
-            .iter()
-            .find(|entry| entry.cache.as_ptr() == cache_ptr && entry.cache.strong_count() > 0)
-            .map(|entry| entry.settings.clone())
-            .unwrap_or_else(|| {
-                self.cached_settings
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .clone()
-            })
+        last_confirmed_settings_for_cache(&self.cached_settings)
     }
 
     /// 仅在磁盘持久化或权威重读真正成功后推进 `last_confirmed`；
@@ -585,14 +604,19 @@ impl DesktopRuntime {
             );
             let auto_start_changed = job.prev_auto_start_mode != next_auto_mode;
             let mut auto_start_applied = false;
+            let mut rollback_auto_start_mode = job.prev_auto_start_mode;
             let persist_res: Result<AppSettings, String> = async {
                 if auto_start_changed {
                     let prefs = Arc::clone(&self.prefs);
-                    tokio::task::spawn_blocking(move || {
-                        prefs.apply_auto_start_mode(next_auto_mode)
+                    let fallback_prev = job.prev_auto_start_mode;
+                    let actual_prev = tokio::task::spawn_blocking(move || {
+                        let actual = prefs.current_auto_start_mode().unwrap_or(fallback_prev);
+                        prefs.apply_auto_start_mode(next_auto_mode)?;
+                        Ok::<AutoStartMode, String>(actual)
                     })
                     .await
                     .map_err(|err| format!("后台执行开机自启写入任务异常：{err}"))??;
+                    rollback_auto_start_mode = actual_prev;
                     auto_start_applied = true;
                 }
                 match self
@@ -604,7 +628,7 @@ impl DesktopRuntime {
                     Err(err) => {
                         if auto_start_applied {
                             let prefs = Arc::clone(&self.prefs);
-                            let prev_mode = job.prev_auto_start_mode;
+                            let prev_mode = rollback_auto_start_mode;
                             if let Err(rollback_err) = tokio::task::spawn_blocking(move || {
                                 prefs.apply_auto_start_mode(prev_mode)
                             })
@@ -667,21 +691,23 @@ impl DesktopRuntime {
                 Err(err) => {
                     warn!("后台异步落盘设置失败：{err}");
                     let user_err = err.clone();
-                    match self.settings_store.load().await {
-                        Ok(mut authoritative) => {
-                            if !self.isolated_env
-                                && let Ok(actual_mode) = self.prefs.current_auto_start_mode()
-                            {
-                                authoritative.launch_on_startup = actual_mode.is_enabled();
-                            }
-                            self.restore_confirmed_settings_transaction(authoritative);
-                        }
+                    let mut authoritative = match self.settings_store.load().await {
+                        Ok(disk) => disk,
                         Err(load_err) => {
                             warn!("设置落盘失败后从磁盘重读权威配置失败：{load_err}");
-                            let confirmed = self.last_confirmed_settings();
-                            self.restore_confirmed_settings_transaction(confirmed);
+                            self.last_confirmed_settings()
+                        }
+                    };
+                    if !self.isolated_env
+                        && let Ok(actual_mode) = self.prefs.current_auto_start_mode()
+                    {
+                        authoritative.launch_on_startup = actual_mode.is_enabled();
+                        if actual_mode.is_enabled() {
+                            authoritative.launch_minimized_on_startup =
+                                actual_mode == AutoStartMode::MinimizedToTray;
                         }
                     }
+                    self.restore_confirmed_settings_transaction(authoritative);
                     let _ = self
                         .window_cmd_tx
                         .send(WindowCommand::RefreshConsoleSnapshots);

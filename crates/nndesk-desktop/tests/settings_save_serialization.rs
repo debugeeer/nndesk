@@ -1897,3 +1897,71 @@ async fn toggling_launch_minimized_respects_autostart_mode_and_rolls_back_on_fai
         .await
         .expect("shutdown desktop runtime");
 }
+
+/// 回归（P2-1）：当缓存的自启模式陈旧（`Interactive`）而 OS 实际模式为 `MinimizedToTray` 时，
+/// GUI 乐观保存触发写盘失败必须回滚到真实 OS 先前模式 `MinimizedToTray`，而非陈旧缓存值。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_autostart_save_rolls_back_to_actual_os_mode_not_stale_cache() {
+    let _gui_guard = GuiThreadTestGuard::acquire();
+    let temp = TempDir::new().expect("temp dir");
+    let layout = DataDirLayout::from_root(temp.path().to_path_buf()).expect("layout");
+    let rt = DesktopRuntime::start(tokio::runtime::Handle::current(), layout.clone(), true)
+        .await
+        .expect("start desktop runtime");
+    let bridge = rt.ui_bridge();
+
+    // 1. 磁盘与缓存均提交为 Interactive（launch_on_startup=true, minimized=false）。
+    let mut initial = rt.cached_settings();
+    initial.launch_on_startup = true;
+    initial.launch_minimized_on_startup = false;
+    let saved = bridge
+        .save_settings(initial, 0)
+        .expect("seed interactive autostart in settings");
+    assert_eq!(saved.revision, 1);
+
+    // 2. 注入模拟 OS 状态为 MinimizedToTray（与缓存 Interactive 漂移）。
+    let recorder = Arc::new(ModeRecordingAutoStart::new(AutoStartMode::MinimizedToTray));
+    rt.prefs
+        .set_auto_start_for_test(Arc::clone(&recorder) as Arc<dyn AutoStartPort>);
+
+    // 3. 外部推进修订制造 CAS 冲突，GUI 线程发起关闭自启保存并等待后台回滚完成。
+    let external = TomlSettingsStore::from_layout(&layout);
+    let mut ext_draft = rt.settings_store.load().await.expect("load rev 1");
+    ext_draft.device_name = "External-Autostart-Bump".to_owned();
+    let ext_saved = external
+        .save_if_revision_matches(&ext_draft, 1)
+        .await
+        .expect("external bump to rev 2");
+    assert_eq!(ext_saved.revision, 2);
+
+    let rt_gui = Arc::clone(&rt);
+    let bridge_gui = Arc::clone(&bridge);
+    std::thread::spawn(move || {
+        record_gui_thread();
+        assert!(is_real_gui_thread());
+        let mut draft = rt_gui.cached_settings();
+        draft.launch_on_startup = false;
+        draft.launch_minimized_on_startup = false;
+        bridge_gui
+            .save_settings(draft, 1)
+            .expect("optimistic GUI disable autostart enqueues");
+    })
+    .join()
+    .expect("join GUI thread");
+
+    tokio::time::timeout(Duration::from_secs(10), rt.wait_for_settings_saves_idle())
+        .await
+        .expect("queued GUI failure and rollback settle");
+
+    assert_eq!(
+        recorder.take_calls(),
+        vec![AutoStartMode::Disabled, AutoStartMode::MinimizedToTray],
+        "写盘失败应回滚至真实 OS 模式 MinimizedToTray，而非陈旧缓存 Interactive"
+    );
+    assert_eq!(recorder.mode(), AutoStartMode::MinimizedToTray);
+
+    drop(bridge);
+    rt.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(5)))
+        .await
+        .expect("shutdown desktop runtime");
+}

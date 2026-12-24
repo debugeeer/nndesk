@@ -454,24 +454,66 @@ fn render_general_tab(
                 }))
                 .into_any_element(),
         ))
-        .child(setting_row(
-            "开机自启时静默到托盘",
-            "系统登录后隐藏至系统托盘运行，不弹出主控台窗口；手动启动仍会正常打开主窗口",
-            true,
-            theme,
-            Switch::new("settings-launch-minimized")
-                .checked(settings.launch_minimized_on_startup)
-                .disabled(!settings.launch_on_startup)
-                .on_click(cx.listener(|view, checked: &bool, window, cx| {
-                    let enabled = *checked;
-                    view.commit_settings_change(
-                        |draft| draft.launch_minimized_on_startup = enabled,
-                        window,
-                        cx,
-                    );
-                }))
-                .into_any_element(),
-        ))
+        .child({
+            let auto_start_enabled = settings.launch_on_startup;
+            let desc = if auto_start_enabled {
+                "系统登录后隐藏至系统托盘运行，不弹出主控台窗口；手动启动仍会正常打开主窗口。"
+            } else {
+                "需先开启「开机自动启动」。系统登录后隐藏至系统托盘运行，不弹出主控台窗口；手动启动仍会正常打开主窗口。"
+            };
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_x(px(16.0))
+                .gap_y(px(8.0))
+                .pl(px(14.0))
+                .pb(px(12.0))
+                .border_b_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .min_w(px(200.0))
+                        .when(!auto_start_enabled, |el| el.opacity(0.65))
+                        .child(
+                            div()
+                                .text_size(theme.text_sm)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if auto_start_enabled {
+                                    theme.foreground
+                                } else {
+                                    theme.muted
+                                })
+                                .child("开机自启时静默到托盘"),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme.text_xs)
+                                .text_color(theme.muted)
+                                .child(desc),
+                        ),
+                )
+                .child(
+                    div().flex_shrink_0().max_w_full().child(
+                        Switch::new("settings-launch-minimized")
+                            .checked(settings.launch_minimized_on_startup)
+                            .disabled(!auto_start_enabled)
+                            .on_click(cx.listener(|view, checked: &bool, window, cx| {
+                                let enabled = *checked;
+                                view.commit_settings_change(
+                                    |draft| draft.launch_minimized_on_startup = enabled,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
+                )
+        })
         .child(setting_row(
             "防止电脑休眠",
             "处于活跃远控或等待接入期间阻止系统自动休眠息屏",

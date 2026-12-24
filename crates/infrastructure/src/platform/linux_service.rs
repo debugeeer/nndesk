@@ -771,6 +771,16 @@ impl PlatformPermissionPort for LinuxPermissionChecker {
     }
 }
 
+/// 探测当前 Linux 会话 D-Bus 上是否已有 `org.kde.StatusNotifierWatcher` 服务宿主。
+///
+/// 设计原因：`tray-icon 0.27` 的 `ksni` 后端启用了 `assume_sni_available(true)`，
+/// 无 SNI 宿主（如未安装 AppIndicator 扩展的 GNOME）时仍会返回 `Ok`。
+/// 探测失败、超时或缺少会话总线时一律 fail-closed 返回 `false`，避免隐藏窗口后用户失联。
+#[cfg(target_os = "linux")]
+pub fn probe_status_notifier_watcher_available() -> bool {
+    linux_probe::probe_status_notifier_watcher_available()
+}
+
 #[cfg(target_os = "linux")]
 mod linux_probe {
     use std::{ffi::CString, path::Path};
@@ -859,5 +869,46 @@ mod linux_probe {
             .ok()
             .and_then(|join| join.join().ok())
             .unwrap_or((false, false))
+    }
+
+    /// 在独立轻量 Tokio 线程上通过 `zbus` 查询 `org.freedesktop.DBus.NameHasOwner("org.kde.StatusNotifierWatcher")`。
+    /// 限制短超时并在任何连接错误、D-Bus 错误或超时场景下 fail-closed 返回 `false`。
+    pub(super) fn probe_status_notifier_watcher_available() -> bool {
+        let handle = std::thread::Builder::new()
+            .name("nndesk-sni-probe".to_owned())
+            .spawn(|| {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return false;
+                };
+                rt.block_on(async {
+                    let probe = async {
+                        let conn = zbus::Connection::session().await.ok()?;
+                        let reply = conn
+                            .call_method(
+                                Some("org.freedesktop.DBus"),
+                                "/org/freedesktop/DBus",
+                                Some("org.freedesktop.DBus"),
+                                "NameHasOwner",
+                                &("org.kde.StatusNotifierWatcher",),
+                            )
+                            .await
+                            .ok()?;
+                        reply.body().deserialize::<bool>().ok()
+                    };
+                    tokio::time::timeout(std::time::Duration::from_millis(800), probe)
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or(false)
+                })
+            });
+
+        handle
+            .ok()
+            .and_then(|join| join.join().ok())
+            .unwrap_or(false)
     }
 }
