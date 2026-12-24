@@ -23,7 +23,7 @@ use nndesk_application::ports::{
     system::PlatformPermissionState,
     transport::DiscoveredLanPeer,
 };
-use nndesk_domain::{Device, DeviceId, TransferId};
+use nndesk_domain::{Device, DeviceId, DeviceInfoItem, EndpointIdentity, TransferId};
 
 use crate::{
     bridge::{
@@ -45,6 +45,7 @@ pub mod controlled_view;
 pub mod device_detail;
 pub mod device_grid;
 pub mod device_hero;
+pub mod device_info_view;
 pub mod file_drawer;
 mod modals;
 pub mod port_forward_drawer;
@@ -74,9 +75,13 @@ pub mod titlebar;
 pub mod update_panel;
 
 /// 主控制台当前激活的目标页签或设备。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+///
+/// `DeviceInfo` 携带不可共享的 `EndpointIdentity`，因此不再派生 `Copy`，
+/// 以只读设备详情页与可操作远端 `Device` 明确区分。
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ConsoleNav {
     Device(DeviceId),
+    DeviceInfo(EndpointIdentity),
     BeingControlled,
     QuickAssist,
     Account,
@@ -150,6 +155,8 @@ pub struct MainConsoleView {
     pub(crate) share_ticket: String,
     pub(crate) temporary_pin: String,
     pub(crate) devices: Vec<Device>,
+    /// 侧栏「更多」只读设备信息快照（本机与未配对移动端/浏览器/桌面主控端）。
+    pub(crate) more_devices: Vec<DeviceInfoItem>,
     pub(crate) active_session_counts: HashMap<DeviceId, usize>,
     pub(crate) lan_peers: Vec<DiscoveredLanPeer>,
     pub(crate) incoming_controllers: Vec<IncomingControllerSession>,
@@ -214,6 +221,14 @@ pub struct MainConsoleView {
     pub(crate) active_nav: ConsoleNav,
     pub(crate) last_non_settings_nav: ConsoleNav,
     pub(crate) my_devices_expanded: bool,
+    /// 侧栏「更多」分组默认收起，展开状态仅保存在当前窗口会话内。
+    pub(crate) more_devices_expanded: bool,
+    /// 重命名/删除/重新绑定等后台提交在途标志，用于禁用重复提交并保持模态打开到服务端确认。
+    pub(crate) rename_busy: bool,
+    pub(crate) delete_busy: bool,
+    pub(crate) rebind_busy: bool,
+    /// 最近连接收藏切换在途的目标键集合，避免等待服务端回执期间乐观翻转或重复点击。
+    pub(crate) favorite_pending: HashSet<String>,
     pub(crate) pin_visible: bool,
     pub(crate) pin_refresh_busy: bool,
     pub(crate) recent_assist_targets: Vec<String>,
@@ -276,6 +291,7 @@ impl MainConsoleView {
         let share_ticket = bridge.local_share_ticket();
         let temporary_pin = bridge.local_temporary_pin();
         let devices = bridge.devices();
+        let more_devices = bridge.more_devices();
         let lan_peers = bridge.discovered_lan_peers();
         let incoming_controllers = bridge.incoming_controllers();
         let transfers = bridge.transfers();
@@ -309,7 +325,7 @@ impl MainConsoleView {
         let initial_nav = if !incoming_controllers.is_empty() {
             ConsoleNav::BeingControlled
         } else {
-            fallback_nav
+            fallback_nav.clone()
         };
 
         let (assist_target_input, assist_credential_input, assist_subs) =
@@ -540,6 +556,7 @@ impl MainConsoleView {
             share_ticket,
             temporary_pin,
             devices,
+            more_devices,
             active_session_counts,
             lan_peers,
             incoming_controllers,
@@ -597,6 +614,11 @@ impl MainConsoleView {
             active_nav: initial_nav,
             last_non_settings_nav: fallback_nav,
             my_devices_expanded: true,
+            more_devices_expanded: false,
+            rename_busy: false,
+            delete_busy: false,
+            rebind_busy: false,
+            favorite_pending: HashSet::new(),
             pin_visible: false,
             pin_refresh_busy: false,
             recent_assist_targets,

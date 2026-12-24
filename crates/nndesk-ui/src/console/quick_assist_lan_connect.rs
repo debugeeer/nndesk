@@ -228,6 +228,7 @@ pub(super) fn render_lan_connect_modal(
             theme.accent,
             "连接局域网设备",
             "modal-lan-connect-close",
+            false,
             cx,
         ))
         .child(

@@ -247,7 +247,14 @@ fn being_controlled_partition_and_dual_state_nav_transitions_work() {
     let fallback = ConsoleNav::Device(dev_id);
     // 空 -> 非空：普通页面自动切入 BeingControlled；设置页或模态框激活时不强抢页面
     assert_eq!(
-        reconcile_controlled_nav_transition(true, false, fallback, false, true, fallback),
+        reconcile_controlled_nav_transition(
+            true,
+            false,
+            fallback.clone(),
+            false,
+            true,
+            fallback.clone(),
+        ),
         (ConsoleNav::BeingControlled, false)
     );
     assert_eq!(
@@ -257,13 +264,20 @@ fn being_controlled_partition_and_dual_state_nav_transitions_work() {
             ConsoleNav::Settings,
             false,
             false,
-            fallback,
+            fallback.clone(),
         ),
         (ConsoleNav::Settings, false)
     );
     assert_eq!(
-        reconcile_controlled_nav_transition(true, false, fallback, true, false, fallback),
-        (fallback, false)
+        reconcile_controlled_nav_transition(
+            true,
+            false,
+            fallback.clone(),
+            true,
+            false,
+            fallback.clone(),
+        ),
+        (fallback.clone(), false)
     );
 
     // 非空 -> 空：停留在 BeingControlled 时自动退回原页面
@@ -274,9 +288,9 @@ fn being_controlled_partition_and_dual_state_nav_transitions_work() {
             ConsoleNav::BeingControlled,
             false,
             true,
-            fallback,
+            fallback.clone(),
         ),
-        (fallback, false)
+        (fallback.clone(), false)
     );
 
     // 注入内存桥接验证单条踢出与全量断开
@@ -298,13 +312,16 @@ fn being_controlled_partition_and_dual_state_nav_transitions_work() {
 fn stale_being_controlled_open_event_does_not_select_empty_view() {
     let fallback = ConsoleNav::QuickAssist;
 
-    assert_eq!(controlled_view_open_target(false, fallback, fallback), None);
     assert_eq!(
-        controlled_view_open_target(false, ConsoleNav::BeingControlled, fallback),
-        Some(fallback)
+        controlled_view_open_target(false, fallback.clone(), fallback.clone()),
+        None
     );
     assert_eq!(
-        controlled_view_open_target(true, fallback, fallback),
+        controlled_view_open_target(false, ConsoleNav::BeingControlled, fallback.clone()),
+        Some(fallback.clone())
+    );
+    assert_eq!(
+        controlled_view_open_target(true, fallback.clone(), fallback),
         Some(ConsoleNav::BeingControlled)
     );
 }

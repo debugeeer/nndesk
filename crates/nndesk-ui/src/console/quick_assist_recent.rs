@@ -4,11 +4,13 @@
 //!
 //! @author kongweiguang
 
+use std::sync::Arc;
+
 use gpui_kit::{
     AnyElement, Context, Hsla, MouseButton, SharedString, TestSupportExt as _,
     assets::IconName,
     component::{
-        Icon, Sizable as _,
+        Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
     },
     div,
@@ -117,6 +119,7 @@ pub(super) fn render_recent_chips_bar(
         let target_fill = target.clone();
         let target_remove = target.clone();
         let target_favorite = target.clone();
+        let favorite_pending = view.favorite_pending.contains(&target);
         let chip_id = SharedString::from(format!("assist-recent-chip-{target}"));
         let fill_id = SharedString::from(format!("assist-recent-fill-{target}"));
         let rm_id = SharedString::from(format!("assist-recent-rm-{target}"));
@@ -172,6 +175,7 @@ pub(super) fn render_recent_chips_bar(
                     Button::new(favorite_id)
                         .ghost()
                         .xsmall()
+                        .disabled(favorite_pending)
                         .w(px(RECENT_ACTION_HIT_SIZE_PX))
                         .h(px(RECENT_ACTION_HIT_SIZE_PX))
                         .rounded(px(RECENT_ACTION_HIT_SIZE_PX / 2.0))
@@ -184,23 +188,43 @@ pub(super) fn render_recent_chips_bar(
                         .tooltip(favorite_tooltip)
                         .on_click(cx.listener(move |view, _, _, cx| {
                             cx.stop_propagation();
-                            match view.bridge.toggle_recent_target_favorite(&target_favorite) {
-                                Ok(Some(device)) => {
-                                    let favorite = device.favorite;
-                                    view.refresh_snapshots(cx);
-                                    view.show_notice(
-                                        NoticeKind::Success,
-                                        recent_favorite_change_notice(favorite),
-                                        cx,
-                                    );
-                                }
-                                Ok(None) => view.show_notice(
-                                    NoticeKind::Error,
-                                    "当前环境不支持设备簿收藏",
-                                    cx,
-                                ),
-                                Err(err) => view.show_notice(NoticeKind::Error, err, cx),
+                            if view.favorite_pending.contains(&target_favorite) {
+                                return;
                             }
+                            view.favorite_pending.insert(target_favorite.clone());
+                            cx.notify();
+                            let bridge = Arc::clone(&view.bridge);
+                            let target = target_favorite.clone();
+                            let pending_key = target_favorite.clone();
+                            cx.spawn(async move |this, cx| {
+                                let result =
+                                    cx.background_executor()
+                                        .spawn(async move {
+                                            bridge.toggle_recent_target_favorite(&target)
+                                        })
+                                        .await;
+                                let _ = this.update(cx, |view, cx| {
+                                    view.favorite_pending.remove(&pending_key);
+                                    match result {
+                                        Ok(Some(device)) => {
+                                            let favorite = device.favorite;
+                                            view.refresh_snapshots(cx);
+                                            view.show_notice(
+                                                NoticeKind::Success,
+                                                recent_favorite_change_notice(favorite),
+                                                cx,
+                                            );
+                                        }
+                                        Ok(None) => view.show_notice(
+                                            NoticeKind::Error,
+                                            "当前环境不支持设备簿收藏",
+                                            cx,
+                                        ),
+                                        Err(err) => view.show_notice(NoticeKind::Error, err, cx),
+                                    }
+                                });
+                            })
+                            .detach();
                         })),
                 )
                 .child(

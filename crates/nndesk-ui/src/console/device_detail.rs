@@ -6,7 +6,8 @@
 //! @author kongweiguang
 
 use gpui_kit::{
-    AnyElement, Context, MouseButton, SharedString, assets::IconName, div, prelude::*, px,
+    AnyElement, Context, MouseButton, SharedString, TestSupportExt as _, assets::IconName, div,
+    prelude::*, px,
 };
 use nndesk_application::RemotePowerAction;
 use nndesk_domain::{DeviceId, DeviceStatus};
@@ -156,6 +157,7 @@ pub(crate) fn render_device_context_menu(
                         false,
                         false,
                     )
+                    .test_support()
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.device_menu_open = false;
                         view.open_rename_modal(device_id, &rename_name, window, cx);
@@ -176,6 +178,7 @@ pub(crate) fn render_device_context_menu(
                         false,
                         !delete_disabled,
                     )
+                    .test_support()
                     .when(delete_disabled, |row| row.opacity(0.45))
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.device_menu_open = false;

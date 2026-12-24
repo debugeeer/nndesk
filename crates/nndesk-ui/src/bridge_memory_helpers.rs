@@ -13,7 +13,7 @@ use nndesk_application::ports::{
     transport::{DiscoveredLanPeer, RelayPolicy},
 };
 use nndesk_domain::{
-    Device, DeviceId, EndpointIdentity, QuickLaunchApp, TransferId, TransferState,
+    Device, DeviceId, DeviceInfoItem, EndpointIdentity, QuickLaunchApp, TransferId, TransferState,
 };
 
 use uuid::Uuid;
@@ -31,6 +31,7 @@ pub(crate) struct InMemoryBridgeState {
     pub(crate) temporary_pin: String,
     pub(crate) pin_counter: u32,
     pub(crate) devices: Vec<Device>,
+    pub(crate) more_devices: Vec<DeviceInfoItem>,
     pub(crate) lan_peers: Vec<DiscoveredLanPeer>,
     pub(crate) incoming_controllers: Vec<IncomingControllerSession>,
     pub(crate) transfers: Vec<TransferProgressItem>,
@@ -45,6 +46,10 @@ pub(crate) struct InMemoryBridgeState {
     pub(crate) ui_prefs: UiExtraPreferences,
     pub(crate) unattended_password_configured: bool,
     pub(crate) fail_next_settings_save: Option<String>,
+    pub(crate) fail_next_rename_device: Option<String>,
+    pub(crate) fail_next_remove_device: Option<String>,
+    pub(crate) fail_next_rebind_local_host: Option<String>,
+    pub(crate) rebind_local_host_calls: usize,
     pub(crate) permission_state: PlatformPermissionState,
     pub(crate) opened_permission_settings: Vec<String>,
     pub(crate) remote_installed_apps: Vec<InstalledAppDescriptor>,
@@ -75,6 +80,7 @@ impl InMemoryUiBridge {
                 temporary_pin: "847291".to_owned(),
                 pin_counter: 1,
                 devices,
+                more_devices: Vec::new(),
                 lan_peers,
                 incoming_controllers: Vec::new(),
                 transfers: Vec::new(),
@@ -89,6 +95,10 @@ impl InMemoryUiBridge {
                 ui_prefs: UiExtraPreferences::default(),
                 unattended_password_configured: false,
                 fail_next_settings_save: None,
+                fail_next_rename_device: None,
+                fail_next_remove_device: None,
+                fail_next_rebind_local_host: None,
+                rebind_local_host_calls: 0,
                 permission_state: PlatformPermissionState {
                     screen_capture: PermissionStatus::Granted,
                     input_injection: PermissionStatus::Granted,
@@ -236,6 +246,46 @@ impl InMemoryUiBridge {
         if let Ok(mut guard) = self.state.lock() {
             guard.fail_next_settings_save = message;
         }
+    }
+
+    /// 设置侧栏「更多」只读设备信息快照，供测试验证折叠分组与只读详情页。
+    pub fn set_more_devices(&self, items: Vec<DeviceInfoItem>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.more_devices = items;
+        }
+    }
+
+    /// 注入下一次设备重命名的服务端错误，验证失败时保留模态与用户输入。
+    pub fn inject_rename_device_error(&self, message: Option<String>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.fail_next_rename_device = message;
+        }
+    }
+
+    /// 注入下一次删除设备的服务端错误，验证失败时不会提前移除本地设备。
+    pub fn inject_remove_device_error(&self, message: Option<String>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.fail_next_remove_device = message;
+        }
+    }
+
+    /// 注入下一次重新绑定本机的服务端错误，验证账号页真实失败提示。
+    pub fn inject_rebind_local_host_error(&self, message: Option<String>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.fail_next_rebind_local_host = message;
+        }
+    }
+
+    /// 设置当前账号同步摘要，例如模拟本机已从账号解绑后的状态提示。
+    pub fn set_account_sync_summary(&self, summary: impl Into<String>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.account.sync_summary = summary.into();
+        }
+    }
+
+    /// 返回重新绑定本机的累计调用次数，供回归测试确认按钮真实触发桥接能力。
+    pub fn rebind_local_host_calls(&self) -> usize {
+        self.read_or_default(|g| g.rebind_local_host_calls)
     }
 
     /// 覆盖内存桥接返回的远端已安装应用列表，供测试验证快速启动应用挑选与空态提示。

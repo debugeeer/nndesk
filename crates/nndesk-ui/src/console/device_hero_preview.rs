@@ -7,7 +7,7 @@
 //! @author kongweiguang
 
 use gpui_kit::{
-    Anchor, AnyElement, Context, FontWeight, MouseButton, Role, anchored,
+    Anchor, AnyElement, Context, FontWeight, MouseButton, Role, TestSupportExt as _, anchored,
     assets::IconName,
     component::{
         Disableable as _, Icon, Sizable as _,
@@ -332,6 +332,7 @@ fn render_command_cta_cluster(
                 .child(
                     div()
                         .id("device-more-menu-trigger")
+                        .test_support()
                         .role(Role::Button)
                         .aria_label("更多设备操作")
                         .w(px(32.0))

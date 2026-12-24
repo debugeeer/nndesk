@@ -10,7 +10,7 @@ mod launch;
 use std::collections::HashMap;
 
 use gpui_kit::Context;
-use nndesk_domain::{Device, DeviceId};
+use nndesk_domain::{Device, DeviceId, DeviceInfoItem};
 
 pub use super::actions_settings::relay_policy_matches_url;
 use crate::console::{
@@ -20,6 +20,49 @@ use crate::console::{
     modals::ConsoleModal,
     settings_hw_codec,
 };
+
+/// 判断当前导航目标在最新设备与只读设备列表快照中是否仍然有效。
+///
+/// 账号切换、退出登录或设备解绑后可据此安全回退，避免停留在已消失的设备页上。
+pub fn console_nav_target_exists(
+    nav: &ConsoleNav,
+    devices: &[Device],
+    more_devices: &[DeviceInfoItem],
+) -> bool {
+    match nav {
+        ConsoleNav::Device(id) => devices.iter().any(|device| device.id == *id),
+        ConsoleNav::DeviceInfo(endpoint_id) => more_devices
+            .iter()
+            .any(|item| &item.endpoint_id == endpoint_id),
+        _ => true,
+    }
+}
+
+/// 解析退出设置/账号/被控页或目标失效时的安全回退页：优先保留仍有效的非设置页，
+/// 其次回退首台可操作设备，再退到「快速连接」。
+pub fn resolve_console_fallback_nav(
+    last_non_settings_nav: &ConsoleNav,
+    devices: &[Device],
+    more_devices: &[DeviceInfoItem],
+) -> ConsoleNav {
+    match last_non_settings_nav {
+        ConsoleNav::Device(id) if devices.iter().any(|device| device.id == *id) => {
+            ConsoleNav::Device(*id)
+        }
+        ConsoleNav::DeviceInfo(endpoint_id)
+            if more_devices
+                .iter()
+                .any(|item| &item.endpoint_id == endpoint_id) =>
+        {
+            ConsoleNav::DeviceInfo(endpoint_id.clone())
+        }
+        ConsoleNav::QuickAssist => ConsoleNav::QuickAssist,
+        _ => devices
+            .first()
+            .map(|device| ConsoleNav::Device(device.id))
+            .unwrap_or(ConsoleNav::QuickAssist),
+    }
+}
 
 /// 统一清理主控台切换导航时必须关闭的全部瞬态模态弹层、设备菜单与抽屉标志（纯函数，供测试锁死防残留契约）。
 pub fn clear_transient_overlays_for_nav<M>(
@@ -35,19 +78,13 @@ pub fn clear_transient_overlays_for_nav<M>(
 }
 
 impl MainConsoleView {
-    /// 解析退出「设置 / 账号 / 本机被控中」后的安全回退页面（设备已删除时自动回落首台设备或「快速连接」）。
+    /// 解析退出「设置 / 账号 / 本机被控中」后的安全回退页面（设备或只读条目失效时自动回落首台设备或「快速连接」）。
     pub(crate) fn resolve_fallback_nav(&self) -> ConsoleNav {
-        match self.last_non_settings_nav {
-            ConsoleNav::Device(id) if self.devices.iter().any(|d| d.id == id) => {
-                ConsoleNav::Device(id)
-            }
-            ConsoleNav::QuickAssist => self.last_non_settings_nav,
-            _ => self
-                .devices
-                .first()
-                .map(|device| ConsoleNav::Device(device.id))
-                .unwrap_or(ConsoleNav::QuickAssist),
-        }
+        resolve_console_fallback_nav(
+            &self.last_non_settings_nav,
+            &self.devices,
+            &self.more_devices,
+        )
     }
 
     /// 静默刷新设备、mDNS 发现、入站被控会话、权限状态、协助票据/PIN、设置修订号、账号、更新与文件/端口快照。
@@ -110,6 +147,11 @@ impl MainConsoleView {
         let next_devices = self.bridge.devices();
         if next_devices != self.devices {
             self.devices = next_devices;
+            ui_changed = true;
+        }
+        let next_more_devices = self.bridge.more_devices();
+        if next_more_devices != self.more_devices {
+            self.more_devices = next_more_devices;
             ui_changed = true;
         }
         let next_active_counts: HashMap<DeviceId, usize> = self
@@ -236,14 +278,19 @@ impl MainConsoleView {
                 self.driver_selects_dirty = true;
             }
         }
-        if let ConsoleNav::Device(id) = self.active_nav
-            && !self.devices.iter().any(|item| item.id == id)
-        {
-            self.active_nav = self
-                .devices
-                .first()
-                .map(|device| ConsoleNav::Device(device.id))
-                .unwrap_or(ConsoleNav::QuickAssist);
+        let active_device_missing = matches!(
+            &self.active_nav,
+            ConsoleNav::Device(id) if !self.devices.iter().any(|item| item.id == *id)
+        ) || matches!(
+            &self.active_nav,
+            ConsoleNav::DeviceInfo(endpoint_id)
+                if !self
+                    .more_devices
+                    .iter()
+                    .any(|item| &item.endpoint_id == endpoint_id)
+        );
+        if active_device_missing {
+            self.active_nav = self.resolve_fallback_nav();
             ui_changed = true;
         }
         if was_controllers_empty
@@ -253,13 +300,13 @@ impl MainConsoleView {
                 ConsoleNav::Settings | ConsoleNav::Account | ConsoleNav::BeingControlled
             )
         {
-            self.last_non_settings_nav = self.active_nav;
+            self.last_non_settings_nav = self.active_nav.clone();
         }
         let fallback = self.resolve_fallback_nav();
         let (next_nav, next_dismissed) = reconcile_controlled_nav_transition(
             was_controllers_empty,
             now_controllers_empty,
-            self.active_nav,
+            self.active_nav.clone(),
             self.active_modal.is_some(),
             self.controlled_view_dismissed,
             fallback,
@@ -289,17 +336,17 @@ impl MainConsoleView {
             ConsoleNav::Settings | ConsoleNav::Account | ConsoleNav::BeingControlled
         );
         if !is_transient {
-            self.last_non_settings_nav = nav;
+            self.last_non_settings_nav = nav.clone();
         } else if !matches!(
             self.active_nav,
             ConsoleNav::Settings | ConsoleNav::Account | ConsoleNav::BeingControlled
         ) {
-            self.last_non_settings_nav = self.active_nav;
+            self.last_non_settings_nav = self.active_nav.clone();
         }
         self.active_nav = nav;
-        if nav == ConsoleNav::QuickAssist {
+        if self.active_nav == ConsoleNav::QuickAssist {
             self.permission_state = self.bridge.platform_permission_state();
-        } else if nav == ConsoleNav::Settings {
+        } else if self.active_nav == ConsoleNav::Settings {
             if self.settings_tab == crate::console::settings_view::SettingsTab::Security {
                 self.sync_security_tab_snapshot();
             }
@@ -343,7 +390,7 @@ impl MainConsoleView {
         let fallback = self.resolve_fallback_nav();
         let target = controlled_view_open_target(
             !self.incoming_controllers.is_empty(),
-            self.active_nav,
+            self.active_nav.clone(),
             fallback,
         );
         self.controlled_view_dismissed = false;
@@ -445,8 +492,8 @@ impl MainConsoleView {
 
     /// 返回当前选中的设备引用；当未停留在单设备页时返回 `None`。
     pub(crate) fn selected_device(&self) -> Option<&Device> {
-        match self.active_nav {
-            ConsoleNav::Device(id) => self.devices.iter().find(|item| item.id == id),
+        match &self.active_nav {
+            ConsoleNav::Device(id) => self.devices.iter().find(|item| item.id == *id),
             _ => None,
         }
     }

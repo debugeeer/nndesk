@@ -170,6 +170,11 @@ fn recent_chip_actions_are_aligned_and_do_not_pass_through_to_connect(
         assert_eq!(window.find("assist-target-input").value(), Some(""));
         assert!(bridge.launched_sessions().is_empty());
         assert_eq!(bridge.recent_assist_targets(), vec![ticket.clone()]);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
         assert_eq!(bridge.devices().len(), 1);
         assert!(bridge.devices()[0].favorite);
 

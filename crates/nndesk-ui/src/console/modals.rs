@@ -5,9 +5,11 @@
 //!
 //! @author kongweiguang
 
+use std::sync::Arc;
+
 use gpui_kit::{
     AnyElement, Context, FocusHandle, Focusable as _, FontWeight, Hsla, Pixels, SharedString,
-    Window,
+    TestSupportExt as _, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, Sizable as _,
@@ -332,33 +334,64 @@ impl MainConsoleView {
         cx.notify();
     }
 
-    /// 校验并提交设备重命名请求，成功后经 `UiAppBridge` 持久化并刷新快照。
+    /// 校验并在后台提交设备重命名请求；仅服务端确认成功后才关闭弹层并提示，失败保留输入与内联错误。
     pub(crate) fn submit_rename_device(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
+        if self.rename_busy {
+            return;
+        }
         let next_name = self.rename_device_input.read(cx).value().trim().to_owned();
         if next_name.is_empty() {
             self.rename_error = Some("设备名称不能为空".to_owned());
             cx.notify();
             return;
         }
-        match self.bridge.rename_device(device_id, next_name) {
-            Ok(updated) => {
-                self.close_modal(cx);
-                self.refresh_snapshots(cx);
-                self.show_notice(
-                    NoticeKind::Success,
-                    format!("已重命名为「{}」", updated.name),
-                    cx,
+        self.rename_busy = true;
+        self.rename_error = None;
+        cx.notify();
+        let bridge = Arc::clone(&self.bridge);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { bridge.rename_device(device_id, next_name) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.rename_busy = false;
+                let same_modal = matches!(
+                    view.active_modal.as_ref(),
+                    Some(ConsoleModal::RenameDevice { device_id: id }) if *id == device_id
                 );
-            }
-            Err(err) => {
-                self.rename_error = Some(err);
-                cx.notify();
-            }
-        }
+                match result {
+                    Ok(updated) => {
+                        view.refresh_snapshots(cx);
+                        if same_modal {
+                            view.close_modal(cx);
+                        }
+                        view.show_notice(
+                            NoticeKind::Success,
+                            format!("已重命名为「{}」", updated.name),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        if same_modal {
+                            view.rename_error = Some(err);
+                            cx.notify();
+                        } else {
+                            view.show_notice(NoticeKind::Error, err, cx);
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// 关闭当前模态确认或输入弹层、清理临时错误文案并将键盘焦点交还控制台根节点。
+    /// 后台重命名/删除提交在途时保持模态开放，避免丢弃用户输入或丢失错误提示位置。
     pub(crate) fn close_modal(&mut self, cx: &mut Context<Self>) {
+        if self.rename_busy || self.delete_busy {
+            return;
+        }
         self.active_modal = None;
         self.rename_error = None;
         self.lan_connect_error = None;
@@ -376,6 +409,7 @@ pub(super) fn render_modal_header(
     icon_color: Hsla,
     title: &'static str,
     close_id: &'static str,
+    close_disabled: bool,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
     div()
@@ -401,6 +435,7 @@ pub(super) fn render_modal_header(
             Button::new(close_id)
                 .ghost()
                 .xsmall()
+                .disabled(close_disabled)
                 .icon(IconName::X)
                 .on_click(cx.listener(|view, _, window, cx| {
                     view.close_modal_and_clear_lan_credential(window, cx);
@@ -434,6 +469,7 @@ fn render_confirm_modal(
             icon_color,
             title,
             close_id,
+            confirm_disabled,
             cx,
         ))
         .child(
@@ -452,6 +488,7 @@ fn render_confirm_modal(
                 .child(
                     Button::new(cancel_id)
                         .small()
+                        .disabled(confirm_disabled)
                         .label("取消")
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.close_modal(cx);
@@ -481,6 +518,7 @@ pub fn render_console_modal(
         ConsoleModal::RenameDevice { device_id } => {
             let target_id = *device_id;
             let error_note = view.rename_error.clone();
+            let busy = view.rename_busy;
             popup_surface(theme, px(384.0))
                 .p(px(18.0))
                 .gap(px(12.0))
@@ -490,6 +528,7 @@ pub fn render_console_modal(
                     theme.accent,
                     "重命名设备",
                     "modal-rename-close",
+                    busy,
                     cx,
                 ))
                 .child(
@@ -498,10 +537,18 @@ pub fn render_console_modal(
                         .text_color(theme.muted)
                         .child("按回车保存修改，按 Esc 或点击右上角关闭按钮取消。"),
                 )
-                .child(Input::new(&view.rename_device_input))
+                .child(
+                    Input::new(&view.rename_device_input)
+                        .id("rename_device_input")
+                        .disabled(busy),
+                )
                 .when_some(error_note, |box_el, err| {
                     box_el.child(
                         div()
+                            .id("modal-rename-error")
+                            .test_support()
+                            .role(gpui_kit::Role::Alert)
+                            .aria_label(err.clone())
                             .text_size(theme.text_xs)
                             .text_color(theme.danger)
                             .child(err),
@@ -517,6 +564,7 @@ pub fn render_console_modal(
                         .child(
                             Button::new("modal-rename-cancel")
                                 .small()
+                                .disabled(busy)
                                 .label("取消")
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.close_modal(cx);
@@ -526,7 +574,8 @@ pub fn render_console_modal(
                             Button::new("modal-rename-save")
                                 .primary()
                                 .small()
-                                .label("保存")
+                                .disabled(busy)
+                                .label(if busy { "保存中…" } else { "保存" })
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     view.submit_rename_device(target_id, cx);
                                 })),
@@ -545,6 +594,7 @@ pub fn render_console_modal(
                     theme.accent,
                     "修改本机名称",
                     "modal-rename-local-close",
+                    false,
                     cx,
                 ))
                 .child(
@@ -593,6 +643,7 @@ pub fn render_console_modal(
         } => {
             let target_id = *device_id;
             let display_name = device_name.clone();
+            let delete_busy = view.delete_busy;
             render_confirm_modal(
                 theme,
                 px(384.0),
@@ -604,11 +655,18 @@ pub fn render_console_modal(
                 "modal-del-close",
                 "modal-del-cancel",
                 "modal-del-confirm",
-                "确认删除",
-                false,
+                if delete_busy {
+                    "删除中…"
+                } else {
+                    "确认删除"
+                },
+                delete_busy,
                 cx.listener(move |view, _, _, cx| {
-                    view.close_modal(cx);
+                    if view.delete_busy {
+                        return;
+                    }
                     if view.bridge.active_session_count(&target_id) > 0 {
+                        view.close_modal(cx);
                         view.show_notice(
                             NoticeKind::Info,
                             "该设备正在远控中，请先断开远控后再删除",
@@ -616,17 +674,44 @@ pub fn render_console_modal(
                         );
                         return;
                     }
-                    match view.bridge.remove_device(target_id) {
-                        Ok(()) => {
-                            view.refresh_snapshots(cx);
-                            view.show_notice(
-                                NoticeKind::Info,
-                                format!("已删除设备「{display_name}」"),
-                                cx,
+                    view.delete_busy = true;
+                    cx.notify();
+                    let bridge = Arc::clone(&view.bridge);
+                    let notice_name = display_name.clone();
+                    cx.spawn(async move |this, cx| {
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move { bridge.remove_device(target_id) })
+                            .await;
+                        let _ = this.update(cx, |view, cx| {
+                            view.delete_busy = false;
+                            let same_modal = matches!(
+                                view.active_modal.as_ref(),
+                                Some(ConsoleModal::ConfirmDeleteDevice { device_id, .. })
+                                    if *device_id == target_id
                             );
-                        }
-                        Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-                    }
+                            match result {
+                                Ok(()) => {
+                                    if same_modal {
+                                        view.close_modal(cx);
+                                    }
+                                    view.refresh_snapshots(cx);
+                                    view.show_notice(
+                                        NoticeKind::Info,
+                                        format!("已删除设备「{notice_name}」"),
+                                        cx,
+                                    );
+                                }
+                                Err(err) => {
+                                    if same_modal {
+                                        cx.notify();
+                                    }
+                                    view.show_notice(NoticeKind::Error, err, cx);
+                                }
+                            }
+                        });
+                    })
+                    .detach();
                 }),
                 cx,
             )

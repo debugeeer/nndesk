@@ -330,6 +330,7 @@ fn render_signed_in_card(
     let syncing = view.account_busy == AccountBusyState::Syncing;
     let signing_out = view.account_busy == AccountBusyState::SigningOut;
     let relay_busy = view.relay_switch_busy;
+    let local_host_unbound = account.sync_summary.contains("本机已解绑");
     let username = account
         .username
         .clone()
@@ -463,46 +464,104 @@ fn render_signed_in_card(
                         .child(sync_line),
                 )
                 .child(
-                    Button::new("account-sync-now")
-                        .primary()
-                        .small()
-                        .disabled(busy)
-                        .icon(IconName::RefreshCw)
-                        .label(if syncing {
-                            "同步中…"
-                        } else {
-                            "立即同步设备"
-                        })
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            if view.account_busy.is_busy() {
-                                return;
-                            }
-                            view.account_busy = AccountBusyState::Syncing;
-                            cx.notify();
-                            let bridge = Arc::clone(&view.bridge);
-                            cx.spawn(async move |this, cx| {
-                                let res = cx
-                                    .background_executor()
-                                    .spawn(async move { bridge.sync_account_devices() })
-                                    .await;
-                                let _ = this.update(cx, |view, cx| {
-                                    view.account_busy = AccountBusyState::Idle;
-                                    match res {
-                                        Ok(count) => {
-                                            view.account_snapshot = view.bridge.account_snapshot();
-                                            view.refresh_snapshots(cx);
-                                            view.show_notice(
-                                                NoticeKind::Success,
-                                                format!("设备簿同步完成，共 {count} 台设备"),
-                                                cx,
-                                            );
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .when(local_host_unbound, |row| {
+                            let rebind_busy = view.rebind_busy;
+                            row.child(
+                                Button::new("account-rebind-local-host")
+                                    .outline()
+                                    .small()
+                                    .disabled(busy || rebind_busy)
+                                    .label(if rebind_busy {
+                                        "绑定中…"
+                                    } else {
+                                        "重新绑定本机"
+                                    })
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        if view.rebind_busy || view.account_busy.is_busy() {
+                                            return;
                                         }
-                                        Err(err) => view.show_notice(NoticeKind::Error, err, cx),
+                                        view.rebind_busy = true;
+                                        cx.notify();
+                                        let bridge = Arc::clone(&view.bridge);
+                                        cx.spawn(async move |this, cx| {
+                                            let res = cx
+                                                .background_executor()
+                                                .spawn(async move { bridge.rebind_local_host() })
+                                                .await;
+                                            let _ = this.update(cx, |view, cx| {
+                                                view.rebind_busy = false;
+                                                match res {
+                                                    Ok(()) => {
+                                                        view.account_snapshot =
+                                                            view.bridge.account_snapshot();
+                                                        view.refresh_snapshots(cx);
+                                                        view.show_notice(
+                                                            NoticeKind::Success,
+                                                            "已重新绑定本机到当前账号",
+                                                            cx,
+                                                        );
+                                                    }
+                                                    Err(err) => {
+                                                        view.show_notice(NoticeKind::Error, err, cx)
+                                                    }
+                                                }
+                                            });
+                                        })
+                                        .detach();
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new("account-sync-now")
+                                .primary()
+                                .small()
+                                .disabled(busy)
+                                .icon(IconName::RefreshCw)
+                                .label(if syncing {
+                                    "同步中…"
+                                } else {
+                                    "立即同步设备"
+                                })
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    if view.account_busy.is_busy() {
+                                        return;
                                     }
-                                });
-                            })
-                            .detach();
-                        })),
+                                    view.account_busy = AccountBusyState::Syncing;
+                                    cx.notify();
+                                    let bridge = Arc::clone(&view.bridge);
+                                    cx.spawn(async move |this, cx| {
+                                        let res = cx
+                                            .background_executor()
+                                            .spawn(async move { bridge.sync_account_devices() })
+                                            .await;
+                                        let _ = this.update(cx, |view, cx| {
+                                            view.account_busy = AccountBusyState::Idle;
+                                            match res {
+                                                Ok(count) => {
+                                                    view.account_snapshot =
+                                                        view.bridge.account_snapshot();
+                                                    view.refresh_snapshots(cx);
+                                                    view.show_notice(
+                                                        NoticeKind::Success,
+                                                        format!(
+                                                            "设备簿同步完成，共 {count} 台设备"
+                                                        ),
+                                                        cx,
+                                                    );
+                                                }
+                                                Err(err) => {
+                                                    view.show_notice(NoticeKind::Error, err, cx)
+                                                }
+                                            }
+                                        });
+                                    })
+                                    .detach();
+                                })),
+                        ),
                 ),
         )
         .when_some(advertised_relay, |card, relay_url| {

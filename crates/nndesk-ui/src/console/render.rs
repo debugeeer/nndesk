@@ -11,8 +11,8 @@ use gpui_kit::{
 use crate::{
     console::{
         ConsoleNav, MainConsoleView, NoticeKind, account_view, controlled_view, device_detail,
-        file_drawer, modals, quick_assist, settings_drivers_actions, settings_view, sidebar,
-        titlebar, update_panel,
+        device_info_view, file_drawer, modals, quick_assist, settings_drivers_actions,
+        settings_view, sidebar, titlebar, update_panel,
     },
     theme::ThemeTokens,
 };
@@ -67,8 +67,11 @@ impl Render for MainConsoleView {
             settings_drivers_actions::trigger_silent_refresh_peripheral_drivers(self, window, cx);
         }
         let theme = ThemeTokens::current(window, cx);
-        let main_pane = match self.active_nav {
-            ConsoleNav::Device(id) => device_detail::render_device_detail(self, id, theme, cx),
+        let main_pane = match &self.active_nav {
+            ConsoleNav::Device(id) => device_detail::render_device_detail(self, *id, theme, cx),
+            ConsoleNav::DeviceInfo(endpoint_id) => {
+                device_info_view::render(self, endpoint_id, theme, cx)
+            }
             ConsoleNav::BeingControlled => controlled_view::render(self, theme, cx),
             ConsoleNav::QuickAssist => quick_assist::render(self, theme, cx),
             ConsoleNav::Account => account_view::render(self, theme, cx),

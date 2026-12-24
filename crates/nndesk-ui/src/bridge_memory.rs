@@ -11,8 +11,8 @@ use nndesk_application::{
     ports::{storage::AppSettings, system::PlatformPermissionState, transport::DiscoveredLanPeer},
 };
 use nndesk_domain::{
-    Device, DeviceId, EndpointIdentity, QuickAppLaunchMode, QuickLaunchApp, QuickLaunchPreset,
-    RegistrationError, SessionId, TransferDirection, TransferId, TransferState,
+    Device, DeviceId, DeviceInfoItem, EndpointIdentity, QuickAppLaunchMode, QuickLaunchApp,
+    QuickLaunchPreset, RegistrationError, SessionId, TransferDirection, TransferId, TransferState,
 };
 use uuid::Uuid;
 
@@ -76,6 +76,26 @@ impl UiAppBridge for InMemoryUiBridge {
         self.read_or_default(|g| g.devices.clone())
     }
 
+    fn more_devices(&self) -> Vec<DeviceInfoItem> {
+        self.read_or_default(|g| g.more_devices.clone())
+    }
+
+    fn rebind_local_host(&self) -> Result<(), String> {
+        self.with_mut(|guard| {
+            guard.rebind_local_host_calls = guard.rebind_local_host_calls.saturating_add(1);
+            if let Some(err) = guard.fail_next_rebind_local_host.take() {
+                return Err(err);
+            }
+            if !guard.account.signed_in {
+                return Err("请先登录自建服务器账号后再重新绑定本机".to_string());
+            }
+            if guard.account.sync_summary.contains("本机已解绑") {
+                guard.account.sync_summary = "本机已重新绑定".to_string();
+            }
+            Ok(())
+        })
+    }
+
     fn discovered_lan_peers(&self) -> Vec<DiscoveredLanPeer> {
         self.read_or_default(|g| g.lan_peers.clone())
     }
@@ -129,7 +149,12 @@ impl UiAppBridge for InMemoryUiBridge {
     }
 
     fn rename_device(&self, device_id: DeviceId, new_name: String) -> Result<Device, String> {
-        self.with_mut(|guard| ext::rename_device(guard, device_id, new_name))
+        self.with_mut(|guard| {
+            if let Some(err) = guard.fail_next_rename_device.take() {
+                return Err(err);
+            }
+            ext::rename_device(guard, device_id, new_name)
+        })
     }
 
     fn toggle_favorite(&self, device_id: DeviceId) -> Result<Device, String> {
@@ -142,11 +167,14 @@ impl UiAppBridge for InMemoryUiBridge {
 
     fn remove_device(&self, device_id: DeviceId) -> Result<(), String> {
         self.with_mut(|guard| {
+            if let Some(err) = guard.fail_next_remove_device.take() {
+                return Err(err);
+            }
             let before = guard.devices.len();
             guard.devices.retain(|item| item.id != device_id);
             (guard.devices.len() != before)
                 .then_some(())
-                .ok_or_else(|| "未找到目标设备".to_owned())
+                .ok_or_else(|| "未找到目标设备".to_string())
         })
     }
 

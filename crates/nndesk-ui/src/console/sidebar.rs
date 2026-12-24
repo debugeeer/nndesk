@@ -1,7 +1,8 @@
 //! 主控制台 `228px` 极简左侧导航栏（Apple HIG 原生工作台美学，彻底零冗余）：
 //! - 顶部条件挂载「本机被控中」状态提示卡（本机被远控且当前未停留在被控详情页时展示）；
 //! - 顶层唯一功能导航：`快速连接`（票据/口令连接、本机协助凭证与局域网 mDNS 发现）；
-//! - 主体可滚动区：`我的设备` 直接展示全部远端主机（带在线计数、几何 OS 图标与活跃会话角标），
+//! - 主体可滚动区：`我的设备` 直接展示全部远端主机（带在线计数、几何 OS 图标与活跃会话角标）；
+//!   下方按需渲染默认收起的「更多」只读设备分组（本机与未配对主控端），仅进入只读信息页。
 //!   不再设置冗余的「全部设备」中转页，亦不在底栏堆砌内部 P2P 节点状态噪音。
 //!
 //! 遵循 GPUI Kit 设计规范：导航选中态采用柔和背景填充 + 字重区分，不加单侧竖条。
@@ -9,26 +10,34 @@
 //! @author kongweiguang
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight, SharedString,
+    AnyElement, Context, FontWeight, SharedString, TestSupportExt as _,
     assets::IconName,
     component::{Icon, Sizable as _},
     div,
     prelude::*,
     px,
 };
-use nndesk_domain::{Device, DeviceStatus};
+use nndesk_domain::{Device, DeviceInfoItem, DeviceStatus};
 
 use crate::{
-    console::{ConsoleNav, MainConsoleView, controlled_view::count_unique_controller_devices},
+    console::{
+        ConsoleNav, MainConsoleView, controlled_view::count_unique_controller_devices,
+        device_info_view::platform_badge,
+    },
     theme::{
         ThemeTokens,
-        ui_surface::{os_badge, status_dot},
+        ui_surface::{os_badge, soft_tag, status_dot},
     },
 };
 
 /// 左侧栏顶层主导航固定标签顺序（极简直达：仅保留「快速连接」，不含冗余列表、收藏与设置），
 /// 供外置测试核验导航信息架构。
 pub const SIDEBAR_PRIMARY_NAV_LABELS: [&str; 1] = ["快速连接"];
+
+/// 返回侧栏「更多」条目的唯一导航目标：始终进入只读设备信息页，绝不映射到可操作设备页。
+pub fn more_device_nav_target(item: &DeviceInfoItem) -> ConsoleNav {
+    ConsoleNav::DeviceInfo(item.endpoint_id.clone())
+}
 
 /// 渲染 `228px` 极简左侧导航栏。
 pub fn render(
@@ -112,6 +121,34 @@ pub fn render(
         }
     }
 
+    let more_section = if view.more_devices.is_empty() {
+        None
+    } else {
+        let expanded = view.more_devices_expanded;
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .mt(px(10.0))
+            .child(section_group_header(
+                "sidebar-group-more",
+                "更多",
+                Some(SharedString::from(view.more_devices.len().to_string())),
+                expanded,
+                theme,
+                cx.listener(|view, _, _, cx| {
+                    view.more_devices_expanded = !view.more_devices_expanded;
+                    cx.notify();
+                }),
+            ));
+        if expanded {
+            for item in &view.more_devices {
+                let selected = view.active_nav == more_device_nav_target(item);
+                section = section.child(more_device_nav_item(item, selected, theme, cx));
+            }
+        }
+        Some(section)
+    };
+
     div()
         .id("console-sidebar")
         .w(theme.metrics.sidebar_width)
@@ -134,7 +171,8 @@ pub fn render(
                     scroll.child(render_controlled_message_card(controlled_count, theme, cx))
                 })
                 .child(primary_nav)
-                .child(device_section),
+                .child(device_section)
+                .when_some(more_section, |scroll, more| scroll.child(more)),
         )
         .into_any_element()
 }
@@ -200,6 +238,7 @@ fn section_group_header(
 ) -> AnyElement {
     div()
         .id(id)
+        .test_support()
         .px(px(10.0))
         .pt(px(2.0))
         .pb(px(6.0))
@@ -237,6 +276,65 @@ fn section_group_header(
                     .size(px(12.0)),
                 ),
         )
+        .into_any_element()
+}
+
+/// 渲染「更多」只读设备导航项：三态状态点、平台徽标、设备名与本机轻标签；
+/// 选中态复用柔和填充与字重区分，不加单侧竖条，也不提供远控入口。
+fn more_device_nav_item(
+    item: &DeviceInfoItem,
+    selected: bool,
+    theme: ThemeTokens,
+    cx: &mut Context<MainConsoleView>,
+) -> AnyElement {
+    let target_on_click = more_device_nav_target(item);
+    let item_id = SharedString::from(format!("sidebar-more-device-{}", item.endpoint_id.as_str()));
+    let state_dot = match item.online {
+        Some(true) => status_dot(theme, true),
+        Some(false) => status_dot(theme, false),
+        None => div()
+            .w(px(7.0))
+            .h(px(7.0))
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(theme.subtle),
+    };
+    let name = if item.name.trim().is_empty() {
+        item.endpoint_id.short_label()
+    } else {
+        item.name.clone()
+    };
+
+    div()
+        .id(item_id)
+        .test_support()
+        .h(theme.metrics.nav_item_height)
+        .mb(px(2.0))
+        .px(px(10.0))
+        .rounded(theme.radius_ctrl)
+        .flex()
+        .items_center()
+        .gap(px(9.0))
+        .cursor_pointer()
+        .text_size(theme.text_sm)
+        .text_color(if item.online == Some(false) {
+            theme.subtle
+        } else {
+            theme.foreground
+        })
+        .when(selected, |row| {
+            row.bg(theme.selected).font_weight(FontWeight::SEMIBOLD)
+        })
+        .when(!selected, |row| {
+            row.hover(move |style| style.bg(theme.hover))
+        })
+        .on_click(cx.listener(move |view, _, _, cx| {
+            view.select_nav(target_on_click.clone(), cx);
+        }))
+        .child(state_dot)
+        .child(platform_badge(theme, &item.platform, item.online))
+        .child(div().flex_1().min_w_0().truncate().child(name))
+        .when(item.is_local, |row| row.child(soft_tag(theme, "本机")))
         .into_any_element()
 }
 

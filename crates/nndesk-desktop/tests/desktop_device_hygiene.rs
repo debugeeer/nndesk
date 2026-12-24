@@ -2,12 +2,7 @@
 //!
 //! @author kongweiguang
 
-use std::{
-    collections::HashSet,
-    net::IpAddr,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashSet, net::IpAddr, sync::Arc, time::Duration};
 
 use chrono::Utc;
 use nndesk_application::{
@@ -268,9 +263,13 @@ async fn ghost_old_key_self_device_zero_false_positive_and_sqlite_purge() {
         .find(|ip| !is_global_unicast_ip(**ip))
         .or_else(|| runtime_ips.iter().next())
     {
-        let mut sqlite_ghost =
-            Device::new("MY-DEV-RIG", ghost_ep.clone(), current_device_os(), Utc::now())
-                .expect("sqlite ghost");
+        let mut sqlite_ghost = Device::new(
+            "MY-DEV-RIG",
+            ghost_ep.clone(),
+            current_device_os(),
+            Utc::now(),
+        )
+        .expect("sqlite ghost");
         sqlite_ghost.lan_addresses = vec![std::net::SocketAddr::new(host_ip, 55111).to_string()];
         let ghost_id = sqlite_ghost.id;
         rt.device_repo
