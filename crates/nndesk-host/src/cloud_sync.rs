@@ -571,25 +571,26 @@ impl HostCloudSyncManager {
         expected_generation: Option<u64>,
     ) -> Result<(usize, u64), String> {
         let _guard = self.sync_lock.lock().await;
-        if let Some((server_url, user_id)) = expected_target {
-            self.ensure_rebind_target(server_url, user_id)?;
-        }
-        if let Some(expected_gen) = expected_generation
-            && self.session_generation.load(Ordering::SeqCst) != expected_gen
-        {
-            return Err("账号会话已切换，操作已取消".to_string());
-        }
         let (expected_gen, sess, local_unbound) = {
+            // 目标校验、代次复核与会话快照必须在同一把状态锁内完成，避免校验通过后session被切换。
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let sess = guard
-                .session
-                .clone()
-                .ok_or_else(|| "服务未配置云端会话".to_owned())?;
-            (
-                self.session_generation.load(Ordering::SeqCst),
-                sess,
-                guard.local_host_unbound,
-            )
+            let Some(session) = guard.session.as_ref() else {
+                return Err(if expected_target.is_some() {
+                    "系统服务当前未登录自建服务器账号，无法重新绑定本机".to_string()
+                } else {
+                    "服务未配置云端会话".to_string()
+                });
+            };
+            if let Some((server_url, user_id)) = expected_target {
+                Self::validate_rebind_target_for_session(session, server_url, user_id)?;
+            }
+            let expected_gen = self.session_generation.load(Ordering::SeqCst);
+            if let Some(expected) = expected_generation
+                && expected_gen != expected
+            {
+                return Err("账号会话已切换，操作已取消".to_string());
+            }
+            (expected_gen, session.clone(), guard.local_host_unbound)
         };
 
         let local_id = self.endpoint.local_endpoint_id();
@@ -969,16 +970,12 @@ impl HostCloudSyncManager {
         }
     }
 
-    /// 校验当前活跃会话是否与显式重绑定目标一致；仅在服务器地址（忽略尾部斜杠）及双方均已知用户 ID 匹配时放行。
-    pub fn ensure_rebind_target(
-        &self,
+    /// 在已持有状态锁时校验会话与显式重绑定目标是否一致。
+    fn validate_rebind_target_for_session(
+        session: &StoredHostAccountSession,
         server_url: &str,
         user_id: Option<&str>,
     ) -> Result<(), String> {
-        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(session) = guard.session.as_ref() else {
-            return Err("系统服务当前未登录自建服务器账号，无法重新绑定本机".to_owned());
-        };
         let normalize = |url: &str| url.trim().trim_end_matches('/').to_ascii_lowercase();
         if normalize(&session.server_url) != normalize(server_url) {
             return Err("重新绑定目标服务器与当前登录服务器不一致".to_owned());
@@ -995,6 +992,19 @@ impl HostCloudSyncManager {
             return Err("重新绑定目标账号与当前登录账号不一致".to_owned());
         }
         Ok(())
+    }
+
+    /// 校验当前活跃会话是否与显式重绑定目标一致；仅在服务器地址（忽略尾部斜杠）及双方均已知用户 ID 匹配时放行。
+    pub fn ensure_rebind_target(
+        &self,
+        server_url: &str,
+        user_id: Option<&str>,
+    ) -> Result<(), String> {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(session) = guard.session.as_ref() else {
+            return Err("系统服务当前未登录自建服务器账号，无法重新绑定本机".to_owned());
+        };
+        Self::validate_rebind_target_for_session(session, server_url, user_id)
     }
 
     /// 串行汇总基础访问策略与同账号免密端点并发布到 `HostSessionOrchestrator`。

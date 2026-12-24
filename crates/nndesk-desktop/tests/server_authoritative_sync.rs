@@ -2407,6 +2407,79 @@ fn login_register_new_name_not_applied_when_reconcile_fails() {
     task.abort();
 }
 
+#[test]
+fn newer_post_register_list_host_name_wins_over_register_response() {
+    let rt_handle = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (url, server, task) = rt_handle.block_on(spawn_sync_mock());
+    let dir = TempDir::new().expect("dir");
+    let layout = DataDirLayout::from_root(dir.path()).expect("layout");
+    let desktop = rt_handle
+        .block_on(DesktopRuntime::start(
+            rt_handle.handle().clone(),
+            layout,
+            true,
+        ))
+        .expect("desktop");
+    let bridge = desktop.ui_bridge();
+    let initial = bridge.settings();
+    let mut draft = initial.clone();
+    draft.device_name = "Local-Before-List".to_string();
+    bridge
+        .save_settings(draft, initial.revision)
+        .expect("save local name");
+    let local_ep = desktop.endpoint.local_endpoint_id();
+    {
+        let mut guard = server.lock().unwrap_or_else(|p| p.into_inner());
+        guard.devices_override = Some(vec![json!({
+            "endpoint_id": local_ep.as_str(),
+            "name": "Newer-List-Name",
+            "os": "windows",
+            "role": "host",
+            "favorite": false,
+            "wol_mac": null,
+            "wol_broadcast": null,
+            "wol_port": null,
+            "relay_url": null,
+            "direct_addrs": [],
+            "last_seen_at": "2026-12-05T00:00:00Z",
+            "online": true
+        })]);
+        guard.register_name_override = Some("Older-Register-Name".to_string());
+    }
+
+    bridge
+        .login_account(&url, "alice", "pass-123")
+        .expect("login with newer list name");
+    assert!(desktop.account_sync.snapshot().signed_in);
+    assert_eq!(bridge.settings().device_name, "Newer-List-Name");
+    assert_eq!(desktop.cached_settings().device_name, "Newer-List-Name");
+    let disk = rt_handle
+        .block_on(desktop.settings_store.load())
+        .expect("load disk settings");
+    assert_eq!(disk.device_name, "Newer-List-Name");
+    {
+        let guard = server.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(guard.register_requests.len(), 1);
+        assert_eq!(guard.register_requests[0]["rebind"], json!(true));
+        assert_eq!(
+            guard
+                .devices
+                .get(local_ep.as_str())
+                .expect("registered host")["name"],
+            json!("Older-Register-Name"),
+            "注册响应仍应保留旧名称，以验证清单更新名称未被回退"
+        );
+    }
+
+    rt_handle
+        .block_on(desktop.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(3))))
+        .expect("shutdown");
+    task.abort();
+}
+
 #[cfg(windows)]
 #[test]
 fn delegated_rebind_rejects_when_session_generation_changes_during_ipc() {

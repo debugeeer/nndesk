@@ -21,8 +21,8 @@ use super::{
 };
 use crate::{
     server_client::{
-        HeartbeatDeviceRequest, RegisterDeviceRequest, ServerHealthResponse, device_os_to_api,
-        is_controller_device_view,
+        HeartbeatDeviceRequest, RegisterDeviceRequest, ServerDeviceView, ServerDevicesListResponse,
+        ServerHealthResponse, device_os_to_api, is_controller_device_view,
     },
     shared_peer::{current_device_os, resolve_effective_device_name},
 };
@@ -107,26 +107,33 @@ impl AccountSyncManager {
 
         // P1-A：初始登录与显式重新绑定必须先探测设备列表可读且令牌有效，再执行可能清除服务端解绑墓碑
         // 的 `rebind` 注册；列表失败时立即返回，绝不先清墓碑或改写本地 `settings.toml`。
-        if force_rebind {
-            if let Err(err) = self
+        let pre_rebind_resp = if force_rebind {
+            let resp = match self
                 .api
                 .list_devices_full(&sess.server_url, &sess.token)
                 .await
             {
-                if err.contains("unauthorized") {
-                    drop(_sync_guard);
-                    let _ = self.clear_local_session_if_generation(expected_gen).await;
+                Ok(resp) => resp,
+                Err(err) => {
+                    if err.contains("unauthorized") {
+                        drop(_sync_guard);
+                        let _ = self.clear_local_session_if_generation(expected_gen).await;
+                    }
+                    return Err(err);
                 }
-                return Err(err);
-            }
+            };
             if self.session_generation.load(Ordering::SeqCst) != expected_gen {
                 debug!("账号设备探测响应到达时登录会话已切换，已丢弃旧代次结果");
                 return Ok(0);
             }
-        }
+            Some(resp)
+        } else {
+            None
+        };
 
         let delegated = self.service_host.is_some();
         let mut deferred_host_name: Option<(EndpointIdentity, String)> = None;
+        let mut registered_view: Option<ServerDeviceView> = None;
         let local_id = self.endpoint.local_endpoint_id();
         let local_addr = self.endpoint.local_peer_address().ok();
         let direct_addrs = local_addr
@@ -187,8 +194,9 @@ impl AccountSyncManager {
                         self.set_local_host_unbound_if_generation(expected_gen, false);
                     }
                     if !delegated && let Ok(endpoint) = EndpointIdentity::parse(&view.endpoint_id) {
-                        deferred_host_name = Some((endpoint, view.name));
+                        deferred_host_name = Some((endpoint, view.name.clone()));
                     }
+                    registered_view = Some(view);
                 }
                 Err(err) if is_device_unbound_error(&err) => {
                     self.set_local_host_unbound_if_generation(expected_gen, true);
@@ -206,10 +214,31 @@ impl AccountSyncManager {
             }
         }
 
-        let cloud_resp = self
+        let cloud_resp = match self
             .api
             .list_devices_full(&sess.server_url, &sess.token)
-            .await?;
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                if err.contains("unauthorized") {
+                    drop(_sync_guard);
+                    let _ = self.clear_local_session_if_generation(expected_gen).await;
+                    return Err(err);
+                }
+                if force_rebind && let Some(mut fallback) = pre_rebind_resp {
+                    if let Some(view) = registered_view {
+                        upsert_registered_device_view(&mut fallback, view);
+                    }
+                    warn!(
+                        "注册后设备列表拉取暂时失败，使用注册前已校验清单与本次注册结果继续对账：{err}"
+                    );
+                    fallback
+                } else {
+                    return Err(err);
+                }
+            }
+        };
         if !self.merge_cloud_devices(expected_gen, &cloud_resp).await? {
             debug!("账号设备清单响应属于已过期会话代次，已丢弃");
             return Ok(0);
@@ -221,9 +250,16 @@ impl AccountSyncManager {
                 debug!("账号设备清单对账前会话已切换，已丢弃旧代次本机回拉名称");
                 return Ok(0);
             }
-            let _ = self
-                .apply_server_pulled_host_name(&endpoint, &name, expected_gen)
-                .await;
+            let list_has_authoritative_name = cloud_resp.devices.iter().any(|device| {
+                EndpointIdentity::parse(&device.endpoint_id).ok().as_ref() == Some(&endpoint)
+                    && !device.name.trim().is_empty()
+                    && !nndesk_application::is_placeholder_device_name(&device.name)
+            });
+            if !list_has_authoritative_name {
+                let _ = self
+                    .apply_server_pulled_host_name(&endpoint, &name, expected_gen)
+                    .await;
+            }
         }
         self.apply_effective_access_policy()?;
         Ok(cloud_resp
@@ -811,6 +847,30 @@ impl AccountSyncManager {
             }
             RelayPolicy::Disabled | RelayPolicy::Custom(_) => {}
         }
+    }
+}
+
+/// 将本次注册响应合并进已探测清单：同端点记录以注册响应更新，缺失则追加；
+/// 主控端同时补入控制端白名单，避免注册后清单临时不可用时丢失刚注册节点。
+fn upsert_registered_device_view(response: &mut ServerDevicesListResponse, view: ServerDeviceView) {
+    let endpoint_id = view.endpoint_id.clone();
+    let is_controller = is_controller_device_view(&view);
+    if let Some(existing) = response
+        .devices
+        .iter_mut()
+        .find(|item| item.endpoint_id == endpoint_id)
+    {
+        *existing = view;
+    } else {
+        response.devices.push(view);
+    }
+    if is_controller
+        && !response
+            .controller_endpoint_ids
+            .iter()
+            .any(|id| id == &endpoint_id)
+    {
+        response.controller_endpoint_ids.push(endpoint_id);
     }
 }
 
