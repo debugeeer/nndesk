@@ -762,7 +762,11 @@ async fn headless_host_hardware_codec_overlap_with_update_profile_recomputes_hev
             entered_hw_ctor.notify_one();
             let (lock, cvar) = &*release_hw_ctor;
             let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-            let _ = cvar.wait_timeout_while(guard, Duration::from_secs(5), |done| !*done);
+            let res = cvar.wait_timeout_while(guard, Duration::from_secs(5), |done| !*done);
+            assert!(
+                !res.unwrap_or_else(|p| p.into_inner()).1.timed_out(),
+                "等待测试放行无头硬件重建屏障超时"
+            );
         }
         match (candidate.codec, candidate.backend) {
             (VideoCodecKind::Hevc, EncoderBackendChoice::Hardware) => Ok((
@@ -841,6 +845,16 @@ async fn headless_host_hardware_codec_overlap_with_update_profile_recomputes_hev
         max_fps: 60,
         ..CodecCapabilities::default()
     };
+    // `HeadlessHostRuntime::start` 已同步完成初始隔离探测；显式覆写能力集消除宿主机无 HEVC 硬编时的测试依赖。
+    host.orchestrator()
+        .update_host_capabilities(h264_hevc_caps.clone());
+    assert!(
+        host.orchestrator()
+            .host_capabilities()
+            .supported_codecs
+            .contains(&VideoCodecKind::Hevc),
+        "覆写后无头宿主能力集必须声明支持 HEVC"
+    );
     let mut initial_profile = StreamProfile::balanced();
     initial_profile.preferred_codec = VideoCodecKind::H264;
     viewer_orch

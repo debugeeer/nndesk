@@ -1381,7 +1381,11 @@ async fn hardware_codec_toggle_overlap_with_update_profile_recomputes_negotiatio
             entered_hw_ctor.notify_one();
             let (lock, cvar) = &*release_hw_ctor;
             let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-            let _ = cvar.wait_timeout_while(guard, Duration::from_secs(5), |done| !*done);
+            let res = cvar.wait_timeout_while(guard, Duration::from_secs(5), |done| !*done);
+            assert!(
+                !res.unwrap_or_else(|p| p.into_inner()).1.timed_out(),
+                "等待测试放行硬件重建屏障超时"
+            );
         }
         if candidate.backend == EncoderBackendChoice::OpenH264Software
             && block_sw_ctor.swap(false, Ordering::SeqCst)
@@ -1389,7 +1393,11 @@ async fn hardware_codec_toggle_overlap_with_update_profile_recomputes_negotiatio
             entered_sw_ctor.notify_one();
             let (lock, cvar) = &*release_sw_ctor;
             let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-            let _ = cvar.wait_timeout_while(guard, Duration::from_secs(5), |done| !*done);
+            let res = cvar.wait_timeout_while(guard, Duration::from_secs(5), |done| !*done);
+            assert!(
+                !res.unwrap_or_else(|p| p.into_inner()).1.timed_out(),
+                "等待测试放行软件重建屏障超时"
+            );
         }
         match (candidate.codec, candidate.backend) {
             (VideoCodecKind::Hevc, EncoderBackendChoice::Hardware) => Ok((
@@ -1588,6 +1596,104 @@ async fn hardware_codec_toggle_overlap_with_update_profile_recomputes_negotiatio
     assert_eq!(final_rec.negotiated.chroma, ChromaSubsampling::Yuv420);
     assert_eq!(final_rec.negotiated.color_depth, ColorDepth::Bit8);
     h.wait_for_host_hw_encode(false).await;
+
+    // 3. 同格式开启交叠：当前已是 HEVC Profile + H.264 软编（`effective_fallback.codec == H264`），
+    // 阻塞 `SetHardwareCodec(true)` 期间并发发送仅改码率的 HEVC UpdateProfile（`format_changed == false`），
+    // 验证重算会同步 `last_committed_effective_fallback` 而不会被切换前的旧 H.264 约束钳回（R4-01）。
+    assert!(
+        matches!(
+            h.host_orch.session_effective_fallback(sid),
+            Some(Some(ref c)) if c.codec == VideoCodecKind::H264
+        ),
+        "第三轮前置条件必须持有旧 H.264 effective_fallback"
+    );
+    let hevc_hw_before_round3 = recorded
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .filter(|entry| **entry == (VideoCodecKind::Hevc, EncoderBackendChoice::Hardware))
+        .count();
+    *release_hw.0.lock().unwrap_or_else(|p| p.into_inner()) = false;
+    block_next_hw.store(true, Ordering::SeqCst);
+    h.bridge
+        .set_hardware_codec(true)
+        .expect("send blocked round-3 SetHardwareCodec(true)");
+    tokio::time::timeout(Duration::from_secs(5), entered_hw.notified())
+        .await
+        .expect("等待第三轮 SetHardwareCodec(true) 进入工厂阻塞点超时");
+    assert_eq!(h.host_orch.session_prefers_hardware_codec(sid), Some(false));
+
+    let mut hevc_profile_3 = StreamProfile::balanced();
+    hevc_profile_3.preferred_codec = VideoCodecKind::Hevc;
+    hevc_profile_3.chroma = ChromaSubsampling::Yuv420;
+    hevc_profile_3.color_depth = ColorDepth::Bit8;
+    hevc_profile_3.max_bitrate_kbps = 8000;
+    h.bridge
+        .update_profile(hevc_profile_3)
+        .expect("send same-format HEVC UpdateProfile during blocked round-3 enable");
+
+    let install_deadline_3 = Instant::now() + Duration::from_secs(5);
+    loop {
+        let installed = h
+            .host_orch
+            .active_sessions()
+            .into_iter()
+            .find(|r| r.session_id == sid)
+            .is_some_and(|r| r.current_profile.max_bitrate_kbps == 8000);
+        if installed {
+            break;
+        }
+        assert!(
+            Instant::now() < install_deadline_3,
+            "等待第三轮同格式 HEVC UpdateProfile 安装候选超时"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    *release_hw.0.lock().unwrap_or_else(|p| p.into_inner()) = true;
+    release_hw.1.notify_all();
+    let ack_on_3 = h.wait_for_ack(SystemControlKind::HardwareCodec).await;
+    assert!(ack_on_3.accepted, "第三轮 SetHardwareCodec(true) 必须成功");
+
+    let round3_done_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let committed = h
+            .host_orch
+            .active_sessions()
+            .into_iter()
+            .find(|r| r.session_id == sid)
+            .is_some_and(|r| r.last_committed_profile.max_bitrate_kbps == 8000);
+        if committed {
+            break;
+        }
+        assert!(
+            Instant::now() < round3_done_deadline,
+            "等待第三轮同格式 HEVC UpdateProfile 提交超时"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let round3_rec = h
+        .host_orch
+        .active_sessions()
+        .into_iter()
+        .find(|r| r.session_id == sid)
+        .expect("round-3 session record");
+    assert_eq!(h.host_orch.session_prefers_hardware_codec(sid), Some(true));
+    assert_eq!(
+        round3_rec.negotiated.selected_codec,
+        VideoCodecKind::Hevc,
+        "同格式交叠重算不得被旧 H.264 effective_fallback 钳回"
+    );
+    assert!(
+        recorded
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|entry| **entry == (VideoCodecKind::Hevc, EncoderBackendChoice::Hardware))
+            .count()
+            > hevc_hw_before_round3,
+        "第三轮同格式交叠开启硬编后必须实际以 (Hevc, Hardware) 重建"
+    );
 
     h.teardown().await;
 }

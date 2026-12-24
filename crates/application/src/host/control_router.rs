@@ -299,8 +299,15 @@ impl HostSessionOrchestrator {
         let format_changed = previous_profile.preferred_codec != candidate_profile.preferred_codec
             || previous_profile.chroma != candidate_profile.chroma
             || previous_profile.color_depth != candidate_profile.color_depth;
-        if !standalone_app && format_changed {
-            entry.effective_fallback = None;
+        if !standalone_app {
+            if format_changed {
+                entry.effective_fallback = None;
+            } else {
+                // 并发 SetHardwareCodec 已在候选 pending 期间更新 last_committed_effective_fallback；
+                // 同格式重算必须同步该最新已提交约束，避免残留切换前的旧 H.264 约束把 HEVC 重新钳回 H.264，
+                // 同时保留真实硬编构造失败产生的有效软件回退。
+                entry.effective_fallback = entry.record.last_committed_effective_fallback.clone();
+            }
         }
         let recomputed = negotiate_session_stream(
             entry,
