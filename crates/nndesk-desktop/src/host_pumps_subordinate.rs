@@ -42,7 +42,9 @@ use super::host_cursor::{
     ProvisionalCursorGuard, peer_supports_cursor_presentation,
 };
 use crate::host_service::{
-    HostRuntimeDeps, start_host_media_runner_with_meta, start_host_media_runner_with_request,
+    HostRuntimeDeps, apply_effective_hardware_encoder_deps, deps_with_effective_hardware_encoder,
+    resolve_runtime_hardware_encoder_preference, start_host_media_runner_with_meta,
+    start_host_media_runner_with_request,
 };
 
 /// 读取运行器真实邮箱、边界 watch 和稳定身份，供所有主副屏挂载路径复用。
@@ -263,17 +265,19 @@ fn recovery_has_candidates(request: &EncoderSelectionRequest) -> bool {
 }
 
 /// 末位候选或退避重启时从完整候选链恢复，避免 for_recovery 在 OpenH264 末位产生空链。
-/// 重启仍从当前生效编码标准开始，避免跳回已经失败的旧请求编码。
+/// 重启仍从当前生效编码标准开始，避免跳回已经失败的旧请求编码；
+/// 硬编偏好由调用方先经统一准入解析，确保 `recovery_has_candidates` 与实际启动使用同一候选链。
 fn recovery_selection_request(
     snapshot: &SubordinateRecoverySnapshot,
     target: &PendingSubordinateSync,
+    effective_prefer_hw: bool,
     restart_full_chain: bool,
 ) -> EncoderSelectionRequest {
     let new_request = || {
         EncoderSelectionRequest::new(
             snapshot.effective.codec,
             target.enc_cfg.clone(),
-            target.prefer_hw,
+            effective_prefer_hw,
             target.peer_caps.supported_codecs.clone(),
             resolve_h264_profile_hint(&target.peer_caps),
         )
@@ -284,7 +288,7 @@ fn recovery_selection_request(
     let request = EncoderSelectionRequest::for_recovery(
         snapshot.effective,
         target.enc_cfg.clone(),
-        target.prefer_hw,
+        effective_prefer_hw,
         target.peer_caps.supported_codecs.clone(),
         resolve_h264_profile_hint(&target.peer_caps),
     );
@@ -1061,9 +1065,12 @@ impl SubordinateDisplayMap {
                     kind = failure.kind.as_str(),
                     "副屏编码器持续失败，按候选链尝试下一编码器恢复该屏"
                 );
+                let (effective_deps, effective_prefer_hw) =
+                    apply_effective_hardware_encoder_deps(&runtime.deps, target.prefer_hw);
                 let request = recovery_selection_request(
                     snapshot.as_ref(),
                     &target,
+                    effective_prefer_hw,
                     recovery_retry_attempts > 0,
                 );
                 let media_config = map.subordinate_media_config(
@@ -1072,10 +1079,6 @@ impl SubordinateDisplayMap {
                     &runtime.peer,
                 );
                 let pool = FrameBufferPool::new(4, DEFAULT_FRAME_POOL_MAX_BYTES);
-                let mut effective_deps = runtime.deps.clone();
-                effective_deps.prefer_hardware_encoder = target.prefer_hw;
-                effective_deps.prefer_vram_zero_copy =
-                    effective_deps.prefer_vram_zero_copy && target.prefer_hw;
                 let new_generation = map.next_generation.fetch_add(1, Ordering::AcqRel);
                 let mut started = None;
                 let mut last_err = None;
@@ -1170,7 +1173,7 @@ impl SubordinateDisplayMap {
                     requested_color_depth,
                     codec: new_effective.codec,
                     effective: new_effective,
-                    prefer_hw: target.prefer_hw,
+                    prefer_hw: effective_prefer_hw,
                     enc_cfg: started.encoder_config,
                     pending_sync: None,
                     generation: new_generation,
@@ -1419,14 +1422,12 @@ impl SubordinateDisplayMap {
             self.clear_rebuild_owner(display_id, task_id);
             return Ok(CandidateCommitOutcome::SupersededOrRemoved);
         }
-        let mut effective_deps = runtime.deps.clone();
-        effective_deps.prefer_hardware_encoder = target.prefer_hw;
-        effective_deps.prefer_vram_zero_copy =
-            effective_deps.prefer_vram_zero_copy && target.prefer_hw;
+        let (effective_deps, effective_prefer_hw) =
+            apply_effective_hardware_encoder_deps(&runtime.deps, target.prefer_hw);
         let request = EncoderSelectionRequest::new(
             target.codec,
             target.enc_cfg.clone(),
-            target.prefer_hw,
+            effective_prefer_hw,
             target.peer_caps.supported_codecs.clone(),
             resolve_h264_profile_hint(&target.peer_caps),
         );
@@ -1482,7 +1483,7 @@ impl SubordinateDisplayMap {
             requested_color_depth: target.enc_cfg.color_depth,
             codec: new_effective.codec,
             effective: new_effective,
-            prefer_hw: target.prefer_hw,
+            prefer_hw: effective_prefer_hw,
             enc_cfg: started.encoder_config,
             pending_sync: None,
             generation: new_generation,
@@ -1877,9 +1878,8 @@ impl SubordinateDisplayMap {
         let streams = self.inner.lock().unwrap_or_else(|p| p.into_inner()).len() + 2;
         self.budget.apply_share(&mut enc_cfg, streams);
 
-        let mut effective_deps = deps.clone();
-        effective_deps.prefer_hardware_encoder = prefer_hw;
-        effective_deps.prefer_vram_zero_copy = effective_deps.prefer_vram_zero_copy && prefer_hw;
+        let (effective_deps, effective_prefer_hw) =
+            apply_effective_hardware_encoder_deps(deps, prefer_hw);
 
         let media_config = self.subordinate_media_config(display_id, enc_cfg.target_fps, peer);
         let pool = FrameBufferPool::new(4, DEFAULT_FRAME_POOL_MAX_BYTES);
@@ -1929,7 +1929,7 @@ impl SubordinateDisplayMap {
             requested_color_depth: base_cfg.color_depth,
             codec: effective_codec,
             effective,
-            prefer_hw,
+            prefer_hw: effective_prefer_hw,
             enc_cfg: effective_cfg,
             pending_sync: None,
             generation,
@@ -2015,11 +2015,15 @@ impl SubordinateDisplayMap {
             display_ids.len() + 1,
             req.base_cfg.target_fps,
         );
+        // 整批副屏共用同一次实时能力准入快照，避免多屏同步途中因快照切换而出现主副屏分叉。
+        let sync_prefer_hw = resolve_runtime_hardware_encoder_preference(
+            req.prefer_hw,
+            deps.encoder_override.is_some(),
+        );
         for (index, display_id) in display_ids.into_iter().enumerate() {
             let active_secondary = index < plan.active_secondary_count;
             // 显式用户请求是唯一目标来源；旧 pending 只允许后台重试，不得覆写本次 req。
             let sync_codec = req.codec;
-            let sync_prefer_hw = req.prefer_hw;
             let sync_peer_caps = req.peer_caps.clone();
             let sync_displays = req.displays.to_vec();
             let mut next_cfg = req.base_cfg.clone();
@@ -2145,10 +2149,7 @@ impl SubordinateDisplayMap {
             };
             // 显式编码/软硬偏好变更时先构建替代运行器，失败则完整保留原健康副屏，
             // 不再先退订破坏既有画面；成功后再原子切换并回收旧实例。
-            let mut effective_deps = deps.clone();
-            effective_deps.prefer_hardware_encoder = sync_prefer_hw;
-            effective_deps.prefer_vram_zero_copy =
-                effective_deps.prefer_vram_zero_copy && sync_prefer_hw;
+            let effective_deps = deps_with_effective_hardware_encoder(deps, sync_prefer_hw);
             let request = EncoderSelectionRequest::new(
                 sync_codec,
                 next_cfg.clone(),

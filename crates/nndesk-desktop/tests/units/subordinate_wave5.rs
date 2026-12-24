@@ -43,8 +43,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     NoopInputInjector, PendingSubordinateSync, SubordinateDisplayMap, SubordinateEntry,
-    SubordinateRecoveryRuntime, SubordinateRuntimeHook, SubscribeDisplayRequest,
-    SyncSubordinatesRequest, stop_entry,
+    SubordinateRecoveryRuntime, SubordinateRecoverySnapshot, SubordinateRuntimeHook,
+    SubscribeDisplayRequest, SyncSubordinatesRequest, recovery_selection_request, stop_entry,
 };
 use crate::host_service::HostRuntimeDeps;
 
@@ -3472,6 +3472,53 @@ async fn stale_rebuild_failure_preserves_latest_inplace_configuration() {
     cancel.cancel();
     map.shutdown_all(ShutdownDeadline::from_timeout(Duration::from_secs(2)))
         .await;
+}
+
+/// 验证软编准入（`effective_prefer_hw = false`）下 `recovery_selection_request` 与 `recovery_has_candidates`
+/// 只规划 OpenH264 软编候选，不会因为 `target.prefer_hw == true` 混入硬件候选导致恢复链分叉。
+#[test]
+fn recovery_selection_request_stays_software_only_when_effective_hw_is_false() {
+    let enc_cfg = test_config(1_500);
+    let peer_caps = CodecCapabilities {
+        supported_codecs: vec![VideoCodecKind::H264, VideoCodecKind::Hevc],
+        ..CodecCapabilities::default()
+    };
+    let effective = EffectiveVideoFormat {
+        codec: VideoCodecKind::H264,
+        chroma: ChromaSubsampling::Yuv420,
+        color_depth: ColorDepth::Bit8,
+        hw_accelerated: false,
+        fallback_reason: None,
+    };
+    let snapshot = SubordinateRecoverySnapshot {
+        pending_sync: None,
+        config_generation: 1,
+        requested_codec: VideoCodecKind::H264,
+        requested_chroma: ChromaSubsampling::Yuv420,
+        requested_color_depth: ColorDepth::Bit8,
+        effective,
+        prefer_hw: true,
+        enc_cfg: enc_cfg.clone(),
+        peer_caps: peer_caps.clone(),
+        displays: vec![test_descriptor(1, 1_920, 1_080)],
+    };
+    let target = PendingSubordinateSync::new(
+        VideoCodecKind::H264,
+        true,
+        enc_cfg,
+        peer_caps,
+        vec![test_descriptor(1, 1_920, 1_080)],
+    );
+    let request = recovery_selection_request(&snapshot, &target, false, false);
+    assert!(!request.prefer_hardware);
+    let candidates = plan_encoder_candidates(&request);
+    assert!(!candidates.is_empty());
+    assert!(
+        candidates
+            .iter()
+            .all(|candidate| candidate.backend == EncoderBackendChoice::OpenH264Software),
+        "软编恢复候选链不得混入硬件后端：{candidates:?}"
+    );
 }
 
 #[path = "../../../nndesk-host/tests/shared/cursor_wave13_unit_shared.rs"]

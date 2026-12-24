@@ -1,0 +1,274 @@
+//! Issue #55 系统服务无头被控端 `SetHardwareCodec(true)` 无硬编拒绝回归测试。
+//!
+//! @author kongweiguang
+
+use std::{
+    sync::{Arc, LazyLock, atomic::AtomicU32},
+    time::{Duration, Instant},
+};
+
+use nndesk_application::{
+    AuthMethod, CodecCapabilities, ControlMessage, ReliableInputEvent, ShutdownDeadline,
+    ViewerConnectRequest, ViewerSessionOrchestrator,
+    ports::media::{
+        CaptureOutcome, CapturedFrame, DisplayInfo, InputInjector, PixelFormat, ScreenCapturer,
+    },
+};
+use nndesk_domain::{AccessMode, StreamProfile, VideoCodecKind};
+use nndesk_host::{
+    HeadlessHostConfig, HeadlessHostRuntime,
+    control_ipc::apply_hardware_codec_reprobe_report_for_platform,
+    session_pumps::{CapturerFactoryFn, InjectorFactoryFn},
+};
+use nndesk_infrastructure::{DataDirLayout, MemoryMasterKeyProvider};
+use nndesk_media::{
+    HardwareCodecGuardState, clear_hardware_codec_probe_unavailable, hardware_codec_block_reason,
+    set_guard_state_snapshot, set_hardware_codec_disabled_by_cli, set_hardware_codec_driver_fault,
+    set_hardware_codec_user_enabled, software_only_codec_probe_report,
+};
+use nndesk_protocol::SystemControlKind;
+use nndesk_transport::{EndpointConfig, IrohTransportEndpoint, TransportEndpoint};
+use tempfile::TempDir;
+
+const EXPECTED_NO_HW_ENCODER_REASON: &str =
+    "被控端未检测到可用 GPU 硬件编码器，当前使用 OpenH264 软件编码";
+
+static HOST_HW_REJECT_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// 确保用例退出或 panic 后恢复全局硬件护盾状态，避免影响同进程其它用例。
+struct GuardResetOnDrop;
+
+impl Drop for GuardResetOnDrop {
+    /// 清除所有策略覆盖并恢复底层护盾快照为默认无硬编态。
+    fn drop(&mut self) {
+        set_hardware_codec_driver_fault(None);
+        set_hardware_codec_disabled_by_cli(false);
+        set_hardware_codec_user_enabled(true);
+        clear_hardware_codec_probe_unavailable();
+        set_guard_state_snapshot(HardwareCodecGuardState::SoftwareOnlyNoHardware);
+    }
+}
+
+/// 空副作用输入注入器，避免测试触碰宿主机真实键鼠。
+struct DummyInjector;
+
+impl InputInjector for DummyInjector {
+    fn inject_reliable(
+        &mut self,
+        _event: &ReliableInputEvent,
+    ) -> Result<(), nndesk_application::AppError> {
+        Ok(())
+    }
+    fn inject_mouse_move(
+        &mut self,
+        _: u16,
+        _: u16,
+        _: u16,
+    ) -> Result<(), nndesk_application::AppError> {
+        Ok(())
+    }
+    fn inject_mouse_relative(
+        &mut self,
+        _: i16,
+        _: i16,
+    ) -> Result<(), nndesk_application::AppError> {
+        Ok(())
+    }
+    fn release_all_modifiers(&mut self) -> Result<(), nndesk_application::AppError> {
+        Ok(())
+    }
+}
+
+/// 确定性单屏合成采集器，供无头宿主回环测试在无物理显示器下稳定出帧。
+struct SyntheticCapturer {
+    seq: Arc<AtomicU32>,
+}
+
+impl ScreenCapturer for SyntheticCapturer {
+    fn displays(&self) -> Result<Vec<DisplayInfo>, nndesk_application::AppError> {
+        Ok(vec![DisplayInfo {
+            id: 0,
+            name: "Host-0".to_owned(),
+            model_name: None,
+            width: 320,
+            height: 240,
+            refresh_hz: 60,
+            x: 0,
+            y: 0,
+            is_primary: true,
+            is_virtual: false,
+            scale_percent: 100,
+            dpi_scale_percent: 100,
+        }])
+    }
+    fn select_display(&mut self, _display_id: u16) -> Result<(), nndesk_application::AppError> {
+        Ok(())
+    }
+    fn capture_next(
+        &mut self,
+        _timeout_ms: u32,
+    ) -> Result<CaptureOutcome, nndesk_application::AppError> {
+        let width = 320u32;
+        let height = 240u32;
+        let stride = width * 4;
+        let v = (self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) * 13) as u8;
+        let mut data = vec![0u8; (stride * height) as usize];
+        for px in data.as_chunks_mut::<4>().0 {
+            px[0] = v;
+            px[1] = 128;
+            px[2] = 200;
+            px[3] = 255;
+        }
+        Ok(CaptureOutcome::Frame(CapturedFrame {
+            display_id: 0,
+            width,
+            height,
+            stride,
+            pixel_format: PixelFormat::Bgra8,
+            capture_timestamp_us: 1_000,
+            dirty_rects: Vec::new(),
+            data,
+            cursor: None,
+        }))
+    }
+}
+
+/// 验证无硬编（`SoftwareOnlyNoHardware` 且无 `encoder_override`）下，无头宿主收到
+/// `SetHardwareCodec(true)` 时诚实回发拒绝回执并保持 `prefer_hardware_encoder == false`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headless_host_rejects_enable_hw_codec_without_gpu_encoder() {
+    let _lock = HOST_HW_REJECT_LOCK.lock().await;
+    let _reset = GuardResetOnDrop;
+    set_hardware_codec_driver_fault(None);
+    set_hardware_codec_disabled_by_cli(false);
+    set_hardware_codec_user_enabled(true);
+    clear_hardware_codec_probe_unavailable();
+    set_guard_state_snapshot(HardwareCodecGuardState::SoftwareOnlyNoHardware);
+
+    let dir = TempDir::new().expect("temp");
+    let layout = DataDirLayout::from_root(dir.path()).expect("layout");
+    let seq = Arc::new(AtomicU32::new(0));
+    let seq_cap = Arc::clone(&seq);
+    let capturer_factory: CapturerFactoryFn = Arc::new(move |_, _| {
+        Ok(Box::new(SyntheticCapturer {
+            seq: Arc::clone(&seq_cap),
+        }))
+    });
+    let injector_factory: InjectorFactoryFn = Arc::new(|_| Ok(Box::new(DummyInjector)));
+
+    let mut cfg = HeadlessHostConfig::production(layout, true);
+    cfg.master_key_provider = Some(Arc::new(MemoryMasterKeyProvider::new()));
+    cfg.displays_override = Some(vec![DisplayInfo {
+        id: 0,
+        name: "Host-0".to_owned(),
+        model_name: None,
+        width: 320,
+        height: 240,
+        refresh_hz: 60,
+        x: 0,
+        y: 0,
+        is_primary: true,
+        is_virtual: false,
+        scale_percent: 100,
+        dpi_scale_percent: 100,
+    }]);
+    cfg.prefer_hardware_encoder = true;
+    cfg.prefer_vram_zero_copy = false;
+    cfg.enable_audio_capture = false;
+    cfg.capturer_factory = Some(capturer_factory);
+    cfg.injector_factory = Some(injector_factory);
+    cfg.encoder_override = None;
+
+    let host = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), cfg)
+        .await
+        .expect("start host");
+    // 开发机若带真实 GPU，启动期隔离环境探针会返回硬编可用；
+    // 启动后再注入纯软编探测报告与无硬编快照，确保精准命中“策略放行但无硬编”的拒绝分支。
+    let sw_report = software_only_codec_probe_report();
+    apply_hardware_codec_reprobe_report_for_platform(&host, &sw_report, true);
+    set_guard_state_snapshot(HardwareCodecGuardState::SoftwareOnlyNoHardware);
+    assert_eq!(
+        hardware_codec_block_reason(),
+        None,
+        "本用例必须绕过策略拦截，精准覆盖无硬编能力拒绝分支"
+    );
+    assert!(
+        !host.prefer_hardware_encoder(),
+        "无硬编报告发布后有效偏好必须为 false"
+    );
+
+    let pin = host.initial_pin().to_owned();
+    let host_addr = host.endpoint().local_peer_address().expect("host addr");
+    let viewer_ep = Arc::new(
+        IrohTransportEndpoint::bind(EndpointConfig::loopback())
+            .await
+            .expect("viewer ep"),
+    );
+    let viewer_orch = ViewerSessionOrchestrator::new(
+        Arc::clone(&viewer_ep) as Arc<dyn TransportEndpoint>,
+        host_addr.endpoint_id.clone(),
+        None,
+        AccessMode::FullControl,
+        StreamProfile::balanced(),
+    )
+    .expect("viewer orch");
+    let h264_caps = CodecCapabilities {
+        supported_codecs: vec![VideoCodecKind::H264],
+        max_width: 1920,
+        max_height: 1080,
+        max_fps: 60,
+        ..CodecCapabilities::default()
+    };
+    viewer_orch
+        .connect(
+            ViewerConnectRequest {
+                target: host_addr,
+                device_id: None,
+                access_mode: AccessMode::FullControl,
+                profile: StreamProfile::balanced(),
+                auth_method: AuthMethod::TemporaryPin,
+                credential: pin.into_bytes(),
+                capabilities: h264_caps,
+                client_name: "issue55-host-viewer".to_owned(),
+                client_os: nndesk_domain::DeviceOs::Linux,
+            },
+            ShutdownDeadline::from_timeout(Duration::from_secs(8)),
+        )
+        .await
+        .expect("connect");
+
+    let transport = viewer_orch.active_transport().expect("transport");
+    transport
+        .send_control(&ControlMessage::SetHardwareCodec { enabled: true })
+        .await
+        .expect("send SetHardwareCodec(true)");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut rejected_detail = None;
+    while Instant::now() < deadline {
+        if let Ok(Ok(Some(ControlMessage::SystemControlAck {
+            action: SystemControlKind::HardwareCodec,
+            accepted,
+            detail,
+        }))) = tokio::time::timeout(Duration::from_millis(200), transport.recv_control()).await
+        {
+            assert!(!accepted, "无硬编宿主不得假回报开启硬件编解码成功");
+            rejected_detail = detail;
+            break;
+        }
+    }
+    assert_eq!(
+        rejected_detail.as_deref(),
+        Some(EXPECTED_NO_HW_ENCODER_REASON)
+    );
+    assert!(
+        !host.prefer_hardware_encoder(),
+        "拒绝后不得篡改宿主机硬编偏好状态"
+    );
+
+    let sd = ShutdownDeadline::from_timeout(Duration::from_secs(3));
+    let _ = viewer_orch.disconnect("done", sd).await;
+    let _ = host.shutdown(sd).await;
+    let _ = viewer_ep.shutdown(sd.as_instant()).await;
+}

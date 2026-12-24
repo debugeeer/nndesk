@@ -189,6 +189,32 @@ pub(crate) fn spawn_hardware_codec_toggle_op(ctx: Arc<ControlContext>, enabled: 
             .await;
             return;
         }
+        // 策略放行但无可用 GPU 硬编（或不支持平台、仅硬解）时，在修改原子偏好/协商/运行器前诚实拒绝。
+        let has_hw_encoder = ctx.deps.encoder_override.is_some()
+            || (nndesk_media::platform_supports_hardware_codecs()
+                && matches!(
+                    nndesk_media::current_guard_state_snapshot(),
+                    nndesk_media::HardwareCodecGuardState::Active {
+                        hw_encoder: true,
+                        ..
+                    }
+                ));
+        if enabled && !has_hw_encoder {
+            let reason = "被控端未检测到可用 GPU 硬件编码器，当前使用 OpenH264 软件编码".to_owned();
+            warn!(
+                session_id = %ctx.session_id,
+                "系统服务被控端未检测到可用 GPU 硬件编码器，诚实拒绝远端开启硬件编解码请求"
+            );
+            send_system_control_ack(
+                &ctx.peer,
+                &ctx.webrtc_slot,
+                SystemControlKind::HardwareCodec,
+                false,
+                Some(reason),
+            )
+            .await;
+            return;
+        }
         let st = &ctx.control_state;
         let prev_prefer_hw = st.prefer_hardware_codec.swap(enabled, Ordering::SeqCst);
         let prev_codec = *ctx.active_codec.lock().unwrap_or_else(|p| p.into_inner());

@@ -45,7 +45,10 @@ use super::{
 use crate::{
     host_net_diag::build_host_peer_capabilities_ext,
     host_pumps::subordinate::{SubscribeDisplayRequest, SyncSubordinatesRequest},
-    host_service::start_host_media_runner_with_request,
+    host_service::{
+        NO_HARDWARE_ENCODER_ACK_REASON, apply_effective_hardware_encoder_deps,
+        resolve_runtime_hardware_encoder_preference, start_host_media_runner_with_request,
+    },
 };
 
 /// 异步处理 `SubscribeDisplay`：若与当前主屏相同则仅补发 IDR，否则启动去重从属 `HostMediaRunner`。
@@ -90,7 +93,10 @@ pub(super) fn spawn_subscribe_display_op(
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         let displays = ctx.orchestrator.displays();
-        let prefer_hw = ctx.prefer_hardware_codec.load(Ordering::SeqCst);
+        let prefer_hw = resolve_runtime_hardware_encoder_preference(
+            ctx.prefer_hardware_codec.load(Ordering::SeqCst),
+            ctx.deps.encoder_override.is_some(),
+        );
         match ctx
             .subordinate_runners
             .subscribe_display(
@@ -147,6 +153,27 @@ pub(super) fn spawn_hardware_codec_toggle_op(ctx: Arc<ControlRxContext>, enabled
                 SystemControlKind::HardwareCodec,
                 false,
                 Some(block_reason),
+            )
+            .await;
+            return;
+        }
+        // 策略放行但无可用硬编（或平台不支持、仅硬解）时，必须在改动原子偏好/协商/运行器之前诚实拒绝。
+        if enabled
+            && !resolve_runtime_hardware_encoder_preference(
+                true,
+                ctx.deps.encoder_override.is_some(),
+            )
+        {
+            warn!(
+                session_id = %ctx.session_id,
+                "被控端未检测到可用 GPU 硬件编码器，诚实拒绝远端开启硬件编解码请求"
+            );
+            send_system_control_ack(
+                &ctx.peer_ctrl,
+                &ctx.webrtc_slot,
+                SystemControlKind::HardwareCodec,
+                false,
+                Some(NO_HARDWARE_ENCODER_ACK_REASON.to_owned()),
             )
             .await;
             return;
@@ -398,7 +425,10 @@ pub(super) fn spawn_hot_profile_update_op(
         let cursor_change_requested = ctx
             .subordinate_runners
             .cursor_requested_mode_changed(profile.cursor_mode);
-        let prefer_hw = ctx.prefer_hardware_codec.load(Ordering::SeqCst);
+        let prefer_hw = resolve_runtime_hardware_encoder_preference(
+            ctx.prefer_hardware_codec.load(Ordering::SeqCst),
+            ctx.deps.encoder_override.is_some(),
+        );
         let next_clipboard_sync = profile.clipboard_sync;
         let prev_saved_hw_format = *ctx
             .saved_hw_format
@@ -582,7 +612,10 @@ async fn rebuild_desktop_media_runner(
     cursor_mode: Option<CursorMode>,
     profile_fence: Option<HostProfileUpdate>,
 ) -> Result<nndesk_application::StreamNegotiation, AppError> {
-    let prefer_hw = ctx.prefer_hardware_codec.load(Ordering::SeqCst);
+    let prefer_hw = resolve_runtime_hardware_encoder_preference(
+        ctx.prefer_hardware_codec.load(Ordering::SeqCst),
+        ctx.deps.encoder_override.is_some(),
+    );
     let request = EncoderSelectionRequest::new(
         codec,
         next_cfg,
@@ -628,11 +661,10 @@ async fn rebuild_desktop_media_runner_with_request(
     let requested_codec = request.codec;
     let requested_chroma = request.config.chroma;
     let requested_depth = request.config.color_depth;
-    let prefer_hw = request.prefer_hardware;
     let connection_cfg = request.config.clone();
-    let mut effective_deps = ctx.deps.clone();
-    effective_deps.prefer_hardware_encoder = prefer_hw;
-    effective_deps.prefer_vram_zero_copy = effective_deps.prefer_vram_zero_copy && prefer_hw;
+    let (effective_deps, prefer_hw) =
+        apply_effective_hardware_encoder_deps(&ctx.deps, request.prefer_hardware);
+    request.prefer_hardware = prefer_hw;
     request.config = ctx.subordinate_runners.primary_config(request.config);
     let cursor_capture_mode = cursor_mode.map_or_else(
         || ctx.subordinate_runners.primary_cursor_capture_mode(),
@@ -860,7 +892,10 @@ pub(crate) fn spawn_primary_encoder_recovery_watcher(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
-            let prefer_hw = ctx.prefer_hardware_codec.load(Ordering::SeqCst);
+            let prefer_hw = resolve_runtime_hardware_encoder_preference(
+                ctx.prefer_hardware_codec.load(Ordering::SeqCst),
+                ctx.deps.encoder_override.is_some(),
+            );
             let request = EncoderSelectionRequest {
                 codec: current.codec,
                 config: cfg,

@@ -63,13 +63,22 @@ pub(crate) async fn start_host_media_runner_with_meta(
 /// 按完整候选请求（含运行期 `resume_after` 恢复）启动被控端媒体运行器。
 pub(crate) async fn start_host_media_runner_with_request(
     deps: &HostRuntimeDeps,
-    request: EncoderSelectionRequest,
+    mut request: EncoderSelectionRequest,
     media_config: HostMediaConfig,
     pool: FrameBufferPool,
     pair_injector: bool,
 ) -> Result<StartedHostMedia, AppError> {
-    let prefer_hw = request.prefer_hardware;
-    let prefer_vram = deps.prefer_vram_zero_copy && request.resume_after.is_none();
+    let has_encoder_override = deps.encoder_override.is_some();
+    // 统一在启动边界再核对一次实时能力准入，并阻断合成 override 误入真实 VRAM 硬件零拷贝路径。
+    let prefer_hw = super::resolve_runtime_hardware_encoder_preference(
+        request.prefer_hardware,
+        has_encoder_override,
+    );
+    request.prefer_hardware = prefer_hw;
+    let prefer_vram = deps.prefer_vram_zero_copy
+        && prefer_hw
+        && !has_encoder_override
+        && request.resume_after.is_none();
     let h264_profile_hint = request.h264_profile_hint;
     let codec = request.codec;
     let enc_cfg = request.config.clone();

@@ -60,7 +60,9 @@ use crate::{
         build_host_peer_capabilities_ext, default_platform_capture_backend_label,
         warm_local_net_env_async,
     },
-    host_service::{HostRuntimeDeps, start_host_media_runner_with_meta},
+    host_service::{
+        HostRuntimeDeps, apply_effective_hardware_encoder_deps, start_host_media_runner_with_meta,
+    },
 };
 
 /// 单会话入站管线共享的桌面宿主回调与跨会话并发守卫参数包（避免超长参数列表并保持调用点自解释）。
@@ -95,6 +97,10 @@ pub async fn spawn_session_pumps(
         service_adopt_patch_builder,
     } = hooks;
     let session_cancel = parent_cancel.child_token();
+    // 直接调用 `spawn_session_pumps` 的测试或入口同样经过统一硬编能力准入，避免协商钳制、会话原子态与运行器分叉。
+    let (effective_deps, _) =
+        apply_effective_hardware_encoder_deps(deps, deps.prefer_hardware_encoder);
+    let deps = &effective_deps;
     warm_local_net_env_async(&tokio::runtime::Handle::current());
     let standalone = record.connection_purpose
         == nndesk_application::ports::transport::ConnectionPurpose::StandaloneApp;

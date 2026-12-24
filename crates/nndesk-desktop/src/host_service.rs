@@ -53,6 +53,82 @@ use crate::{
 
 pub(super) const SESSION_RECLAIM_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// 当策略允许但被控端未检测到可用 GPU 硬件编码器时返回给远端控制端的诚实拒绝提示。
+pub(crate) const NO_HARDWARE_ENCODER_ACK_REASON: &str =
+    "被控端未检测到可用 GPU 硬件编码器，当前使用 OpenH264 软件编码";
+
+/// 统一裁决当前会话或热重配的有效硬件编码器偏好。
+///
+/// 设计原因与约束：
+/// - `HostRuntimeDeps::production_with_power_control` 仍保留原始配置偏好 `prefer_hardware_encoder: true`，
+///   不在构造期写死 `false`，以免启动期软回退永久锁死后续重测恢复；
+/// - 仅当配置偏好开启且策略门控放行时，再进一步校验平台与实时护盾快照是否具备硬件编码器
+///   （`Active { hw_encoder: true, .. }`），杜绝 Linux 或仅硬解环境把 OpenH264 误走硬编失败路径并弹出虚假降级提示；
+/// - 保留 `has_encoder_override` 通路（仍受 `policy_allowed` 约束），让跨平台合成注入测试可覆盖真实降级与回滚。
+pub fn resolve_effective_hardware_encoder_preference(
+    configured_prefer_hw: bool,
+    policy_allowed: bool,
+    platform_supported: bool,
+    guard_state: &nndesk_media::HardwareCodecGuardState,
+    has_encoder_override: bool,
+) -> bool {
+    configured_prefer_hw
+        && policy_allowed
+        && (has_encoder_override
+            || (platform_supported
+                && matches!(
+                    guard_state,
+                    nndesk_media::HardwareCodecGuardState::Active {
+                        hw_encoder: true,
+                        ..
+                    }
+                )))
+}
+
+/// 基于当前进程实时策略与护盾快照解析指定请求值的有效硬编偏好。
+///
+/// 约束：每次调用都重新采样最新快照而非缓存启动期结果，确保重测恢复为 `Active { hw_encoder: true, .. }`
+/// 后新会话与热重配能自动恢复硬编偏好。
+pub(crate) fn resolve_runtime_hardware_encoder_preference(
+    requested_prefer_hw: bool,
+    has_encoder_override: bool,
+) -> bool {
+    resolve_effective_hardware_encoder_preference(
+        requested_prefer_hw,
+        nndesk_media::is_hardware_codec_allowed(),
+        nndesk_media::platform_supports_hardware_codecs(),
+        &nndesk_media::current_guard_state_snapshot(),
+        has_encoder_override,
+    )
+}
+
+/// 将已解析的有效硬编偏好写入运行时依赖副本，并确保带 `encoder_override` 时绝不进入真实 VRAM 零拷贝路径。
+pub(crate) fn deps_with_effective_hardware_encoder(
+    deps: &HostRuntimeDeps,
+    effective_hw: bool,
+) -> HostRuntimeDeps {
+    let mut effective_deps = deps.clone();
+    effective_deps.prefer_hardware_encoder = effective_hw;
+    effective_deps.prefer_vram_zero_copy =
+        effective_deps.prefer_vram_zero_copy && effective_hw && deps.encoder_override.is_none();
+    effective_deps
+}
+
+/// 采样最新护盾快照并构造与有效硬编偏好一致的运行时依赖副本。
+pub(crate) fn apply_effective_hardware_encoder_deps(
+    deps: &HostRuntimeDeps,
+    requested_prefer_hw: bool,
+) -> (HostRuntimeDeps, bool) {
+    let effective_hw = resolve_runtime_hardware_encoder_preference(
+        requested_prefer_hw,
+        deps.encoder_override.is_some(),
+    );
+    (
+        deps_with_effective_hardware_encoder(deps, effective_hw),
+        effective_hw,
+    )
+}
+
 /// 允许测试注入自定义屏幕采集器工厂，生产环境默认使用真实 DXGI 屏幕采集。
 pub type CapturerBuilder =
     Arc<dyn Fn(u16, FrameBufferPool) -> Result<Box<dyn ScreenCapturer>, AppError> + Send + Sync>;
@@ -355,11 +431,8 @@ impl HostRuntimeService {
             let _ = tokio::task::spawn_blocking(nndesk_media::wake_windows_display).await;
         }
 
-        let mut effective_deps = self.deps.clone();
-        let hw_allowed =
-            effective_deps.prefer_hardware_encoder && nndesk_media::is_hardware_codec_allowed();
-        effective_deps.prefer_hardware_encoder = hw_allowed;
-        effective_deps.prefer_vram_zero_copy = effective_deps.prefer_vram_zero_copy && hw_allowed;
+        let (mut effective_deps, _) =
+            apply_effective_hardware_encoder_deps(&self.deps, self.deps.prefer_hardware_encoder);
         let prepare_result = if is_video_session {
             self.prepare_headless_display_after_auth(
                 &mut record,
