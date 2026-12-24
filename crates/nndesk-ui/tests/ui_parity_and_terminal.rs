@@ -412,6 +412,7 @@ fn remote_terminal_bridge_quota_replay_selection_copy_and_theme_contrast_work() 
     }
 }
 
+/// 回归验证 HUD 与控制中心共用 520px 避让阈值，未展开弹层时紧凑窗口仍显示 HUD。
 #[test]
 fn overlay_z_priority_opaque_popups_and_virtual_display_driver_badge_work() {
     // 1. 严格递增的 `deferred` 绘序优先级：顶栏浮层 < 控制中心一级 < 二级 < 三级 < 模态确认 < 置顶 Toast
@@ -428,6 +429,8 @@ fn overlay_z_priority_opaque_popups_and_virtual_display_driver_badge_work() {
     // 2. 紧凑小窗（如 520×340）无菜单时保留 HUD，展开菜单时自动避让；标准大窗展开菜单时 HUD 共存
     assert!(should_render_telemetry_hud(true, false, 520.0, 340.0));
     assert!(!should_render_telemetry_hud(true, true, 520.0, 340.0));
+    assert!(!should_render_telemetry_hud(true, true, 1280.0, 500.0));
+    assert!(should_render_telemetry_hud(true, true, 1280.0, 520.0));
     assert!(should_render_telemetry_hud(true, true, 1280.0, 720.0));
     assert!(!should_render_telemetry_hud(false, false, 1280.0, 720.0));
 

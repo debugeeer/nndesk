@@ -56,6 +56,15 @@ pub struct ThemePalette {
     pub hud_accent: Hsla,
     pub hud_warning: Hsla,
     pub hud_danger: Hsla,
+    /// 遥测卡片独立于终端滚动胶囊的磨砂底色与语义令牌。
+    pub telemetry_hud_surface: Hsla,
+    pub telemetry_hud_border: Hsla,
+    pub telemetry_hud_divider: Hsla,
+    pub telemetry_hud_foreground: Hsla,
+    pub telemetry_hud_secondary: Hsla,
+    pub telemetry_hud_accent: Hsla,
+    pub telemetry_hud_warning: Hsla,
+    pub telemetry_hud_danger: Hsla,
     pub os_windows: Hsla,
     pub os_macos: Hsla,
     pub os_linux: Hsla,
@@ -78,7 +87,7 @@ pub fn resolve_palette(dark: bool) -> ThemePalette {
     }
 }
 
-/// 返回浅色模式语义色板，完全遵循 `design.md` §3.1 与 HTML 交互原型变量表。
+/// 返回浅色模式语义色板，遵循 `design.md` §3.1，并独立配置遥测 HUD 与终端胶囊令牌。
 fn light_palette() -> ThemePalette {
     let accent: Hsla = rgb(0x2563EB).into();
     let danger: Hsla = rgb(0xDC2626).into();
@@ -136,6 +145,15 @@ fn light_palette() -> ThemePalette {
         hud_accent: rgb(0x4ADE80).into(),
         hud_warning: rgb(0xFBBF24).into(),
         hud_danger: rgb(0xF87171).into(),
+        // 取容许上限，确保浅色危险语义字在白底合成时达到 4.5:1。
+        telemetry_hud_surface: hud_base.opacity(0.62),
+        telemetry_hud_border: white.opacity(0.09),
+        telemetry_hud_divider: white.opacity(0.06),
+        telemetry_hud_foreground: rgb(0xF8FAFC).into(),
+        telemetry_hud_secondary: rgb(0xF8FAFC).opacity(0.86).into(),
+        telemetry_hud_accent: rgb(0x4ADE80).opacity(0.85).into(),
+        telemetry_hud_warning: rgb(0xFEF08A).into(),
+        telemetry_hud_danger: rgb(0xFEE2E2).into(),
         os_windows: rgb(0x1D74F5).into(),
         os_macos: rgb(0x27272A).into(),
         os_linux: rgb(0xEA580C).into(),
@@ -165,7 +183,7 @@ fn light_palette() -> ThemePalette {
     }
 }
 
-/// 返回深色模式语义色板，完全遵循 `design.md` §3.1 与 HTML 交互原型变量表。
+/// 返回深色模式语义色板，遵循 `design.md` §3.1，并独立配置遥测 HUD 与终端胶囊令牌。
 fn dark_palette() -> ThemePalette {
     let accent: Hsla = rgb(0x3B82F6).into();
     let danger: Hsla = rgb(0xF87171).into();
@@ -225,6 +243,15 @@ fn dark_palette() -> ThemePalette {
         hud_accent: rgb(0x4ADE80).into(),
         hud_warning: rgb(0xFBBF24).into(),
         hud_danger: rgb(0xF87171).into(),
+        // 取容许上限，确保浅色危险语义字在白底合成时达到 4.5:1。
+        telemetry_hud_surface: hud_base.opacity(0.62),
+        telemetry_hud_border: white.opacity(0.09),
+        telemetry_hud_divider: white.opacity(0.06),
+        telemetry_hud_foreground: rgb(0xF8FAFC).into(),
+        telemetry_hud_secondary: rgb(0xF8FAFC).opacity(0.86).into(),
+        telemetry_hud_accent: rgb(0x4ADE80).opacity(0.85).into(),
+        telemetry_hud_warning: rgb(0xFEF08A).into(),
+        telemetry_hud_danger: rgb(0xFEE2E2).into(),
         os_windows: rgb(0x1D74F5).into(),
         os_macos: rgb(0x3F3F46).into(),
         os_linux: rgb(0xEA580C).into(),

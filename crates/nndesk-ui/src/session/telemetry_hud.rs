@@ -90,7 +90,7 @@ pub fn format_hud_resolution_summary(
 
 /// 判定当前视口与弹层状态下是否应渲染右下角性能遥测浮窗（HUD）：
 /// - 用户关闭 HUD 时不渲染；
-/// - 展开菜单且视口处于紧凑小窗尺寸（`< 680×460`）时自动避让隐藏，菜单收起立即恢复。
+/// - 展开菜单且视口小于 `680×520` 时隐藏，避免与控制中心的底部预留区产生重叠。
 pub fn should_render_telemetry_hud(
     hud_visible: bool,
     has_open_overlay: bool,
@@ -100,12 +100,19 @@ pub fn should_render_telemetry_hud(
     if !hud_visible {
         return false;
     }
-    if has_open_overlay && (viewport_width < 680.0 || viewport_height < 460.0) {
+    if has_open_overlay
+        && (viewport_width < TELEMETRY_HUD_OVERLAY_MIN_WIDTH_PX
+            || viewport_height < TELEMETRY_HUD_OVERLAY_MIN_HEIGHT_PX)
+    {
         return false;
     }
     true
 }
 
+/// 菜单打开时，窄于此宽度的视口隐藏右下角 HUD。
+pub const TELEMETRY_HUD_OVERLAY_MIN_WIDTH_PX: f32 = 680.0;
+/// 菜单打开时，低于此高度的视口隐藏右下角 HUD，并与控制中心净空阈值共用。
+pub const TELEMETRY_HUD_OVERLAY_MIN_HEIGHT_PX: f32 = 520.0;
 /// 性能遥测浮窗（HUD）在标准高度视口中预留给右下角卡片的垂直净空（卡片高度 + 底边距 + 呼吸间距）。
 pub const TELEMETRY_HUD_BOTTOM_RESERVE_PX: f32 = 144.0;
 
@@ -123,7 +130,7 @@ pub const fn format_hud_path_badge(
     }
 }
 
-/// 渲染位于画布右下角的 nnDesk 原创紧凑磨砂双列性能遥测卡片（鼠标事件完全穿透）。
+/// 渲染右下角 click-through 遥测卡片，使用独立低透明度令牌保持桌面可见且不影响终端 HUD。
 ///
 /// 始终稳固锚定在画布右下角（`right: 12px`, `bottom: 18px`），绝不因控制中心展开而漂移至屏幕中央。
 pub fn render(
@@ -134,13 +141,18 @@ pub fn render(
 ) -> AnyElement {
     let (path_text, suffix) =
         format_hud_path_badge(telemetry.path_kind, telemetry.p2p_upgrade_phase);
-    let path_color = match telemetry.path_kind {
-        TransportPathKind::DirectLan | TransportPathKind::DirectWan => theme.hud_accent,
-        TransportPathKind::Relay => theme.hud_warning,
-        TransportPathKind::Connecting => theme.subtle,
+    let is_connecting = telemetry.path_kind == TransportPathKind::Connecting;
+    let path_dot_color = match telemetry.path_kind {
+        TransportPathKind::DirectLan | TransportPathKind::DirectWan => theme.telemetry_hud_accent,
+        TransportPathKind::Relay => theme.telemetry_hud_warning,
+        TransportPathKind::Connecting => theme.telemetry_hud_secondary,
+    };
+    let path_text_color = if is_connecting {
+        theme.telemetry_hud_secondary
+    } else {
+        theme.telemetry_hud_foreground.opacity(0.92)
     };
 
-    let is_connecting = telemetry.path_kind == TransportPathKind::Connecting;
     let fps_text = if is_connecting {
         "--".to_owned()
     } else {
@@ -164,12 +176,12 @@ pub fn render(
         format!("{frame_ms:.1} ms")
     };
     let frm_color = if is_connecting {
-        theme.hud_foreground
+        theme.telemetry_hud_foreground
     } else {
         match classify_frame_delay_severity(frame_ms) {
-            FrameDelaySeverity::Normal => theme.hud_foreground,
-            FrameDelaySeverity::Warning => theme.hud_warning,
-            FrameDelaySeverity::Critical => theme.hud_danger,
+            FrameDelaySeverity::Normal => theme.telemetry_hud_foreground,
+            FrameDelaySeverity::Warning => theme.telemetry_hud_warning,
+            FrameDelaySeverity::Critical => theme.telemetry_hud_danger,
         }
     };
 
@@ -180,13 +192,13 @@ pub fn render(
         format!("{loss_pct:.1}%")
     };
     let loss_color = if is_connecting {
-        theme.hud_foreground
+        theme.telemetry_hud_foreground
     } else if loss_pct >= 5.0 {
-        theme.hud_danger
+        theme.telemetry_hud_danger
     } else if loss_pct >= 2.0 {
-        theme.hud_warning
+        theme.telemetry_hud_warning
     } else {
-        theme.hud_foreground
+        theme.telemetry_hud_foreground
     };
 
     let mode_text = if is_connecting {
@@ -194,30 +206,30 @@ pub fn render(
     } else {
         format_hud_resolution_summary(effective_res, telemetry)
     };
-    let label_color = theme.hud_foreground.opacity(0.62);
+    let label_color = theme.telemetry_hud_secondary;
 
     div()
         .id("session-telemetry-hud")
         .absolute()
         .right(px(12.0))
         .bottom(px(18.0))
-        .w(px(296.0))
-        .px(px(11.0))
-        .py(px(8.0))
+        .w(px(276.0))
+        .px(px(9.5))
+        .py(px(6.5))
         .rounded(theme.radius_panel)
         .border_1()
-        .border_color(theme.hud_border)
-        .bg(theme.hud_surface)
-        .text_color(theme.hud_foreground)
+        .border_color(theme.telemetry_hud_border)
+        .bg(theme.telemetry_hud_surface)
+        .text_color(theme.telemetry_hud_foreground)
         .flex()
         .flex_col()
-        .gap(px(5.0))
+        .gap(px(4.0))
         // 顶部状态条：链路状态色点 + 路径标签 + 右对齐等宽计时
         .child(
             div()
-                .pb(px(5.0))
+                .pb(px(4.0))
                 .border_b_1()
-                .border_color(theme.hud_border)
+                .border_color(theme.telemetry_hud_divider)
                 .flex()
                 .items_center()
                 .justify_between()
@@ -229,17 +241,17 @@ pub fn render(
                         .gap(px(6.0))
                         .child(
                             div()
-                                .w(px(6.5))
-                                .h(px(6.5))
+                                .w(px(5.5))
+                                .h(px(5.5))
                                 .rounded_full()
-                                .bg(path_color)
+                                .bg(path_dot_color)
                                 .flex_shrink_0(),
                         )
                         .child(
                             div()
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(path_color)
+                                .text_color(path_text_color)
                                 .child(path_text),
                         )
                         .when_some(suffix, |row, suffix| {
@@ -255,7 +267,7 @@ pub fn render(
                     div()
                         .font_family(ThemeTokens::mono_font_family())
                         .text_size(px(11.0))
-                        .text_color(theme.hud_foreground.opacity(0.88))
+                        .text_color(theme.telemetry_hud_foreground.opacity(0.92))
                         .child(elapsed_text),
                 ),
         )
@@ -269,13 +281,13 @@ pub fn render(
                     "帧率",
                     fps_text,
                     label_color,
-                    theme.hud_foreground,
+                    theme.telemetry_hud_foreground,
                 ))
                 .child(hud_metric_cell(
                     "码率",
                     bitrate_text,
                     label_color,
-                    theme.hud_foreground,
+                    theme.telemetry_hud_foreground,
                 )),
         )
         .child(
@@ -287,7 +299,7 @@ pub fn render(
                     "延迟",
                     rtt_text,
                     label_color,
-                    theme.hud_foreground,
+                    theme.telemetry_hud_foreground,
                 ))
                 .child(hud_metric_cell("帧耗时", frm_text, label_color, frm_color)),
         )
@@ -331,7 +343,7 @@ pub fn render(
                                 .truncate()
                                 .font_family(ThemeTokens::mono_font_family())
                                 .text_size(px(10.5))
-                                .text_color(theme.hud_foreground.opacity(0.92))
+                                .text_color(theme.telemetry_hud_foreground.opacity(0.92))
                                 .child(mode_text),
                         ),
                 ),

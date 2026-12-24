@@ -102,6 +102,62 @@ fn light_and_dark_palettes_meet_wcag_aa_contrast_targets() {
     }
 }
 
+/// 回归验证遥测 HUD 令牌在浅/深主题下的半透明合成对比度，覆盖白、灰、黑桌面底色。
+#[test]
+fn telemetry_hud_tokens_meet_composited_contrast_targets_in_both_themes() {
+    use gpui_kit::{Hsla, Rgba, rgb};
+
+    for dark in [false, true] {
+        let tokens = ThemeTokens::from_dark(dark, px(16.0));
+        let mode = if dark { "dark" } else { "light" };
+        assert!(
+            (0.54..=0.62).contains(&tokens.telemetry_hud_surface.a),
+            "{mode}: telemetry_hud_surface alpha {:.4} is outside 0.54..=0.62",
+            tokens.telemetry_hud_surface.a
+        );
+        assert!(
+            tokens.telemetry_hud_surface.a < tokens.hud_surface.a,
+            "{mode}: telemetry_hud_surface alpha {:.4} must be below terminal hud_surface {:.4}",
+            tokens.telemetry_hud_surface.a,
+            tokens.hud_surface.a
+        );
+
+        let backgrounds: [(&str, Hsla); 3] = [
+            ("white", rgb(0xFFFFFF).into()),
+            ("gray", rgb(0x808080).into()),
+            ("black", rgb(0x000000).into()),
+        ];
+        for (background_label, background) in backgrounds {
+            let composited_surface: Hsla = Rgba::from(background)
+                .blend(Rgba::from(tokens.telemetry_hud_surface))
+                .into();
+            for (token_label, foreground) in [
+                ("foreground", tokens.telemetry_hud_foreground),
+                ("warning", tokens.telemetry_hud_warning),
+                ("danger", tokens.telemetry_hud_danger),
+            ] {
+                let ratio = contrast_ratio(foreground, composited_surface);
+                assert!(
+                    ratio >= 4.5,
+                    "{mode}: telemetry_hud_{token_label} on {background_label} composited surface contrast {ratio:.4} < 4.5"
+                );
+            }
+            if background_label == "white" || background_label == "black" {
+                let ratio = contrast_ratio(tokens.telemetry_hud_secondary, composited_surface);
+                let minimum = if background_label == "white" {
+                    3.8
+                } else {
+                    10.0
+                };
+                assert!(
+                    ratio >= minimum,
+                    "{mode}: telemetry_hud_secondary on {background_label} composited surface contrast {ratio:.4} < {minimum:.1}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn theme_preference_resolves_system_appearance_and_motion_gate() {
     assert!(!resolve_is_dark(

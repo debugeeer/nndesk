@@ -86,6 +86,15 @@ pub struct ThemeTokens {
     pub hud_accent: Hsla,
     pub hud_warning: Hsla,
     pub hud_danger: Hsla,
+    /// 与终端滚动胶囊分离，供遥测卡片独立控制透明度和文字层级。
+    pub telemetry_hud_surface: Hsla,
+    pub telemetry_hud_border: Hsla,
+    pub telemetry_hud_divider: Hsla,
+    pub telemetry_hud_foreground: Hsla,
+    pub telemetry_hud_secondary: Hsla,
+    pub telemetry_hud_accent: Hsla,
+    pub telemetry_hud_warning: Hsla,
+    pub telemetry_hud_danger: Hsla,
     pub os_windows: Hsla,
     pub os_macos: Hsla,
     pub os_linux: Hsla,
@@ -115,7 +124,7 @@ impl ThemeTokens {
         Self::from_dark(dark, px(16.0))
     }
 
-    /// 按明确明暗布尔值与基准 `rem` 尺寸构造语义令牌，供预览、渲染与对比度测试共享。
+    /// 按明暗模式与基准 `rem` 构造共享语义令牌，供预览、渲染和对比度测试使用，并隔离两类 HUD 色值。
     pub fn from_dark(dark: bool, rem_size: Pixels) -> Self {
         let colors = resolve_palette(dark);
         let scale = (rem_size.as_f32() / 16.0).clamp(0.75, 2.0);
@@ -166,6 +175,14 @@ impl ThemeTokens {
             hud_accent: colors.hud_accent,
             hud_warning: colors.hud_warning,
             hud_danger: colors.hud_danger,
+            telemetry_hud_surface: colors.telemetry_hud_surface,
+            telemetry_hud_border: colors.telemetry_hud_border,
+            telemetry_hud_divider: colors.telemetry_hud_divider,
+            telemetry_hud_foreground: colors.telemetry_hud_foreground,
+            telemetry_hud_secondary: colors.telemetry_hud_secondary,
+            telemetry_hud_accent: colors.telemetry_hud_accent,
+            telemetry_hud_warning: colors.telemetry_hud_warning,
+            telemetry_hud_danger: colors.telemetry_hud_danger,
             os_windows: colors.os_windows,
             os_macos: colors.os_macos,
             os_linux: colors.os_linux,

@@ -211,7 +211,10 @@ pub fn compute_control_center_panel_geometry_with_hud(
     } else {
         topbar_height_px + 4.0
     };
-    let bottom_margin = if reserve_bottom_hud && !fullscreen && vh >= 520.0 {
+    let bottom_margin = if reserve_bottom_hud
+        && !fullscreen
+        && vh >= crate::session::telemetry_hud::TELEMETRY_HUD_OVERLAY_MIN_HEIGHT_PX
+    {
         crate::session::telemetry_hud::TELEMETRY_HUD_BOTTOM_RESERVE_PX
     } else {
         24.0
