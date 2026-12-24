@@ -44,6 +44,7 @@ pub use standalone::StandaloneCommand;
 use terminals::{open_or_focus_terminal_window, refresh_all_window_themes};
 
 use crate::{
+    LaunchMode,
     runtime::{DesktopRuntime, WindowCommand},
     session_bridge::{record_gui_thread, sync_system_cursor_visibility},
     single_instance::SingleInstanceShutdownHandle,
@@ -82,10 +83,27 @@ pub(crate) struct WindowRegistry {
     pub(crate) was_controlled: Rc<Cell<bool>>,
 }
 
-/// 启动原生 GPUI 事件循环，打开主控制台并统一同步托盘、窗口命令与后台被控状态。
+/// 以默认交互式模式启动原生 GPUI 事件循环（兼容旧调用方）。
 pub fn run_native_windows(
     desktop_runtime: Arc<DesktopRuntime>,
     single_instance_shutdown: Option<SingleInstanceShutdownHandle>,
+) {
+    run_native_windows_with_mode(
+        desktop_runtime,
+        single_instance_shutdown,
+        LaunchMode::Interactive,
+    );
+}
+
+/// 启动原生 GPUI 事件循环：
+/// - 托盘可用且非隔离验收模式时切换为 `QuitMode::Explicit`，确保主控台未打开或隐藏时关闭子窗口绝不退出进程；
+/// - 静默启动模式（`MinimizedToTray`）仅在托盘成功创建且非验收模式时延迟创建主控制台窗口；
+/// - 应用级唯一 1 秒节拍同时承担后台设备刷新、主控制台快照刷新（若存活）与托盘入站状态同步，
+///   彻底避免随窗口反复开合重复派生定时器。
+pub fn run_native_windows_with_mode(
+    desktop_runtime: Arc<DesktopRuntime>,
+    single_instance_shutdown: Option<SingleInstanceShutdownHandle>,
+    launch_mode: LaunchMode,
 ) {
     record_gui_thread();
     crate::win_taskbar_identity::apply_process_taskbar_identity();
@@ -125,6 +143,11 @@ pub fn run_native_windows(
             None
         };
         let tray_active = tray.is_some();
+        if tray_active && enable_tray {
+            // Windows/Linux 默认在最后一个窗口关闭时自动退出；托盘常驻模式下主控制台可未创建或已隐藏，
+            // 必须切换为显式退出模式，防止关闭会话/文件传输/终端窗意外终止后台驻留进程。
+            cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
+        }
         macos_menu::install_platform_app_menus(
             Rc::clone(&registry),
             Rc::clone(&quitting),
@@ -133,13 +156,16 @@ pub fn run_native_windows(
             cx,
         );
 
-        if !open_console_window(
-            Arc::clone(&desktop_runtime),
-            &registry,
-            &quitting,
-            tray_active,
-            cx,
-        ) {
+        let start_silent = launch_mode == LaunchMode::MinimizedToTray && tray_active && enable_tray;
+        if !start_silent
+            && !open_console_window(
+                Arc::clone(&desktop_runtime),
+                &registry,
+                &quitting,
+                tray_active,
+                cx,
+            )
+        {
             cx.quit();
             return;
         }
@@ -233,14 +259,36 @@ pub fn run_native_windows(
                 }
                 if last_tray_retry.elapsed() >= Duration::from_secs(1) {
                     last_tray_retry = Instant::now();
-                    if let Some(tray_handle) = &tray_for_loop {
-                        let rt = Arc::clone(&rt_for_windows);
-                        let tray_handle = Rc::clone(tray_handle);
-                        app.update(|_cx| {
+                    let rt = Arc::clone(&rt_for_windows);
+                    let reg = Rc::clone(&reg_for_loop);
+                    let tray_handle = tray_for_loop.clone();
+                    app.update(|cx| {
+                        // 将 1 秒后台设备刷新与控制台快照刷新提升至应用级单循环，
+                        // 使静默驻留态与主控制台反复开合场景均保持唯一后台节拍。
+                        rt.trigger_background_devices_refresh();
+                        let console = { reg.borrow().console.clone() };
+                        if let Some((handle, weak_console)) = console {
+                            let console_alive = handle.update(cx, |_, _, cx| {
+                                weak_console
+                                    .update(cx, |view, cx| view.refresh_snapshots(cx))
+                                    .is_ok()
+                            });
+                            if !matches!(console_alive, Ok(true)) {
+                                let mut guard = reg.borrow_mut();
+                                if guard
+                                    .console
+                                    .as_ref()
+                                    .is_some_and(|(current, _)| *current == handle)
+                                {
+                                    guard.console = None;
+                                }
+                            }
+                        }
+                        if let Some(tray_handle) = tray_handle {
                             let controllers = rt.incoming_controller_snapshots();
                             tray_handle.sync_incoming_controllers(&controllers);
-                        });
-                    }
+                        }
+                    });
                 }
                 if let Some(rx) = &cmd_rx {
                     while let Ok(cmd) = rx.try_recv() {
@@ -286,7 +334,7 @@ pub fn run_native_windows(
     }
 }
 
-/// 打开主控制台窗口并以 1 秒节拍刷新活动入站会话；入站会话为空时仍保留后台设备刷新任务。
+/// 打开主控制台窗口（周期性设备与入站会话刷新已提升至应用级单轮询循环，避免重复派生定时器）。
 fn open_console_window(
     desktop_runtime: Arc<DesktopRuntime>,
     registry: &Rc<RefCell<WindowRegistry>>,
@@ -295,7 +343,6 @@ fn open_console_window(
     cx: &mut App,
 ) -> bool {
     let bridge = desktop_runtime.ui_bridge();
-    let rt_for_poll = Arc::clone(&desktop_runtime);
     let window_options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
@@ -323,24 +370,7 @@ fn open_console_window(
             }
         });
 
-        let entity = cx.new(|cx| MainConsoleView::new(bridge, window, cx));
-        let weak_console = entity.downgrade();
-        cx.spawn(async move |app| {
-            loop {
-                app.background_executor()
-                    .timer(Duration::from_secs(1))
-                    .await;
-                rt_for_poll.trigger_background_devices_refresh();
-                let alive = weak_console
-                    .update(app, |view, cx| view.refresh_snapshots(cx))
-                    .is_ok();
-                if !alive {
-                    break;
-                }
-            }
-        })
-        .detach();
-        entity
+        cx.new(|cx| MainConsoleView::new(bridge, window, cx))
     }) {
         Ok((any_handle, entity)) => {
             registry.borrow_mut().console = Some((any_handle, entity.downgrade()));

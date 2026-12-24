@@ -45,7 +45,7 @@ use nndesk_application::{
         audio::AudioEndpointPort,
         media::{DisplayInfo, VirtualDisplayPort},
         storage::{AppSettings, DeviceRepository, SecretVault, SettingsStore},
-        system::{HostPowerControlPort, PlatformPermissionPort, WakeOnLanPort},
+        system::{AutoStartMode, HostPowerControlPort, PlatformPermissionPort, WakeOnLanPort},
         terminal::PersistentTerminalPort,
         transport::{LanDiscovery, PeerTransport},
     },
@@ -259,11 +259,23 @@ impl DesktopRuntime {
             layout.root(),
             isolated_env,
         ));
-        if !isolated_env
-            && let Ok(actual) = prefs.is_auto_start_enabled()
-            && actual != settings.launch_on_startup
-        {
-            settings.launch_on_startup = actual;
+        if !isolated_env && let Ok(actual_mode) = prefs.current_auto_start_mode() {
+            if !actual_mode.is_enabled() && settings.launch_on_startup {
+                // 用户已在系统设置/注册表中手工禁用自启：保持 OS 现实状态，绝不强行重新注册。
+                settings.launch_on_startup = false;
+            } else if actual_mode.is_enabled() && settings.launch_on_startup {
+                let desired = AutoStartMode::from_flags(
+                    settings.launch_on_startup,
+                    settings.launch_minimized_on_startup,
+                );
+                if prefs.auto_start_needs_reconcile(desired).unwrap_or(false)
+                    && let Err(err) = prefs.apply_auto_start_mode(desired)
+                {
+                    warn!("启动对账更新开机自启命令行失败：{err}");
+                }
+            } else if actual_mode.is_enabled() && !settings.launch_on_startup {
+                settings.launch_on_startup = true;
+            }
         }
         let ui_prefs = prefs.ui_preferences();
         let (window_cmd_tx, window_cmd_rx) = unbounded();

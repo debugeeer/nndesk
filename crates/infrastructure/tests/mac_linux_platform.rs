@@ -18,7 +18,8 @@ use std::{
 use nndesk_application::{
     AppError,
     ports::system::{
-        AutoStartPort, HostPowerControlPort, PermissionStatus, RemotePowerAction, SleepInhibitPort,
+        AutoStartMode, AutoStartPort, HostPowerControlPort, PermissionStatus, RemotePowerAction,
+        SleepInhibitPort,
     },
 };
 use nndesk_infrastructure::{
@@ -29,12 +30,17 @@ use nndesk_infrastructure::{
     MAC_LAUNCH_AGENT_LABEL, MAC_SETTINGS_ACCESSIBILITY_URL, MAC_SETTINGS_AUDIO_CAPTURE_URL,
     MAC_SETTINGS_AUDIO_URL, MAC_SETTINGS_PRIVACY_ROOT_URL, MAC_SETTINGS_SCREEN_CAPTURE_URL,
     MacAutoStart, MacPowerControl, SessionInhibitProvider, TccPromptState, TccPromptTracker,
-    diagnose_linux_systemd_user_env, escape_desktop_exec_arg, escape_plist_xml,
-    escape_systemd_exec_arg, evaluate_linux_permissions, launch_agent_plist_path,
-    linux_host_capabilities, mac_host_capabilities, mac_permission_settings_url,
-    parse_pactl_muted_output, parse_wpctl_muted_output, render_launch_agent_plist,
-    render_systemd_user_unit, render_xdg_autostart_desktop, sanitize_linux_inhibit_reason,
-    sanitize_mac_assertion_reason, systemd_user_unit_path, xdg_autostart_desktop_path,
+    build_windows_autostart_command, classify_launch_agent_mode,
+    classify_windows_autostart_command, classify_xdg_desktop_mode, diagnose_linux_systemd_user_env,
+    escape_desktop_exec_arg, escape_plist_xml, escape_systemd_exec_arg, evaluate_linux_permissions,
+    launch_agent_plist_path, linux_desktop_needs_reconcile, linux_host_capabilities,
+    mac_host_capabilities, mac_launch_agent_needs_reconcile, mac_permission_settings_url,
+    parse_desktop_exec_line, parse_launch_agent_program_arguments, parse_pactl_muted_output,
+    parse_windows_autostart_parts, parse_windows_command_line, parse_wpctl_muted_output,
+    render_launch_agent_plist, render_systemd_user_unit, render_xdg_autostart_desktop,
+    sanitize_linux_inhibit_reason, sanitize_mac_assertion_reason, systemd_user_unit_path,
+    windows_autostart_command_for_mode, windows_autostart_needs_reconcile,
+    xdg_autostart_desktop_path,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -622,4 +628,190 @@ fn mac_virtual_display_probes_required_selectors_and_gates_optional_color_setter
             "optional color property {prop} must be assigned only inside {gate}"
         );
     }
+}
+
+/// 跨平台验证 Windows 自启命令行构建、解析往返（含空格、反斜杠与遗留未加引号 `.exe`）及对账判定。
+#[test]
+fn windows_autostart_command_roundtrip_and_reconcile_detection() -> TestResult {
+    let exe_with_spaces = Path::new(r"C:\Program Files\NNDesk Studio\nnDesk.exe");
+    let interactive_cmd =
+        windows_autostart_command_for_mode(exe_with_spaces, AutoStartMode::Interactive)?
+            .expect("interactive command");
+    let minimized_cmd =
+        windows_autostart_command_for_mode(exe_with_spaces, AutoStartMode::MinimizedToTray)?
+            .expect("minimized command");
+    assert_eq!(
+        windows_autostart_command_for_mode(exe_with_spaces, AutoStartMode::Disabled)?,
+        None
+    );
+
+    assert_eq!(
+        interactive_cmd,
+        r#""C:\Program Files\NNDesk Studio\nnDesk.exe""#
+    );
+    assert_eq!(
+        minimized_cmd,
+        r#""C:\Program Files\NNDesk Studio\nnDesk.exe" --minimized"#
+    );
+
+    assert_eq!(
+        parse_windows_command_line(&minimized_cmd),
+        vec![
+            r"C:\Program Files\NNDesk Studio\nnDesk.exe".to_owned(),
+            "--minimized".to_owned()
+        ]
+    );
+    assert_eq!(
+        classify_windows_autostart_command(&interactive_cmd),
+        AutoStartMode::Interactive
+    );
+    assert_eq!(
+        classify_windows_autostart_command(&minimized_cmd),
+        AutoStartMode::MinimizedToTray
+    );
+    assert_eq!(
+        classify_windows_autostart_command(r#"C:\Program Files\NNDesk\nnDesk.exe --tray"#),
+        AutoStartMode::MinimizedToTray
+    );
+    assert_eq!(
+        classify_windows_autostart_command(""),
+        AutoStartMode::Disabled
+    );
+
+    // 转义引号与尾部反斜杠往返一致。
+    let complex_cmd = build_windows_autostart_command(
+        Path::new(r#"C:\Tools\Dir\"Quote\"\nnDesk.exe"#),
+        &["--minimized".to_owned(), r"C:\data\".to_owned()],
+    )?;
+    let (parsed_exe, parsed_args) =
+        parse_windows_autostart_parts(&complex_cmd).expect("parse complex command");
+    assert_eq!(parsed_exe, r#"C:\Tools\Dir\"Quote\"\nnDesk.exe"#);
+    assert_eq!(
+        parsed_args,
+        vec!["--minimized".to_owned(), r"C:\data\".to_owned()]
+    );
+
+    // 对账：路径一致且参数匹配返回 false；旧路径、错误模式或遗留别名均返回 true。
+    assert!(!windows_autostart_needs_reconcile(
+        Some(&minimized_cmd),
+        exe_with_spaces,
+        AutoStartMode::MinimizedToTray
+    ));
+    assert!(windows_autostart_needs_reconcile(
+        Some(&interactive_cmd),
+        exe_with_spaces,
+        AutoStartMode::MinimizedToTray
+    ));
+    assert!(windows_autostart_needs_reconcile(
+        Some(r#""C:\Old Install\nnDesk.exe" --minimized"#),
+        exe_with_spaces,
+        AutoStartMode::MinimizedToTray
+    ));
+    assert!(windows_autostart_needs_reconcile(
+        Some(r#""C:\Program Files\NNDesk Studio\nnDesk.exe" --tray"#),
+        exe_with_spaces,
+        AutoStartMode::MinimizedToTray
+    ));
+    assert!(windows_autostart_needs_reconcile(
+        None,
+        exe_with_spaces,
+        AutoStartMode::Interactive
+    ));
+    assert!(windows_autostart_needs_reconcile(
+        Some(&interactive_cmd),
+        exe_with_spaces,
+        AutoStartMode::Disabled
+    ));
+    assert!(!windows_autostart_needs_reconcile(
+        None,
+        exe_with_spaces,
+        AutoStartMode::Disabled
+    ));
+    Ok(())
+}
+
+/// 跨平台验证 macOS LaunchAgent 与 Linux XDG `.desktop` 的 `AutoStartMode` 往返及对账检测。
+#[test]
+fn mac_and_linux_autostart_mode_roundtrip_and_reconcile() -> TestResult {
+    let temp = tempfile::tempdir()?;
+
+    // macOS LaunchAgent
+    let mac_exe = Path::new("/Applications/NNDesk & Co.app/Contents/MacOS/nnDesk");
+    let plist_path = temp.path().join(MAC_LAUNCH_AGENT_FILENAME);
+    let mac = MacAutoStart::with_paths(&plist_path, mac_exe, Vec::new());
+
+    assert_eq!(mac.current_mode()?, AutoStartMode::Disabled);
+    assert!(mac.needs_reconcile(AutoStartMode::MinimizedToTray)?);
+
+    mac.set_mode(AutoStartMode::MinimizedToTray)?;
+    assert_eq!(mac.current_mode()?, AutoStartMode::MinimizedToTray);
+    assert!(!mac.needs_reconcile(AutoStartMode::MinimizedToTray)?);
+    assert!(mac.needs_reconcile(AutoStartMode::Interactive)?);
+    let plist_xml = fs::read_to_string(&plist_path)?;
+    assert_eq!(
+        parse_launch_agent_program_arguments(&plist_xml),
+        Some(vec![
+            "/Applications/NNDesk & Co.app/Contents/MacOS/nnDesk".to_owned(),
+            "--minimized".to_owned(),
+        ])
+    );
+    assert_eq!(
+        classify_launch_agent_mode(&plist_xml),
+        AutoStartMode::MinimizedToTray
+    );
+    assert!(mac_launch_agent_needs_reconcile(
+        Some(&plist_xml),
+        Path::new("/Applications/Moved.app/Contents/MacOS/nnDesk"),
+        AutoStartMode::MinimizedToTray
+    ));
+
+    mac.set_mode(AutoStartMode::Interactive)?;
+    assert_eq!(mac.current_mode()?, AutoStartMode::Interactive);
+    assert!(!mac.needs_reconcile(AutoStartMode::Interactive)?);
+    mac.set_mode(AutoStartMode::Disabled)?;
+    assert_eq!(mac.current_mode()?, AutoStartMode::Disabled);
+    assert!(!mac.needs_reconcile(AutoStartMode::Disabled)?);
+
+    // Linux XDG `.desktop`
+    let linux_exe = Path::new("/opt/NNDesk App/nnDesk");
+    let desktop_path = temp.path().join(LINUX_AUTOSTART_DESKTOP_FILENAME);
+    let linux = LinuxAutoStart::with_paths(&desktop_path, linux_exe, Vec::new());
+
+    assert_eq!(linux.current_mode()?, AutoStartMode::Disabled);
+    assert!(linux.needs_reconcile(AutoStartMode::MinimizedToTray)?);
+
+    linux.set_mode(AutoStartMode::MinimizedToTray)?;
+    assert_eq!(linux.current_mode()?, AutoStartMode::MinimizedToTray);
+    assert!(!linux.needs_reconcile(AutoStartMode::MinimizedToTray)?);
+    assert!(linux.needs_reconcile(AutoStartMode::Interactive)?);
+    let desktop_text = fs::read_to_string(&desktop_path)?;
+    assert_eq!(
+        parse_desktop_exec_line(&desktop_text),
+        Some(vec![
+            "/opt/NNDesk App/nnDesk".to_owned(),
+            "--minimized".to_owned(),
+        ])
+    );
+    assert_eq!(
+        classify_xdg_desktop_mode(&desktop_text),
+        AutoStartMode::MinimizedToTray
+    );
+    assert_eq!(
+        classify_xdg_desktop_mode(&format!("{desktop_text}\nHidden=true\n")),
+        AutoStartMode::Disabled
+    );
+    assert!(linux_desktop_needs_reconcile(
+        Some(&desktop_text),
+        Path::new("/usr/bin/nnDesk"),
+        AutoStartMode::MinimizedToTray
+    ));
+
+    linux.set_mode(AutoStartMode::Interactive)?;
+    assert_eq!(linux.current_mode()?, AutoStartMode::Interactive);
+    assert!(!linux.needs_reconcile(AutoStartMode::Interactive)?);
+    linux.set_mode(AutoStartMode::Disabled)?;
+    assert_eq!(linux.current_mode()?, AutoStartMode::Disabled);
+    assert!(!linux.needs_reconcile(AutoStartMode::Disabled)?);
+
+    Ok(())
 }

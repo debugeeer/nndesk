@@ -26,7 +26,7 @@ use std::{
 use crossbeam_channel::Sender;
 use tracing::{info, warn};
 
-use crate::runtime::WindowCommand;
+use crate::{LaunchMode, runtime::WindowCommand};
 use lock::{
     OsInstanceLock, grant_foreground_activation_permission, open_private_write_file,
     try_acquire_os_lock,
@@ -34,6 +34,7 @@ use lock::{
 
 const IPC_FILE_NAME: &str = "nndesk-desktop.instance.ipc";
 const CMD_FOCUS_PREFIX: &str = "FOCUS ";
+const CMD_PING_PREFIX: &str = "PING ";
 const REPLY_OK: &str = "OK";
 const REPLY_SHUTTING_DOWN: &str = "SHUTTING_DOWN";
 const MAX_IPC_LINE_BYTES: usize = 256;
@@ -51,6 +52,8 @@ pub enum SingleInstanceOutcome {
     Primary(SingleInstanceGuard),
     /// 已有主实例在运行并已成功收到前置窗口唤醒请求，当前重复进程应立即安静退出。
     ActivatedExisting { primary_pid: u32 },
+    /// 已有主实例在运行且静默启动模式仅完成 `PING` 探活（未请求前置窗口），当前重复进程应立即安静退出。
+    AlreadyRunningSilent { primary_pid: u32 },
     /// 已有主实例持有锁，但在有界宽限内既未响应唤醒也未释放锁；调用方应记录告警并退出，避免双实例破坏数据。
     AlreadyRunningUnreachable,
 }
@@ -107,20 +110,46 @@ struct IpcEndpointRecord {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WakeupAttempt {
     Activated { primary_pid: u32 },
+    SilentExisting { primary_pid: u32 },
     PrimaryShuttingDown,
     Unavailable,
 }
 
 impl SingleInstanceGuard {
-    /// 以默认超时尝试获取指定数据目录的单实例锁；若已有实例运行则自动唤醒其主控制台窗口。
+    /// 以默认超时与交互式模式尝试获取指定数据目录的单实例锁；若已有实例运行则自动唤醒其主控制台窗口。
     pub fn acquire_or_activate(data_root: &Path) -> io::Result<SingleInstanceOutcome> {
-        Self::acquire_or_activate_with_timeout(data_root, DEFAULT_ACQUIRE_TIMEOUT)
+        Self::acquire_or_activate_with_timeout_and_mode(
+            data_root,
+            DEFAULT_ACQUIRE_TIMEOUT,
+            LaunchMode::Interactive,
+        )
     }
 
-    /// 以显式超时尝试获取指定数据目录的单实例锁（供生产入口与快速确定性集成测试复用）。
+    /// 以默认超时与显式启动模式尝试获取单实例锁（静默模式仅发 `PING` 探活，绝不唤醒已有主窗口）。
+    pub fn acquire_or_activate_with_mode(
+        data_root: &Path,
+        launch_mode: LaunchMode,
+    ) -> io::Result<SingleInstanceOutcome> {
+        Self::acquire_or_activate_with_timeout_and_mode(
+            data_root,
+            DEFAULT_ACQUIRE_TIMEOUT,
+            launch_mode,
+        )
+    }
+
+    /// 以显式超时与交互式模式尝试获取指定数据目录的单实例锁（供既有调用方与确定性集成测试复用）。
     pub fn acquire_or_activate_with_timeout(
         data_root: &Path,
         timeout: Duration,
+    ) -> io::Result<SingleInstanceOutcome> {
+        Self::acquire_or_activate_with_timeout_and_mode(data_root, timeout, LaunchMode::Interactive)
+    }
+
+    /// 以显式超时与启动模式尝试获取单实例锁；当已有实例处于 `ShuttingDown` 时两类模式均等待其退出后接管。
+    pub fn acquire_or_activate_with_timeout_and_mode(
+        data_root: &Path,
+        timeout: Duration,
+        launch_mode: LaunchMode,
     ) -> io::Result<SingleInstanceOutcome> {
         fs::create_dir_all(data_root)?;
         let scope_key = instance_scope_key(data_root);
@@ -133,9 +162,12 @@ impl SingleInstanceGuard {
                     .map(SingleInstanceOutcome::Primary);
             }
 
-            match try_wake_existing_instance(&ipc_path) {
+            match try_contact_existing_instance(&ipc_path, launch_mode) {
                 WakeupAttempt::Activated { primary_pid } => {
                     return Ok(SingleInstanceOutcome::ActivatedExisting { primary_pid });
+                }
+                WakeupAttempt::SilentExisting { primary_pid } => {
+                    return Ok(SingleInstanceOutcome::AlreadyRunningSilent { primary_pid });
                 }
                 WakeupAttempt::PrimaryShuttingDown => {
                     if Instant::now() >= deadline {
@@ -360,22 +392,40 @@ fn run_wakeup_listener(
         let Some(line) = read_bounded_line(&stream) else {
             continue;
         };
-        let Some(provided_token) = line.trim().strip_prefix(CMD_FOCUS_PREFIX) else {
+        let trimmed = line.trim();
+        let (is_ping, provided_token) = if let Some(tok) = trimmed.strip_prefix(CMD_FOCUS_PREFIX) {
+            (false, tok)
+        } else if let Some(tok) = trimmed.strip_prefix(CMD_PING_PREFIX) {
+            (true, tok)
+        } else {
             continue;
         };
         if !constant_time_eq(provided_token.as_bytes(), expected_token.as_bytes()) {
-            warn!("忽略携带无效令牌的本机单实例唤醒请求");
+            warn!("忽略携带无效令牌的本机单实例唤醒/探活请求");
             continue;
         }
 
-        let reply = if dispatch_focus_request(&state) {
-            REPLY_OK
+        let alive = if is_ping {
+            check_ping_request(&state)
         } else {
-            REPLY_SHUTTING_DOWN
+            dispatch_focus_request(&state)
         };
+        let reply = if alive { REPLY_OK } else { REPLY_SHUTTING_DOWN };
         let _ = writeln!(stream, "{reply}");
         let _ = stream.flush();
     }
+}
+
+/// 在单锁状态机内原子响应静默 `PING` 探活：仅区分存活与退出中，绝不置位 `pending_focus` 或发送窗口前置命令。
+fn check_ping_request(state: &ListenerSharedState) -> bool {
+    let guard = state
+        .lifecycle
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    matches!(
+        &*guard,
+        WakeupLifecycle::Starting { .. } | WakeupLifecycle::Ready(_)
+    )
 }
 
 /// 在单锁状态机内原子处理唤醒请求：返回 `true` 表示已投递或已缓冲，返回 `false` 表示主实例已进入退出阶段。
@@ -402,8 +452,8 @@ fn dispatch_focus_request(state: &ListenerSharedState) -> bool {
     }
 }
 
-/// 次实例尝试连接已有主实例并请求前置其主控制台窗口。
-fn try_wake_existing_instance(ipc_path: &Path) -> WakeupAttempt {
+/// 次实例尝试连接已有主实例：交互式模式交接前台激活权并发送 `FOCUS`；静默模式绝不授权前台并仅发送 `PING`。
+fn try_contact_existing_instance(ipc_path: &Path, launch_mode: LaunchMode) -> WakeupAttempt {
     let Some(record) = read_ipc_record(ipc_path) else {
         return WakeupAttempt::Unavailable;
     };
@@ -414,24 +464,41 @@ fn try_wake_existing_instance(ipc_path: &Path) -> WakeupAttempt {
     let _ = stream.set_read_timeout(Some(IPC_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
 
-    // Windows 下须在主实例调用 `SetForegroundWindow` 之前由当前刚启动的次实例交接前台激活权，
-    // 否则系统前台锁会拦截后台主实例弹窗，仅闪烁任务栏图标而不真正前置。
-    grant_foreground_activation_permission(record.pid);
+    let cmd_prefix = match launch_mode {
+        LaunchMode::Interactive => {
+            // Windows 下须在主实例调用 `SetForegroundWindow` 之前由当前刚启动的次实例交接前台激活权，
+            // 否则系统前台锁会拦截后台主实例弹窗，仅闪烁任务栏图标而不真正前置。
+            grant_foreground_activation_permission(record.pid);
+            CMD_FOCUS_PREFIX
+        }
+        LaunchMode::MinimizedToTray => CMD_PING_PREFIX,
+    };
 
-    if writeln!(stream, "{CMD_FOCUS_PREFIX}{}", record.token).is_err() || stream.flush().is_err() {
+    if writeln!(stream, "{cmd_prefix}{}", record.token).is_err() || stream.flush().is_err() {
         return WakeupAttempt::Unavailable;
     }
 
     match read_bounded_line(&stream).as_deref().map(str::trim) {
-        Some(REPLY_OK) => {
-            info!(
-                primary_pid = record.pid,
-                "已通过单实例本机 IPC 唤醒运行中的 nnDesk 主控制台窗口"
-            );
-            WakeupAttempt::Activated {
-                primary_pid: record.pid,
+        Some(REPLY_OK) => match launch_mode {
+            LaunchMode::Interactive => {
+                info!(
+                    primary_pid = record.pid,
+                    "已通过单实例本机 IPC 唤醒运行中的 nnDesk 主控制台窗口"
+                );
+                WakeupAttempt::Activated {
+                    primary_pid: record.pid,
+                }
             }
-        }
+            LaunchMode::MinimizedToTray => {
+                info!(
+                    primary_pid = record.pid,
+                    "已通过单实例本机 IPC 确认已有 nnDesk 实例运行（静默探活，未唤醒窗口）"
+                );
+                WakeupAttempt::SilentExisting {
+                    primary_pid: record.pid,
+                }
+            }
+        },
         Some(REPLY_SHUTTING_DOWN) => WakeupAttempt::PrimaryShuttingDown,
         _ => WakeupAttempt::Unavailable,
     }

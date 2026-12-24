@@ -127,13 +127,15 @@ impl AccountSyncManager {
         if let Some(rt) = &runtime {
             rt.commit_advertised_relay_settings(saved.clone());
         } else {
-            // 无运行时时同步缓存，但保留内存中已与 OS 对账的自启状态，避免后台设备名回拉覆盖。
+            // 无运行时时同步缓存，但保留内存中已与 OS 对账的自启与静默标志，避免后台设备名回拉覆盖。
             let mut updated = saved.clone();
-            updated.launch_on_startup = self
+            let cached = self
                 .cached_settings
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .launch_on_startup;
+                .unwrap_or_else(|p| p.into_inner());
+            updated.launch_on_startup = cached.launch_on_startup;
+            updated.launch_minimized_on_startup = cached.launch_minimized_on_startup;
+            drop(cached);
             *self
                 .cached_settings
                 .lock()

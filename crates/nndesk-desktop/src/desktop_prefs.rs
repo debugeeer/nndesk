@@ -19,7 +19,7 @@ use std::{
 
 use nndesk_application::{
     ShareTicket,
-    ports::system::{AutoStartPort, SleepInhibitPort},
+    ports::system::{AutoStartMode, AutoStartPort, SleepInhibitPort},
 };
 use nndesk_domain::{DeviceId, EndpointIdentity, PortMappingRule};
 use nndesk_infrastructure::{CONFIG_ROOT_ENV_VAR, create_auto_start, create_sleep_inhibitor};
@@ -748,27 +748,53 @@ impl DesktopPrefsManager {
 
     /// 只读查询当前操作系统开机自启实际状态；隔离模式下跳过真实系统查询并返回错误，供启动对账使用。
     pub fn is_auto_start_enabled(&self) -> Result<bool, String> {
+        self.current_auto_start_mode()
+            .map(AutoStartMode::is_enabled)
+    }
+
+    /// 只读查询当前操作系统登记的开机自启模式；隔离模式下跳过真实系统查询并返回错误，供启动对账使用。
+    pub fn current_auto_start_mode(&self) -> Result<AutoStartMode, String> {
         if !self.allow_auto_start_in_test.load(Ordering::Acquire)
             && (self.skip_os_side_effects || is_isolated_config_root())
         {
             return Err("隔离测试环境跳过读取宿主机开机自启状态".to_owned());
         }
         let auto_start = Arc::clone(&self.auto_start.lock().unwrap_or_else(|p| p.into_inner()));
-        auto_start.is_enabled().map_err(|err| err.to_string())
+        auto_start.current_mode().map_err(|err| err.to_string())
     }
 
-    /// 将「开机自动启动」开关同步至跨平台 `AutoStartPort`（Windows Registry / macOS LaunchAgent / Linux XDG Autostart），
-    /// 隔离测试模式跳过宿主机写入，正式环境失败时如实返回可读错误。
+    /// 判断当前操作系统开机自启登记是否需要按期望模式与当前可执行文件路径重新写入对账。
+    pub fn auto_start_needs_reconcile(&self, desired: AutoStartMode) -> Result<bool, String> {
+        if !self.allow_auto_start_in_test.load(Ordering::Acquire)
+            && (self.skip_os_side_effects || is_isolated_config_root())
+        {
+            return Ok(false);
+        }
+        let auto_start = Arc::clone(&self.auto_start.lock().unwrap_or_else(|p| p.into_inner()));
+        auto_start
+            .needs_reconcile(desired)
+            .map_err(|err| err.to_string())
+    }
+
+    /// 将「开机自动启动」开关同步至跨平台 `AutoStartPort`（兼容旧调用方，映射为 `Interactive`/`Disabled`）。
     pub fn apply_auto_start(&self, enabled: bool) -> Result<(), String> {
+        self.apply_auto_start_mode(if enabled {
+            AutoStartMode::Interactive
+        } else {
+            AutoStartMode::Disabled
+        })
+    }
+
+    /// 将指定 `AutoStartMode` 同步至跨平台 `AutoStartPort`（Windows Registry / macOS LaunchAgent / Linux XDG Autostart），
+    /// 隔离测试模式跳过宿主机写入，正式环境失败时如实返回可读错误。
+    pub fn apply_auto_start_mode(&self, mode: AutoStartMode) -> Result<(), String> {
         if !self.allow_auto_start_in_test.load(Ordering::Acquire)
             && (self.skip_os_side_effects || is_isolated_config_root())
         {
             return Ok(());
         }
         let auto_start = Arc::clone(&self.auto_start.lock().unwrap_or_else(|p| p.into_inner()));
-        auto_start
-            .set_enabled(enabled)
-            .map_err(|err| err.to_string())
+        auto_start.set_mode(mode).map_err(|err| err.to_string())
     }
 
     /// 调用跨平台 `SleepInhibitPort` 实时开关防休眠/防息屏，并在退出时自动释放抑制句柄。

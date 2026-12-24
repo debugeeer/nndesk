@@ -28,7 +28,9 @@ pub use crate::platform::{
     win_autostart_sleep::{
         WINDOWS_AUTOSTART_VALUE_NAME, WINDOWS_RUN_SUBKEY, WindowsAutoStart,
         WindowsPermissionChecker, WindowsSleepInhibitor, build_windows_autostart_command,
-        evaluate_windows_permissions,
+        classify_windows_autostart_command, evaluate_windows_permissions,
+        parse_windows_autostart_parts, parse_windows_command_line,
+        windows_autostart_command_for_mode, windows_autostart_needs_reconcile,
     },
     win_power_backend::{
         HostAudioMuteBaseline, SOFTWARE_SAS_ALLOW_ALL, SOFTWARE_SAS_ALLOW_EASE_OF_ACCESS,

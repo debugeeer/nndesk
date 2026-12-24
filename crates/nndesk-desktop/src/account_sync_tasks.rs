@@ -929,13 +929,15 @@ impl AccountSyncManager {
                         // 专用提交流程以已确认自启值更新基线，并避让队列中的 GUI 乐观草稿。
                         rt.commit_advertised_relay_settings(saved.clone());
                     } else {
-                        // 独立管理器或运行时已销毁时保留原有原始锁回退路径。
-                        let mut updated = saved.clone();
-                        updated.launch_on_startup = self
+                        // 独立管理器或运行时已销毁时保留原有原始锁回退路径（一并保留静默自启标志）。
+                        let cached = self
                             .cached_settings
                             .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .launch_on_startup;
+                            .unwrap_or_else(|p| p.into_inner());
+                        let mut updated = saved.clone();
+                        updated.launch_on_startup = cached.launch_on_startup;
+                        updated.launch_minimized_on_startup = cached.launch_minimized_on_startup;
+                        drop(cached);
                         *self
                             .cached_settings
                             .lock()

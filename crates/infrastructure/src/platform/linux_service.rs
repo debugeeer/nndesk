@@ -18,11 +18,16 @@ use std::{
 use nndesk_application::{
     AppError,
     ports::system::{
-        AutoStartPort, PermissionStatus, PlatformPermissionPort, PlatformPermissionState,
+        AutoStartMode, AutoStartPort, PermissionStatus, PlatformPermissionPort,
+        PlatformPermissionState,
     },
 };
 
-use crate::{error::InfraError, storage::atomic::atomic_write_file};
+use crate::{
+    error::InfraError,
+    platform::{autostart_args_request_minimized, normalize_autostart_args_for_mode},
+    storage::atomic::atomic_write_file,
+};
 
 /// XDG Autostart 桌面入口文件名（写入 `~/.config/autostart/nndesk.desktop`）。
 pub const LINUX_AUTOSTART_DESKTOP_FILENAME: &str = "nndesk.desktop";
@@ -132,6 +137,149 @@ pub fn render_xdg_autostart_desktop(
          X-GNOME-Autostart-enabled=true\n",
         exec = exec_parts.join(" ")
     ))
+}
+
+/// 按 FreeDesktop Desktop Entry 规范解析 `Exec=` 行参数列表（纯函数，可跨平台离线测试）。
+pub fn parse_desktop_exec_line(content: &str) -> Option<Vec<String>> {
+    let mut in_desktop_entry = false;
+    let mut exec_raw = None;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_desktop_entry = trimmed == "[Desktop Entry]";
+            continue;
+        }
+        if in_desktop_entry && let Some(value) = trimmed.strip_prefix("Exec=") {
+            exec_raw = Some(value.trim());
+            break;
+        }
+    }
+    let exec_raw = exec_raw?;
+    if exec_raw.is_empty() {
+        return None;
+    }
+
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut in_quotes = false;
+    let mut chars = exec_raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                in_token = true;
+            }
+            '\\' if in_quotes => {
+                if let Some(escaped) = chars.next() {
+                    current.push(escaped);
+                }
+                in_token = true;
+            }
+            '%' => {
+                if matches!(chars.peek(), Some('%')) {
+                    let _ = chars.next();
+                    current.push('%');
+                } else {
+                    current.push('%');
+                }
+                in_token = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if in_token {
+                    args.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            other => {
+                current.push(other);
+                in_token = true;
+            }
+        }
+    }
+    if in_token {
+        args.push(current);
+    }
+    (!args.is_empty()).then_some(args)
+}
+
+/// 判断 `.desktop` 文件的 `Hidden` 与 `X-GNOME-Autostart-enabled` 键是否允许自启动。
+fn is_xdg_desktop_entry_enabled(content: &str) -> bool {
+    let mut in_desktop_entry = false;
+    let mut hidden = false;
+    let mut gnome_enabled = true;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_desktop_entry = trimmed == "[Desktop Entry]";
+            continue;
+        }
+        if !in_desktop_entry {
+            continue;
+        }
+        if let Some(val) = trimmed.strip_prefix("Hidden=") {
+            hidden = val.trim().eq_ignore_ascii_case("true");
+        } else if let Some(val) = trimmed.strip_prefix("X-GNOME-Autostart-enabled=") {
+            gnome_enabled = !val.trim().eq_ignore_ascii_case("false");
+        }
+    }
+    !hidden && gnome_enabled
+}
+
+/// 根据 XDG Autostart `.desktop` 文件内容判定当前登记的自启模式（纯函数，可跨平台离线测试）。
+pub fn classify_xdg_desktop_mode(content: &str) -> AutoStartMode {
+    if !is_xdg_desktop_entry_enabled(content) {
+        return AutoStartMode::Disabled;
+    }
+    let Some(argv) = parse_desktop_exec_line(content) else {
+        return AutoStartMode::Disabled;
+    };
+    if autostart_args_request_minimized(&argv[1..]) {
+        AutoStartMode::MinimizedToTray
+    } else {
+        AutoStartMode::Interactive
+    }
+}
+
+/// 判断 Linux XDG `.desktop` 文件是否需要按期望可执行文件与自启模式重写对账。
+pub fn linux_desktop_needs_reconcile(
+    content: Option<&str>,
+    expected_exe: &Path,
+    desired: AutoStartMode,
+) -> bool {
+    linux_desktop_needs_reconcile_with_args(content, expected_exe, &[], desired)
+}
+
+/// 带基础自定义参数的 Linux XDG `.desktop` 对账判定。
+fn linux_desktop_needs_reconcile_with_args(
+    content: Option<&str>,
+    expected_exe: &Path,
+    base_args: &[String],
+    desired: AutoStartMode,
+) -> bool {
+    if !desired.is_enabled() {
+        return content.is_some();
+    }
+    let Some(content) = content else {
+        return true;
+    };
+    if !is_xdg_desktop_entry_enabled(content) {
+        return true;
+    }
+    let Some(expected_exe_str) = expected_exe.to_str() else {
+        return true;
+    };
+    let Some(argv) = parse_desktop_exec_line(content) else {
+        return true;
+    };
+    let expected_args = normalize_autostart_args_for_mode(base_args, desired);
+    !(argv[0] == expected_exe_str && argv[1..] == expected_args[..])
 }
 
 /// 按 systemd `ExecStart=` 引用规则转义单个命令行参数。
@@ -495,26 +643,26 @@ impl LinuxAutoStart {
     }
 }
 
-impl AutoStartPort for LinuxAutoStart {
-    /// 检查 XDG Autostart `.desktop` 文件是否存在。
-    fn is_enabled(&self) -> Result<bool, AppError> {
+impl LinuxAutoStart {
+    /// 读取 XDG Autostart `.desktop` 文件内容；文件不存在返回 `Ok(None)`。
+    fn read_desktop_optional(&self) -> Result<Option<String>, AppError> {
         let path = self.resolve_desktop_path().map_err(AppError::from)?;
-        match fs::symlink_metadata(&path) {
-            Ok(meta) => Ok(meta.is_file()),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        match fs::read_to_string(&path) {
+            Ok(content) => Ok(Some(content)),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
             Err(err) => Err(AppError::from(InfraError::storage_io(
-                "读取 Linux XDG Autostart 状态",
+                "读取 Linux XDG Autostart 配置",
                 err,
             ))),
         }
     }
 
-    /// 开启时原子写入 `~/.config/autostart/nndesk.desktop`；关闭时幂等删除。
-    fn set_enabled(&self, enabled: bool) -> Result<(), AppError> {
+    /// 以指定参数列表原子写入 `.desktop` 文件，或幂等删除。
+    fn write_or_remove_desktop(&self, args: Option<&[String]>) -> Result<(), AppError> {
         let desktop_path = self.resolve_desktop_path().map_err(AppError::from)?;
-        if enabled {
+        if let Some(args) = args {
             let exe = self.resolve_executable_path().map_err(AppError::from)?;
-            let content = render_xdg_autostart_desktop(&exe, &self.args).map_err(AppError::from)?;
+            let content = render_xdg_autostart_desktop(&exe, args).map_err(AppError::from)?;
             atomic_write_file(&desktop_path, content.as_bytes()).map_err(AppError::from)?;
         } else {
             match fs::remove_file(&desktop_path) {
@@ -529,6 +677,60 @@ impl AutoStartPort for LinuxAutoStart {
             }
         }
         Ok(())
+    }
+}
+
+impl AutoStartPort for LinuxAutoStart {
+    /// 检查 XDG Autostart `.desktop` 文件是否存在。
+    fn is_enabled(&self) -> Result<bool, AppError> {
+        let path = self.resolve_desktop_path().map_err(AppError::from)?;
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => Ok(meta.is_file()),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(AppError::from(InfraError::storage_io(
+                "读取 Linux XDG Autostart 状态",
+                err,
+            ))),
+        }
+    }
+
+    /// 开启时保留 `self.args` 原样原子写入 `~/.config/autostart/nndesk.desktop`；关闭时幂等删除。
+    fn set_enabled(&self, enabled: bool) -> Result<(), AppError> {
+        if enabled {
+            self.write_or_remove_desktop(Some(&self.args))
+        } else {
+            self.write_or_remove_desktop(None)
+        }
+    }
+
+    /// 读取并解析 `.desktop` 文件的 `Exec=` 行及启用标志以判定当前自启模式。
+    fn current_mode(&self) -> Result<AutoStartMode, AppError> {
+        let Some(content) = self.read_desktop_optional()? else {
+            return Ok(AutoStartMode::Disabled);
+        };
+        Ok(classify_xdg_desktop_mode(&content))
+    }
+
+    /// 按目标模式规范化静默启动参数并原子写入或移除 `.desktop` 文件。
+    fn set_mode(&self, mode: AutoStartMode) -> Result<(), AppError> {
+        if mode.is_enabled() {
+            let args = normalize_autostart_args_for_mode(&self.args, mode);
+            self.write_or_remove_desktop(Some(&args))
+        } else {
+            self.write_or_remove_desktop(None)
+        }
+    }
+
+    /// 校验 `.desktop` 文件的可执行文件路径与参数是否与期望模式完全一致。
+    fn needs_reconcile(&self, desired: AutoStartMode) -> Result<bool, AppError> {
+        let content = self.read_desktop_optional()?;
+        let exe = self.resolve_executable_path().map_err(AppError::from)?;
+        Ok(linux_desktop_needs_reconcile_with_args(
+            content.as_deref(),
+            &exe,
+            &self.args,
+            desired,
+        ))
     }
 }
 
