@@ -26,7 +26,7 @@ use nndesk_domain::{DeviceId, DeviceOs};
 use crate::{
     console::{
         MainConsoleView, NoticeKind, port_forward_drawer, quick_apps_manage, quick_apps_picker,
-        quick_assist_lan_connect,
+        quick_assist_lan_connect, wol_modal,
     },
     theme::{ThemeTokens, ui_popup::popup_surface},
 };
@@ -40,6 +40,10 @@ pub(crate) enum ConsoleModal {
     },
     /// 本机对外显示名称修改弹层（同步更新设置、被控编排器、云端注册与 mDNS）。
     RenameLocalDevice,
+    /// 目标设备局域网唤醒（WoL）参数配置弹层：保存或清除 MAC/广播/端口。
+    ConfigureWol {
+        device_id: DeviceId,
+    },
     /// 删除设备二次确认弹层。
     ConfirmDeleteDevice {
         device_id: DeviceId,
@@ -96,6 +100,7 @@ pub(crate) enum ModalInputScope {
     Rename,
     PortForward,
     LanConnect,
+    Wol,
 }
 
 impl ModalInputScope {
@@ -116,6 +121,7 @@ impl ModalInputScope {
                 "pf_remote_port_input",
             ],
             Self::LanConnect => &["lan_connect_credential_input"],
+            Self::Wol => &["wol-mac-input", "wol-broadcast-input", "wol-port-input"],
         }
     }
 }
@@ -131,6 +137,7 @@ pub(crate) fn modal_input_scope(modal: &ConsoleModal) -> ModalInputScope {
         }
         ConsoleModal::PortForward { .. } => ModalInputScope::PortForward,
         ConsoleModal::ConnectLanPeer { .. } => ModalInputScope::LanConnect,
+        ConsoleModal::ConfigureWol { .. } => ModalInputScope::Wol,
         ConsoleModal::ConfirmDeleteDevice { .. }
         | ConsoleModal::ConfirmPowerAction { .. }
         | ConsoleModal::ConfirmDisableHostService
@@ -215,6 +222,7 @@ fn modal_kind(modal: &ConsoleModal) -> &'static str {
     match modal {
         ConsoleModal::RenameDevice { .. } => "RenameDevice",
         ConsoleModal::RenameLocalDevice => "RenameLocalDevice",
+        ConsoleModal::ConfigureWol { .. } => "ConfigureWol",
         ConsoleModal::ConfirmDeleteDevice { .. } => "ConfirmDeleteDevice",
         ConsoleModal::ConfirmPowerAction { .. } => "ConfirmPowerAction",
         ConsoleModal::QuickAppPicker { .. } => "QuickAppPicker",
@@ -271,6 +279,7 @@ impl MainConsoleView {
         [
             ConsoleModal::RenameDevice { device_id },
             ConsoleModal::RenameLocalDevice,
+            ConsoleModal::ConfigureWol { device_id },
             ConsoleModal::ConfirmDeleteDevice {
                 device_id,
                 device_name: "测试设备".to_owned(),
@@ -389,11 +398,12 @@ impl MainConsoleView {
     /// 关闭当前模态确认或输入弹层、清理临时错误文案并将键盘焦点交还控制台根节点。
     /// 后台重命名/删除提交在途时保持模态开放，避免丢弃用户输入或丢失错误提示位置。
     pub(crate) fn close_modal(&mut self, cx: &mut Context<Self>) {
-        if self.rename_busy || self.delete_busy {
+        if self.rename_busy || self.delete_busy || self.rename_local_busy || self.wol_busy {
             return;
         }
         self.active_modal = None;
         self.rename_error = None;
+        self.wol_error = None;
         self.lan_connect_error = None;
         self.picker = Default::default();
         self.port_forward_error = None;
@@ -585,6 +595,7 @@ pub fn render_console_modal(
         }
         ConsoleModal::RenameLocalDevice => {
             let error_note = view.rename_error.clone();
+            let busy = view.rename_local_busy;
             popup_surface(theme, px(384.0))
                 .p(px(18.0))
                 .gap(px(12.0))
@@ -594,7 +605,7 @@ pub fn render_console_modal(
                     theme.accent,
                     "修改本机名称",
                     "modal-rename-local-close",
-                    false,
+                    busy,
                     cx,
                 ))
                 .child(
@@ -603,10 +614,18 @@ pub fn render_console_modal(
                         .text_color(theme.muted)
                         .child("修改后将同步更新本机协助名片、局域网广播与云端设备列表。"),
                 )
-                .child(Input::new(&view.rename_device_input))
+                .child(
+                    Input::new(&view.rename_device_input)
+                        .id("rename_device_input")
+                        .disabled(busy),
+                )
                 .when_some(error_note, |box_el, err| {
                     box_el.child(
                         div()
+                            .id("modal-rename-local-error")
+                            .test_support()
+                            .role(gpui_kit::Role::Alert)
+                            .aria_label(err.clone())
                             .text_size(theme.text_xs)
                             .text_color(theme.danger)
                             .child(err),
@@ -622,6 +641,7 @@ pub fn render_console_modal(
                         .child(
                             Button::new("modal-rename-local-cancel")
                                 .small()
+                                .disabled(busy)
                                 .label("取消")
                                 .on_click(cx.listener(|view, _, _, cx| view.close_modal(cx))),
                         )
@@ -629,7 +649,8 @@ pub fn render_console_modal(
                             Button::new("modal-rename-local-save")
                                 .primary()
                                 .small()
-                                .label("保存")
+                                .disabled(busy)
+                                .label(if busy { "保存中…" } else { "保存" })
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.submit_rename_local_device(cx);
                                 })),
@@ -649,9 +670,7 @@ pub fn render_console_modal(
                 px(384.0),
                 theme.danger,
                 "删除设备",
-                format!(
-                    "确定从设备簿删除「{display_name}」？删除后如需再次远控，需通过协助票据或局域网重新发现连接。"
-                ),
+                "删除后将从当前账号的所有设备列表移除，如需恢复请在目标电脑上重新绑定。",
                 "modal-del-close",
                 "modal-del-cancel",
                 "modal-del-confirm",
@@ -797,6 +816,9 @@ pub fn render_console_modal(
             theme,
             cx,
         ),
+        ConsoleModal::ConfigureWol { device_id } => {
+            wol_modal::render_wol_modal_card(view, *device_id, theme, window, cx)
+        }
         ConsoleModal::QuickAppManager { device_id } => {
             quick_apps_manage::render(view, *device_id, theme, window, cx)
         }

@@ -7,7 +7,8 @@
 //! @author kongweiguang
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight, Hsla, MouseButton, Role, SharedString, Window,
+    AnyElement, Context, FontWeight, Hsla, MouseButton, Role, SharedString, TestSupportExt as _,
+    Window,
     assets::IconName,
     component::{Icon, Sizable as _, tooltip::Tooltip},
     div,
@@ -190,6 +191,7 @@ fn titlebar_icon_button(
 
     div()
         .id(spec.id)
+        .test_support()
         .titlebar_occlude()
         .role(Role::Button)
         .aria_label(spec.tooltip)

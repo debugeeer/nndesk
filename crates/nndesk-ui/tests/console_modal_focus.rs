@@ -14,6 +14,7 @@ fn every_console_modal_variant_participates_in_dialog_focus_containment() {
         vec![
             "RenameDevice",
             "RenameLocalDevice",
+            "ConfigureWol",
             "ConfirmDeleteDevice",
             "ConfirmPowerAction",
             "QuickAppPicker",
@@ -58,6 +59,7 @@ fn end_sentinel_ownership_matches_quick_app_child_views() {
     for kind in [
         "RenameDevice",
         "RenameLocalDevice",
+        "ConfigureWol",
         "ConfirmDeleteDevice",
         "ConfirmPowerAction",
         "PortForward",
@@ -133,6 +135,10 @@ fn all_modals_use_unified_ime_guarded_escape_and_tab_routing() {
         policy_for("ConnectLanPeer").ime_guard_inputs(),
         ["lan_connect_credential_input"]
     );
+    assert_eq!(
+        policy_for("ConfigureWol").ime_guard_inputs(),
+        ["wol-mac-input", "wol-broadcast-input", "wol-port-input"]
+    );
     for kind in [
         "ConfirmDeleteDevice",
         "ConfirmPowerAction",
@@ -172,6 +178,7 @@ fn picker_shortcuts_and_confirm_classification_stay_scoped() {
     for kind in [
         "RenameDevice",
         "RenameLocalDevice",
+        "ConfigureWol",
         "QuickAppPicker",
         "QuickAppManager",
         "PortForward",

@@ -330,7 +330,7 @@ fn render_signed_in_card(
     let syncing = view.account_busy == AccountBusyState::Syncing;
     let signing_out = view.account_busy == AccountBusyState::SigningOut;
     let relay_busy = view.relay_switch_busy;
-    let local_host_unbound = account.sync_summary.contains("本机已解绑");
+    let local_host_unbound = account.local_host_unbound;
     let username = account
         .username
         .clone()
@@ -434,6 +434,7 @@ fn render_signed_in_card(
                                         Ok(()) => {
                                             view.account_snapshot = view.bridge.account_snapshot();
                                             view.account_error = None;
+                                            view.refresh_snapshots(cx);
                                             view.show_notice(
                                                 NoticeKind::Info,
                                                 "已退出自建服务器账号",

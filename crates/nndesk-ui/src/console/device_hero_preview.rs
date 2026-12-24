@@ -46,6 +46,7 @@ pub(super) fn render_device_command_card(
     let menu_device_name = device_name.clone();
     let connected = active_sessions > 0;
     let has_wol = device.wol.is_some();
+    let wake_busy = view.wake_busy == Some(device_id);
     let launching = view.session_launching_for == Some(device_id);
     let summary_line = format_device_command_summary(device, online, active_sessions);
 
@@ -57,6 +58,7 @@ pub(super) fn render_device_command_card(
             connected,
             active_sessions,
             has_wol,
+            wake_busy,
             launching,
             menu_open: view.device_menu_open,
             default_profile,
@@ -194,6 +196,7 @@ struct CommandCtaSpec {
     connected: bool,
     active_sessions: usize,
     has_wol: bool,
+    wake_busy: bool,
     launching: bool,
     menu_open: bool,
     default_profile: StreamProfile,
@@ -298,21 +301,23 @@ fn render_command_cta_cluster(
                     })),
             );
     } else if spec.has_wol {
+        let wake_busy = spec.wake_busy;
         cluster = cluster.child(
             Button::new("device-cmd-wol")
                 .primary()
+                .disabled(wake_busy)
                 .icon(IconName::Power)
-                .label("局域网唤醒")
-                .on_click(cx.listener(
-                    move |view, _, _, cx| match view.bridge.wake_device(device_id) {
-                        Ok(()) => view.show_notice(
-                            NoticeKind::Success,
-                            "已向离线设备发送 Wake-on-LAN 魔术包",
-                            cx,
-                        ),
-                        Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-                    },
-                )),
+                .label(if wake_busy {
+                    "唤醒中…"
+                } else {
+                    "局域网唤醒"
+                })
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if wake_busy {
+                        return;
+                    }
+                    view.wake_device_async(device_id, cx);
+                })),
         );
     } else {
         cluster = cluster.child(

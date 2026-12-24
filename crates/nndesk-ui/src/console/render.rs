@@ -5,7 +5,8 @@
 //! @author kongweiguang
 
 use gpui_kit::{
-    Context, Focusable as _, IntoElement, KeyDownEvent, Render, Window, div, prelude::*, px,
+    Context, Focusable as _, IntoElement, KeyDownEvent, Render, TestSupportExt as _, Window, div,
+    prelude::*, px,
 };
 
 use crate::{
@@ -167,6 +168,9 @@ impl Render for MainConsoleView {
                 let update_panel_visible = !self.file_drawer_open && self.update_panel.is_open();
                 root.child(
                     div()
+                        .id("console-notice")
+                        .test_support()
+                        .aria_label(notice.text.clone())
                         .absolute()
                         .bottom(px(20.0))
                         .left(if update_panel_visible {

@@ -13,6 +13,7 @@ use nndesk_application::{
 use nndesk_domain::{
     Device, DeviceId, DeviceInfoItem, EndpointIdentity, QuickAppLaunchMode, QuickLaunchApp,
     QuickLaunchPreset, RegistrationError, SessionId, TransferDirection, TransferId, TransferState,
+    WakeOnLanConfig,
 };
 use uuid::Uuid;
 
@@ -89,6 +90,7 @@ impl UiAppBridge for InMemoryUiBridge {
             if !guard.account.signed_in {
                 return Err("请先登录自建服务器账号后再重新绑定本机".to_string());
             }
+            guard.account.local_host_unbound = false;
             if guard.account.sync_summary.contains("本机已解绑") {
                 guard.account.sync_summary = "本机已重新绑定".to_string();
             }
@@ -145,7 +147,13 @@ impl UiAppBridge for InMemoryUiBridge {
     }
 
     fn wake_device(&self, device_id: DeviceId) -> Result<(), String> {
-        self.with_ref(|guard| ext::wake_device(guard, device_id))
+        self.with_mut(|guard| {
+            guard.wake_device_calls = guard.wake_device_calls.saturating_add(1);
+            if let Some(err) = guard.fail_next_wake_device.take() {
+                return Err(err);
+            }
+            ext::wake_device(guard, device_id)
+        })
     }
 
     fn rename_device(&self, device_id: DeviceId, new_name: String) -> Result<Device, String> {
@@ -175,6 +183,29 @@ impl UiAppBridge for InMemoryUiBridge {
             (guard.devices.len() != before)
                 .then_some(())
                 .ok_or_else(|| "未找到目标设备".to_string())
+        })
+    }
+
+    /// 校验并保存或清除设备 WoL 配置，保持与真实桥接一致的领域校验与原子失败语义。
+    fn configure_device_wol(
+        &self,
+        device_id: DeviceId,
+        wol: Option<WakeOnLanConfig>,
+    ) -> Result<Device, String> {
+        self.with_mut(|guard| {
+            guard.configure_wol_calls = guard.configure_wol_calls.saturating_add(1);
+            if let Some(err) = guard.fail_next_configure_wol.take() {
+                return Err(err);
+            }
+            let device = guard
+                .devices
+                .iter_mut()
+                .find(|item| item.id == device_id)
+                .ok_or_else(|| "未找到目标设备".to_string())?;
+            device
+                .set_wol(wol, chrono::Utc::now())
+                .map_err(|err| err.to_string())?;
+            Ok(device.clone())
         })
     }
 
@@ -295,7 +326,12 @@ impl UiAppBridge for InMemoryUiBridge {
 
     fn logout_account(&self) -> Result<(), String> {
         self.with_mut(|guard| {
+            let clear_devices = guard.logout_clears_devices;
             ext::logout_account(guard);
+            if clear_devices {
+                guard.devices.clear();
+                guard.more_devices.clear();
+            }
             Ok(())
         })
     }

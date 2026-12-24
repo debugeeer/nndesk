@@ -8,8 +8,8 @@
 //! @author kongweiguang
 
 use gpui_kit::{
-    Anchor, AnyElement, Context, FontWeight, MouseButton, Role, anchored, assets::IconName,
-    component::Icon, deferred, div, prelude::*, px,
+    Anchor, AnyElement, Context, FontWeight, MouseButton, Role, TestSupportExt as _, anchored,
+    assets::IconName, component::Icon, deferred, div, prelude::*, px,
 };
 use nndesk_domain::{Device, StreamProfile};
 
@@ -227,6 +227,7 @@ fn render_quick_tools_grid(
                                 device_name,
                                 reachable,
                                 has_wol,
+                                view.wake_busy == Some(device_id),
                                 theme,
                                 cx,
                             )),
@@ -302,6 +303,7 @@ fn render_tool_card(
 
     div()
         .id(spec.id)
+        .test_support()
         .role(Role::Button)
         .aria_label(spec.title)
         .w_full()

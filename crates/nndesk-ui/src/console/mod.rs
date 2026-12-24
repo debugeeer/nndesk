@@ -40,6 +40,7 @@ pub mod account_view;
 pub mod actions;
 mod actions_diagnostics;
 mod actions_settings;
+mod actions_wol;
 pub use actions_settings::relay_policy_matches_url;
 pub mod controlled_view;
 pub mod device_detail;
@@ -73,6 +74,7 @@ pub mod settings_view;
 pub mod sidebar;
 pub mod titlebar;
 pub mod update_panel;
+mod wol_modal;
 
 /// 主控制台当前激活的目标页签或设备。
 ///
@@ -225,8 +227,17 @@ pub struct MainConsoleView {
     pub(crate) more_devices_expanded: bool,
     /// 重命名/删除/重新绑定等后台提交在途标志，用于禁用重复提交并保持模态打开到服务端确认。
     pub(crate) rename_busy: bool,
+    pub(crate) rename_local_busy: bool,
     pub(crate) delete_busy: bool,
     pub(crate) rebind_busy: bool,
+    /// 正在发送 WoL 魔术包的设备，按钮据此禁用并展示真实等待态。
+    pub(crate) wake_busy: Option<DeviceId>,
+    /// WoL 配置弹层提交在途标志与内联错误，失败时保留草稿便于原地重试。
+    pub(crate) wol_busy: bool,
+    pub(crate) wol_error: Option<String>,
+    pub(crate) wol_mac_input: Entity<InputState>,
+    pub(crate) wol_broadcast_input: Entity<InputState>,
+    pub(crate) wol_port_input: Entity<InputState>,
     /// 最近连接收藏切换在途的目标键集合，避免等待服务端回执期间乐观翻转或重复点击。
     pub(crate) favorite_pending: HashSet<String>,
     pub(crate) pin_visible: bool,
@@ -458,6 +469,11 @@ impl MainConsoleView {
 
         let rename_device_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入新的设备显示名称"));
+        let wol_mac_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("AA:BB:CC:DD:EE:FF"));
+        let wol_broadcast_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("255.255.255.255"));
+        let wol_port_input = cx.new(|cx| InputState::new(window, cx).placeholder("9"));
         let quick_app_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("例如：VS Code / Edge"));
         let quick_app_path_input = cx.new(|cx| {
@@ -616,8 +632,15 @@ impl MainConsoleView {
             my_devices_expanded: true,
             more_devices_expanded: false,
             rename_busy: false,
+            rename_local_busy: false,
             delete_busy: false,
             rebind_busy: false,
+            wake_busy: None,
+            wol_busy: false,
+            wol_error: None,
+            wol_mac_input,
+            wol_broadcast_input,
+            wol_port_input,
             favorite_pending: HashSet::new(),
             pin_visible: false,
             pin_refresh_busy: false,

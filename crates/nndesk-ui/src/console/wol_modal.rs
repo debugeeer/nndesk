@@ -1,0 +1,220 @@
+//! 局域网唤醒（WoL）配置弹层渲染与表单校验。
+//!
+//! 弹层仅使用语义 `ThemeTokens` 配色与既有 `gpui_kit` 组件；本地校验先于远端提交，
+//! 失败时保留用户草稿并在卡片内展示内联错误，提交期间禁用全部输入与按钮。
+//!
+//! @author kongweiguang
+
+use std::net::Ipv4Addr;
+
+use gpui_kit::{
+    AnyElement, Context, Role, TestSupportExt as _, Window,
+    assets::IconName,
+    component::{
+        Disableable as _, Icon, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        input::Input,
+    },
+    div,
+    prelude::*,
+    px,
+};
+use nndesk_domain::{DeviceId, MacAddress, WakeOnLanConfig};
+
+use crate::{
+    console::{MainConsoleView, modals::render_modal_header},
+    theme::{ThemeTokens, ui_popup::popup_surface},
+};
+
+/// 将 WoL 表单草稿解析为通过领域校验的配置对象；失败返回可直接展示的中文内联错误。
+pub fn parse_wol_form(
+    mac_raw: &str,
+    broadcast_raw: &str,
+    port_raw: &str,
+) -> Result<WakeOnLanConfig, String> {
+    let mac_trimmed = mac_raw.trim();
+    if mac_trimmed.is_empty() {
+        return Err("请输入 MAC 地址（格式 AA:BB:CC:DD:EE:FF）".to_string());
+    }
+    let mac_address =
+        MacAddress::parse(mac_trimmed).map_err(|err| format!("MAC 地址无效：{err}"))?;
+    let broadcast = broadcast_raw.trim();
+    if broadcast.is_empty() {
+        return Err("广播地址不能为空".to_string());
+    }
+    broadcast
+        .parse::<Ipv4Addr>()
+        .map_err(|_| "广播地址格式无效，请输入 IPv4 地址（如 255.255.255.255）".to_string())?;
+    let port_trimmed = port_raw.trim();
+    if port_trimmed.is_empty() {
+        return Err("UDP 端口不能为空".to_string());
+    }
+    let port = port_trimmed
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port >= 1)
+        .ok_or_else(|| "UDP 端口必须是 1–65535 之间的整数".to_string())?;
+    let config = WakeOnLanConfig {
+        mac_address,
+        broadcast_addr: broadcast.to_string(),
+        port,
+    };
+    config
+        .validate()
+        .map_err(|err| format!("WoL 配置无效：{err}"))?;
+    Ok(config)
+}
+
+/// 渲染 WoL 配置弹层：MAC 地址、广播地址与 UDP 端口三字段，保存、清除与取消共用统一禁用态。
+pub(crate) fn render_wol_modal_card(
+    view: &MainConsoleView,
+    device_id: DeviceId,
+    theme: ThemeTokens,
+    _window: &Window,
+    cx: &mut Context<MainConsoleView>,
+) -> AnyElement {
+    let busy = view.wol_busy;
+    let error_note = view.wol_error.clone();
+    let target_id = device_id;
+    let device_name = view
+        .devices
+        .iter()
+        .find(|device| device.id == device_id)
+        .map(|device| device.name.clone())
+        .unwrap_or_else(|| "目标设备".to_string());
+
+    popup_surface(theme, px(420.0))
+        .id("console-wol-modal")
+        .p(px(18.0))
+        .gap(px(12.0))
+        .child(render_modal_header(
+            theme,
+            IconName::Wifi,
+            theme.accent,
+            "配置局域网唤醒 (WoL)",
+            "modal-wol-close",
+            busy,
+            cx,
+        ))
+        .child(
+            div()
+                .text_size(theme.text_xs)
+                .text_color(theme.muted)
+                .child(format!(
+                    "为「{device_name}」配置 MAC 地址、广播地址与 UDP 端口；仅离线时用于发送唤醒魔术包。"
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(theme.text_xs)
+                        .text_color(theme.muted)
+                        .child("MAC 地址"),
+                )
+                .child(
+                    Input::new(&view.wol_mac_input)
+                        .id("wol-mac-input")
+                        .disabled(busy),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(theme.text_xs)
+                        .text_color(theme.muted)
+                        .child("广播地址"),
+                )
+                .child(
+                    Input::new(&view.wol_broadcast_input)
+                        .id("wol-broadcast-input")
+                        .disabled(busy),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(theme.text_xs)
+                        .text_color(theme.muted)
+                        .child("UDP 端口（1–65535）"),
+                )
+                .child(
+                    Input::new(&view.wol_port_input)
+                        .id("wol-port-input")
+                        .disabled(busy),
+                ),
+        )
+        .when_some(error_note, |card, err| {
+            card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(Icon::new(IconName::CircleAlert).small().text_color(theme.danger))
+                    .child(
+                        div()
+                            .id("modal-wol-error")
+                            .test_support()
+                            .role(Role::Alert)
+                            .aria_label(err.clone())
+                            .text_size(theme.text_xs)
+                            .text_color(theme.danger)
+                            .child(err),
+                    ),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .pt(px(4.0))
+                .child(
+                    Button::new("modal-wol-clear")
+                        .small()
+                        .disabled(busy)
+                        .label("清除 WoL")
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.clear_wol_config(target_id, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            Button::new("modal-wol-cancel")
+                                .small()
+                                .disabled(busy)
+                                .label("取消")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.close_modal(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("modal-wol-save")
+                                .primary()
+                                .small()
+                                .disabled(busy)
+                                .label(if busy { "保存中…" } else { "保存配置" })
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.submit_wol_config(target_id, cx);
+                                })),
+                        ),
+                ),
+        )
+        .into_any_element()
+}

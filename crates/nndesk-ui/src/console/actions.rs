@@ -368,6 +368,7 @@ impl MainConsoleView {
             &mut self.file_drawer_open,
         );
         self.rename_error = None;
+        self.wol_error = None;
         self.picker = Default::default();
         self.app_return_focus = None;
         self.port_forward_error = None;

@@ -50,6 +50,11 @@ pub(crate) struct InMemoryBridgeState {
     pub(crate) fail_next_remove_device: Option<String>,
     pub(crate) fail_next_rebind_local_host: Option<String>,
     pub(crate) rebind_local_host_calls: usize,
+    pub(crate) fail_next_wake_device: Option<String>,
+    pub(crate) wake_device_calls: usize,
+    pub(crate) fail_next_configure_wol: Option<String>,
+    pub(crate) configure_wol_calls: usize,
+    pub(crate) logout_clears_devices: bool,
     pub(crate) permission_state: PlatformPermissionState,
     pub(crate) opened_permission_settings: Vec<String>,
     pub(crate) remote_installed_apps: Vec<InstalledAppDescriptor>,
@@ -99,6 +104,11 @@ impl InMemoryUiBridge {
                 fail_next_remove_device: None,
                 fail_next_rebind_local_host: None,
                 rebind_local_host_calls: 0,
+                fail_next_wake_device: None,
+                wake_device_calls: 0,
+                fail_next_configure_wol: None,
+                configure_wol_calls: 0,
+                logout_clears_devices: false,
                 permission_state: PlatformPermissionState {
                     screen_capture: PermissionStatus::Granted,
                     input_injection: PermissionStatus::Granted,
@@ -286,6 +296,44 @@ impl InMemoryUiBridge {
     /// 返回重新绑定本机的累计调用次数，供回归测试确认按钮真实触发桥接能力。
     pub fn rebind_local_host_calls(&self) -> usize {
         self.read_or_default(|g| g.rebind_local_host_calls)
+    }
+
+    /// 注入下一次发送 WoL 魔术包的后端错误，验证异步动作诚实回显而非提前成功。
+    pub fn inject_wake_device_error(&self, message: Option<String>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.fail_next_wake_device = message;
+        }
+    }
+
+    /// 返回 WoL 魔术包发送的累计桥接调用次数。
+    pub fn wake_device_calls(&self) -> usize {
+        self.read_or_default(|g| g.wake_device_calls)
+    }
+
+    /// 注入下一次配置/清除 WoL 的服务端错误，验证弹层保留草稿与内联错误。
+    pub fn inject_configure_wol_error(&self, message: Option<String>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.fail_next_configure_wol = message;
+        }
+    }
+
+    /// 返回 WoL 配置提交的累计桥接调用次数。
+    pub fn configure_wol_calls(&self) -> usize {
+        self.read_or_default(|g| g.configure_wol_calls)
+    }
+
+    /// 设置退出登录时是否同步清空设备与「更多」快照，模拟账号设备随会话退出的真实投影。
+    pub fn set_logout_clears_devices(&self, enabled: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.logout_clears_devices = enabled;
+        }
+    }
+
+    /// 结构化写入当前账号是否处于「本机已解绑」状态，供账号页按钮显隐回归测试使用。
+    pub fn set_account_local_host_unbound(&self, unbound: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.account.local_host_unbound = unbound;
+        }
     }
 
     /// 覆盖内存桥接返回的远端已安装应用列表，供测试验证快速启动应用挑选与空态提示。

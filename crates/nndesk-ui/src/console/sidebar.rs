@@ -353,6 +353,7 @@ fn device_nav_item(
 
     div()
         .id(stable_id)
+        .test_support()
         .relative()
         .h(theme.metrics.nav_item_height)
         .mb(px(2.0))

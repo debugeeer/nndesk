@@ -120,6 +120,13 @@ impl MainConsoleView {
             ModalInputScope::LanConnect => [&self.lan_connect_credential_input]
                 .into_iter()
                 .find(|input| input.read(cx).focus_handle(cx).is_focused(window)),
+            ModalInputScope::Wol => [
+                &self.wol_mac_input,
+                &self.wol_broadcast_input,
+                &self.wol_port_input,
+            ]
+            .into_iter()
+            .find(|input| input.read(cx).focus_handle(cx).is_focused(window)),
             ModalInputScope::None => None,
         };
         if policy.guards_escape_ime()

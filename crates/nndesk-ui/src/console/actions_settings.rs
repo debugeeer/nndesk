@@ -349,6 +349,9 @@ impl MainConsoleView {
 
     /// 打开修改本机名称弹层，预填当前本机设备名并全选以便直接键入替换，同时保存触发前焦点供关闭归还。
     pub(crate) fn open_rename_local_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rename_local_busy {
+            return;
+        }
         let initial = self.settings_draft.device_name.clone();
         self.rename_device_input.update(cx, |state, cx| {
             state.set_value(initial, window, cx);
@@ -361,31 +364,58 @@ impl MainConsoleView {
         cx.notify();
     }
 
-    /// 校验并提交修改本机名称请求，成功后同步设置修订号、刷新快照并提示。
+    /// 在后台执行器校验并提交修改本机名称请求；仅服务端成功后才关闭弹层、同步修订号并刷新快照，失败保留输入与内联错误。
     pub(crate) fn submit_rename_local_device(&mut self, cx: &mut Context<Self>) {
-        let next_name = self.rename_device_input.read(cx).value().trim().to_owned();
+        if self.rename_local_busy {
+            return;
+        }
+        let next_name = self.rename_device_input.read(cx).value().trim().to_string();
         if next_name.is_empty() {
-            self.rename_error = Some("本机名称不能为空".to_owned());
+            self.rename_error = Some("本机名称不能为空".to_string());
             cx.notify();
             return;
         }
-        match self.bridge.rename_local_device(next_name) {
-            Ok(updated) => {
-                self.settings_committed_revision = updated.revision;
-                self.settings_draft = updated.clone();
-                self.close_modal(cx);
-                self.refresh_snapshots(cx);
-                self.show_notice(
-                    NoticeKind::Success,
-                    format!("本机名称已修改为「{}」", updated.device_name),
-                    cx,
+        self.rename_local_busy = true;
+        self.rename_error = None;
+        cx.notify();
+        let bridge = Arc::clone(&self.bridge);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { bridge.rename_local_device(next_name) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.rename_local_busy = false;
+                let same_modal = matches!(
+                    view.active_modal.as_ref(),
+                    Some(ConsoleModal::RenameLocalDevice)
                 );
-            }
-            Err(err) => {
-                self.rename_error = Some(err);
-                cx.notify();
-            }
-        }
+                match result {
+                    Ok(updated) => {
+                        view.settings_committed_revision = updated.revision;
+                        view.settings_draft = updated.clone();
+                        if same_modal {
+                            view.close_modal(cx);
+                        }
+                        view.refresh_snapshots(cx);
+                        view.show_notice(
+                            NoticeKind::Success,
+                            format!("本机名称已修改为「{}」", updated.device_name),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        if same_modal {
+                            view.rename_error = Some(err);
+                            cx.notify();
+                        } else {
+                            view.show_notice(NoticeKind::Error, err, cx);
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// 供组合根或控制台内打开居中端口映射管理模态框，按设备严格加载映射规则（保留旧方法名完全兼容）。

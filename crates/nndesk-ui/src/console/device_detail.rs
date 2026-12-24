@@ -210,6 +210,7 @@ pub(crate) fn render_more_actions_popover(
     device_name: String,
     remote_reachable: bool,
     has_wol: bool,
+    wake_busy: bool,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
@@ -228,14 +229,22 @@ pub(crate) fn render_more_actions_popover(
                         "hero-more-wol",
                         theme,
                         IconName::Wifi,
-                        "局域网唤醒 (WoL)",
+                        if wake_busy {
+                            "局域网唤醒（发送中…）"
+                        } else {
+                            "局域网唤醒 (WoL)"
+                        },
                         None,
                         false,
                         false,
                     )
-                    .when(!has_wol, |row| row.opacity(0.45))
+                    .test_support()
+                    .when(!has_wol || wake_busy, |row| row.opacity(0.45))
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.more_actions_open = false;
+                        if wake_busy {
+                            return;
+                        }
                         if !has_wol {
                             view.show_notice(
                                 NoticeKind::Info,
@@ -244,12 +253,23 @@ pub(crate) fn render_more_actions_popover(
                             );
                             return;
                         }
-                        match view.bridge.wake_device(device_id) {
-                            Ok(()) => {
-                                view.show_notice(NoticeKind::Success, "已发送局域网唤醒魔术包", cx)
-                            }
-                            Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-                        }
+                        view.wake_device_async(device_id, cx);
+                    })),
+                )
+                .child(
+                    menu_item_row(
+                        "hero-more-wol-config",
+                        theme,
+                        IconName::Settings,
+                        "配置局域网唤醒…",
+                        None,
+                        false,
+                        false,
+                    )
+                    .test_support()
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.more_actions_open = false;
+                        view.open_wol_config_modal(device_id, window, cx);
                     })),
                 )
                 .child(popup_divider(theme))
