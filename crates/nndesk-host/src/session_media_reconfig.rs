@@ -452,8 +452,21 @@ async fn apply_hot_profile_update(ctx: &Arc<ControlContext>, update: &HostProfil
         prev_saved_hw_format
     };
 
-    // B 的编码决策必须使用安装事务时冻结的候选，不能读取被 A 恢复改写的活动协商。
-    let mut clamped = update.tx.candidate_negotiation.clone();
+    // 若硬/软编偏好在事务安装与获取 `runner_op_lock` 之间发生变化，按当前权威偏好重算候选协商，
+    // 避免并发交叠后残留旧偏好钳制；若候选 revision 已过期则保留原快照由后续围栏拦截。
+    let mut clamped = if prefer_hw != update.tx.candidate_prefer_hardware_codec {
+        ctx.orchestrator
+            .recompute_candidate_profile_negotiation_if_current(
+                ctx.session_id,
+                update.generation,
+                update.tx.candidate_revision,
+                &update.tx.candidate_previous_profile,
+                profile,
+            )
+            .unwrap_or_else(|| update.tx.candidate_negotiation.clone())
+    } else {
+        update.tx.candidate_negotiation.clone()
+    };
     enforce_software_codec_clamp(&mut clamped, prefer_hw);
     let displays = ctx.orchestrator.displays();
 

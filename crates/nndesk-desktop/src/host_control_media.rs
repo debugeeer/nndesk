@@ -437,8 +437,9 @@ pub(super) fn spawn_hot_profile_update_op(
         let cursor_change_requested = ctx
             .subordinate_runners
             .cursor_requested_mode_changed(profile.cursor_mode);
+        let current_prefer_hw_pref = ctx.prefer_hardware_codec.load(Ordering::SeqCst);
         let prefer_hw = resolve_runtime_hardware_encoder_preference(
-            ctx.prefer_hardware_codec.load(Ordering::SeqCst),
+            current_prefer_hw_pref,
             ctx.deps.encoder_override.is_some(),
         );
         let next_clipboard_sync = profile.clipboard_sync;
@@ -457,8 +458,21 @@ pub(super) fn spawn_hot_profile_update_op(
             prev_saved_hw_format
         };
 
-        // B 的编码决策必须使用安装事务时冻结的候选，不能读取被 A 恢复改写的活动协商。
-        let mut clamped = update.tx.candidate_negotiation.clone();
+        // 若硬/软编偏好在事务安装与获取 `runner_op_lock` 之间发生变化，按当前权威偏好重算候选协商，
+        // 避免并发交叠后残留旧偏好钳制；若候选 revision 已过期则保留原快照由后续围栏拦截。
+        let mut clamped = if current_prefer_hw_pref != update.tx.candidate_prefer_hardware_codec {
+            ctx.orchestrator
+                .recompute_candidate_profile_negotiation_if_current(
+                    ctx.session_id,
+                    update.generation,
+                    update.tx.candidate_revision,
+                    &update.tx.candidate_previous_profile,
+                    profile,
+                )
+                .unwrap_or_else(|| update.tx.candidate_negotiation.clone())
+        } else {
+            update.tx.candidate_negotiation.clone()
+        };
         enforce_software_codec_clamp(&mut clamped, prefer_hw);
         let displays = ctx.orchestrator.displays();
 
@@ -492,14 +506,9 @@ pub(super) fn spawn_hot_profile_update_op(
         };
 
         let prev_runner_hw_allowed = ctx.active_runner_hw_allowed.load(Ordering::Acquire);
-        // `commit_effective_stream` 在正常无硬编软启动时也会写入 `reasons: []` 的约束记录；
-        // 仅当 `reasons` 非空时才视为发生过真实硬编/格式回退，避免误锁死重测后的同编码 `UpdateProfile` 恢复。
-        let has_effective_fallback = ctx
-            .orchestrator
-            .session_effective_fallback(ctx.session_id)
-            .flatten()
-            .is_some_and(|constraint| !constraint.reasons.is_empty());
-        let hw_recovery_needed = prefer_hw && !prev_runner_hw_allowed && !has_effective_fallback;
+        // 仅依据运行器启动边界真实采用的硬编准入值裁决恢复资格，避免文案（如自动恢复提示）误阻塞重测恢复；
+        // 已实际尝试硬编并失败回退的运行器 `prev_runner_hw_allowed == true`，不会因码率微调反复重试。
+        let hw_recovery_needed = prefer_hw && !prev_runner_hw_allowed;
         if clamped.selected_codec != prev_codec || hw_recovery_needed {
             match rebuild_desktop_media_runner(
                 &ctx,
@@ -816,7 +825,7 @@ async fn rebuild_desktop_media_runner_with_request(
     ctx.active_hw_encode
         .store(effective.hw_accelerated, Ordering::Release);
     ctx.active_runner_hw_allowed
-        .store(prefer_hw, Ordering::Release);
+        .store(started.effective_hw_allowed, Ordering::Release);
     started.runner.request_idr();
     let old_runner = ctx
         .runner_for_ctrl

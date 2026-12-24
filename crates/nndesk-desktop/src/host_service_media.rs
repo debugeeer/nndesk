@@ -22,13 +22,15 @@ use tracing::warn;
 use super::HostRuntimeDeps;
 use crate::host_net_diag::{capture_backend_short_label, default_platform_capture_backend_label};
 
-/// 被控端媒体运行器启动结果：同时携带权威生效编码格式、归一化配置与屏幕采集后端标签。
+/// 被控端媒体运行器启动结果：同时携带权威生效编码格式、归一化配置、启动边界最终硬编准入值与采集后端标签。
 pub(crate) struct StartedHostMedia {
     pub runner: HostMediaRunner,
     pub paired_injector: Option<Box<dyn InputInjector>>,
     pub effective: EffectiveVideoFormat,
     pub encoder_config: EncoderConfig,
     pub hw_encode: bool,
+    /// 启动边界最终采样并采用的硬编准入值；用于结构化裁决重测恢复资格，杜绝依赖文案判定。
+    pub effective_hw_allowed: bool,
     pub capture_backend: &'static str,
 }
 
@@ -136,6 +138,7 @@ pub(crate) async fn start_host_media_runner_with_request(
                                     effective: vram_effective_format(codec, &enc_cfg),
                                     encoder_config: enc_cfg.clone(),
                                     hw_encode: true,
+                                    effective_hw_allowed: prefer_hw,
                                     capture_backend: "DXGI",
                                 });
                             }
@@ -187,6 +190,7 @@ pub(crate) async fn start_host_media_runner_with_request(
                                     effective: vram_effective_format(codec, &enc_cfg),
                                     encoder_config: enc_cfg.clone(),
                                     hw_encode: true,
+                                    effective_hw_allowed: prefer_hw,
                                     capture_backend: "DXGI",
                                 });
                             }
@@ -233,6 +237,7 @@ pub(crate) async fn start_host_media_runner_with_request(
                         effective: vram_effective_format(codec, &enc_cfg),
                         encoder_config: enc_cfg.clone(),
                         hw_encode: true,
+                        effective_hw_allowed: prefer_hw,
                         capture_backend: "SCK",
                     });
                 }
@@ -266,6 +271,7 @@ pub(crate) async fn start_host_media_runner_with_request(
                 effective,
                 encoder_config,
                 hw_encode,
+                effective_hw_allowed: prefer_hw,
                 capture_backend,
             })
         } else {
@@ -305,6 +311,7 @@ pub(crate) async fn start_host_media_runner_with_request(
                 effective,
                 encoder_config,
                 hw_encode,
+                effective_hw_allowed: prefer_hw,
                 capture_backend,
             })
         }

@@ -157,116 +157,123 @@ pub async fn spawn_session_pumps(
     let mut primary_recovery_rx = None;
     let mut tasks = Vec::new();
 
-    let (encoded_rx_slot, injector, initial_hw_encode, capture_backend) = if video_free {
-        let (_etx, erx) = bounded(1);
-        (
-            Arc::new(Mutex::new((erx, 0))),
-            Arc::new(Mutex::new(
-                Box::new(NoopInputInjector) as Box<dyn InputInjector>
-            )),
-            deps.prefer_hardware_encoder,
-            default_platform_capture_backend_label(),
-        )
-    } else {
-        let planned_cursor_mode =
-            subordinate_runners.configure_primary_cursor(PrimaryCursorConfig {
-                display_id: record.negotiated.display_id,
-                binding_generation: record.session_generation,
-                requested_mode: record.current_profile.cursor_mode,
-                backend_label: default_platform_capture_backend_label(),
-                view_only: record.granted_mode == AccessMode::ViewOnly,
-                peer_supported: deps
-                    .orchestrator
-                    .peer_capabilities_ext(record.session_id)
-                    .is_some_and(|caps| caps.supports(nndesk_protocol::FEAT_CURSOR_PRESENTATION)),
-                privacy_active: deps.system_control.effective_privacy_mode()
-                    != PrivacyScreenMode::Off,
-            });
-        let pool = FrameBufferPool::new(4, DEFAULT_FRAME_POOL_MAX_BYTES);
-        let media_config = HostMediaConfig {
-            initial_display_id: record.negotiated.display_id,
-            target_fps: record.negotiated.target_fps,
-            capture_timeout_ms: 16,
-            encoded_queue_depth: 4,
-            cursor_queue_depth: 16,
-            ..HostMediaConfig::default()
-        }
-        .with_cursor_capture_mode(planned_cursor_mode)
-        .with_backpressure_token(peer.video_send_backpressure_token(record.negotiated.display_id));
-        let started = start_host_media_runner_with_meta(
-            deps,
-            record.negotiated.selected_codec,
-            enc_cfg.clone(),
-            &record.peer_capabilities,
-            media_config,
-            pool,
-            true,
-        )
-        .await?;
-        let primary_generation = subordinate_runners
-            .attach_primary_runner(&started.runner, record.negotiated.display_id)
-            .ok_or_else(|| AppError::InvalidState("主屏光标 runner 挂载失败".to_owned()))?;
-        let effective = started.effective;
-        let encoder_config = started.encoder_config.clone();
-        let next_negotiation = nndesk_media::apply_effective_format_to_negotiation(
-            &record.negotiated,
-            requested_negotiation.selected_codec,
-            requested_negotiation.chroma,
-            requested_negotiation.color_depth,
-            &effective,
-            false,
-        );
-        let negotiation_changed = next_negotiation.selected_codec
-            != record.negotiated.selected_codec
-            || next_negotiation.chroma != record.negotiated.chroma
-            || next_negotiation.color_depth != record.negotiated.color_depth
-            || next_negotiation.adjustment_reasons != record.negotiated.adjustment_reasons;
-        record.negotiated = next_negotiation.clone();
-        *active_enc_cfg.lock().unwrap_or_else(|p| p.into_inner()) = encoder_config;
-        let _ = deps.orchestrator.commit_effective_stream(
-            record.session_id,
-            record.session_generation,
-            next_negotiation.clone(),
-        );
-        if negotiation_changed && !session_cancel.is_cancelled() {
-            let _ = peer
-                .send_control(&ControlMessage::NegotiateStream(next_negotiation))
-                .await;
-        }
-        primary_recovery_rx = Some(started.runner.encoder_recovery_receiver());
-        started.runner.request_idr();
-        tasks.push(spawn_host_media_fatal_watcher(
-            started.runner.fatal_exit_receiver(),
-            Arc::clone(&peer),
-            Arc::clone(&deps.orchestrator),
-            record.session_id,
-            session_cancel.clone(),
-        ));
-        let erx = Arc::new(Mutex::new((
-            started.runner.encoded_receiver().clone(),
-            primary_generation,
-        )));
-        let mut inj_box = match started.paired_injector {
-            Some(paired) => paired,
-            None => (deps.injector_builder)(deps.displays.clone())?,
+    let (encoded_rx_slot, injector, initial_hw_encode, initial_runner_hw_allowed, capture_backend) =
+        if video_free {
+            let (_etx, erx) = bounded(1);
+            (
+                Arc::new(Mutex::new((erx, 0))),
+                Arc::new(Mutex::new(
+                    Box::new(NoopInputInjector) as Box<dyn InputInjector>
+                )),
+                deps.prefer_hardware_encoder,
+                deps.prefer_hardware_encoder,
+                default_platform_capture_backend_label(),
+            )
+        } else {
+            let planned_cursor_mode =
+                subordinate_runners.configure_primary_cursor(PrimaryCursorConfig {
+                    display_id: record.negotiated.display_id,
+                    binding_generation: record.session_generation,
+                    requested_mode: record.current_profile.cursor_mode,
+                    backend_label: default_platform_capture_backend_label(),
+                    view_only: record.granted_mode == AccessMode::ViewOnly,
+                    peer_supported: deps
+                        .orchestrator
+                        .peer_capabilities_ext(record.session_id)
+                        .is_some_and(|caps| {
+                            caps.supports(nndesk_protocol::FEAT_CURSOR_PRESENTATION)
+                        }),
+                    privacy_active: deps.system_control.effective_privacy_mode()
+                        != PrivacyScreenMode::Off,
+                });
+            let pool = FrameBufferPool::new(4, DEFAULT_FRAME_POOL_MAX_BYTES);
+            let media_config = HostMediaConfig {
+                initial_display_id: record.negotiated.display_id,
+                target_fps: record.negotiated.target_fps,
+                capture_timeout_ms: 16,
+                encoded_queue_depth: 4,
+                cursor_queue_depth: 16,
+                ..HostMediaConfig::default()
+            }
+            .with_cursor_capture_mode(planned_cursor_mode)
+            .with_backpressure_token(
+                peer.video_send_backpressure_token(record.negotiated.display_id),
+            );
+            let started = start_host_media_runner_with_meta(
+                deps,
+                record.negotiated.selected_codec,
+                enc_cfg.clone(),
+                &record.peer_capabilities,
+                media_config,
+                pool,
+                true,
+            )
+            .await?;
+            let primary_generation = subordinate_runners
+                .attach_primary_runner(&started.runner, record.negotiated.display_id)
+                .ok_or_else(|| AppError::InvalidState("主屏光标 runner 挂载失败".to_owned()))?;
+            let effective = started.effective;
+            let encoder_config = started.encoder_config.clone();
+            let next_negotiation = nndesk_media::apply_effective_format_to_negotiation(
+                &record.negotiated,
+                requested_negotiation.selected_codec,
+                requested_negotiation.chroma,
+                requested_negotiation.color_depth,
+                &effective,
+                false,
+            );
+            let negotiation_changed = next_negotiation.selected_codec
+                != record.negotiated.selected_codec
+                || next_negotiation.chroma != record.negotiated.chroma
+                || next_negotiation.color_depth != record.negotiated.color_depth
+                || next_negotiation.adjustment_reasons != record.negotiated.adjustment_reasons;
+            record.negotiated = next_negotiation.clone();
+            *active_enc_cfg.lock().unwrap_or_else(|p| p.into_inner()) = encoder_config;
+            let _ = deps.orchestrator.commit_effective_stream(
+                record.session_id,
+                record.session_generation,
+                next_negotiation.clone(),
+            );
+            if negotiation_changed && !session_cancel.is_cancelled() {
+                let _ = peer
+                    .send_control(&ControlMessage::NegotiateStream(next_negotiation))
+                    .await;
+            }
+            primary_recovery_rx = Some(started.runner.encoder_recovery_receiver());
+            started.runner.request_idr();
+            tasks.push(spawn_host_media_fatal_watcher(
+                started.runner.fatal_exit_receiver(),
+                Arc::clone(&peer),
+                Arc::clone(&deps.orchestrator),
+                record.session_id,
+                session_cancel.clone(),
+            ));
+            let erx = Arc::new(Mutex::new((
+                started.runner.encoded_receiver().clone(),
+                primary_generation,
+            )));
+            let mut inj_box = match started.paired_injector {
+                Some(paired) => paired,
+                None => (deps.injector_builder)(deps.displays.clone())?,
+            };
+            inj_box.set_input_owner_session(record.session_id, record.session_generation);
+            *media_runner.lock().unwrap_or_else(|p| p.into_inner()) = Some(started.runner);
+            let current_privacy =
+                deps.system_control.effective_privacy_mode() != PrivacyScreenMode::Off;
+            let _ = subordinate_runners.set_cursor_privacy_active(current_privacy);
+            subordinate_runners.reconcile_cursor_capture_modes().await;
+            (
+                erx,
+                Arc::new(Mutex::new(inj_box)),
+                started.hw_encode,
+                started.effective_hw_allowed,
+                started.capture_backend,
+            )
         };
-        inj_box.set_input_owner_session(record.session_id, record.session_generation);
-        *media_runner.lock().unwrap_or_else(|p| p.into_inner()) = Some(started.runner);
-        let current_privacy =
-            deps.system_control.effective_privacy_mode() != PrivacyScreenMode::Off;
-        let _ = subordinate_runners.set_cursor_privacy_active(current_privacy);
-        subordinate_runners.reconcile_cursor_capture_modes().await;
-        (
-            erx,
-            Arc::new(Mutex::new(inj_box)),
-            started.hw_encode,
-            started.capture_backend,
-        )
-    };
 
     let active_hw_encode = Arc::new(AtomicBool::new(initial_hw_encode));
-    // 记录启动时刻门控后的主屏硬编准入值，确保重测恢复后同编码 `UpdateProfile` 可识别需要重建恢复。
-    let active_runner_hw_allowed = Arc::new(AtomicBool::new(deps.prefer_hardware_encoder));
+    // 使用运行器启动边界最终真实采用的硬编准入值初始化，杜绝外层二次采样漂移或文案判定。
+    let active_runner_hw_allowed = Arc::new(AtomicBool::new(initial_runner_hw_allowed));
     // 音视频会话或对端握手中已发送 PeerCapabilitiesExt 的 v3 轻量池立即回发扩展能力；纯单发 RPC 保持静默按需回包。
     let push_initial_ext = interactive
         || deps

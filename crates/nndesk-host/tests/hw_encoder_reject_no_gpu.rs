@@ -634,3 +634,329 @@ async fn headless_host_hardware_codec_toggle_failure_preserves_orchestrator_stat
     let _ = host.shutdown(sd).await;
     let _ = viewer_ep.shutdown(sd.as_instant()).await;
 }
+
+/// 包装 OpenH264 并上报 `is_hardware() == true`，供无头端并发交叠测试零真实 GPU 依赖运行。
+#[cfg(any(windows, target_os = "macos"))]
+struct HeadlessFakeHwH264Encoder {
+    inner: Box<dyn nndesk_application::ports::media::VideoEncoder>,
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+impl nndesk_application::ports::media::VideoEncoder for HeadlessFakeHwH264Encoder {
+    /// 返回被包装编码器标准（H.264）。
+    fn kind(&self) -> VideoCodecKind {
+        self.inner.kind()
+    }
+    /// 声明为硬件编码器以进入硬编提交路径。
+    fn is_hardware(&self) -> bool {
+        true
+    }
+    /// 透传热重配到内部编码器。
+    fn reconfigure(
+        &mut self,
+        cfg: &nndesk_application::ports::media::EncoderConfig,
+    ) -> Result<(), AppError> {
+        self.inner.reconfigure(cfg)
+    }
+    /// 透传 H.264 档次提示。
+    fn set_h264_profile_hint(&mut self, hint: nndesk_application::ports::media::H264ProfileHint) {
+        self.inner.set_h264_profile_hint(hint);
+    }
+    /// 透传协商落地配置。
+    fn negotiated_config(&self) -> Option<nndesk_application::ports::media::EncoderConfig> {
+        self.inner.negotiated_config()
+    }
+    /// 透传关键帧请求。
+    fn request_keyframe(&mut self) {
+        self.inner.request_keyframe();
+    }
+    /// 输出真实 OpenH264 码流以通过宿主启动验证门。
+    fn encode(
+        &mut self,
+        frame: &CapturedFrame,
+        out: &mut Vec<u8>,
+    ) -> Result<nndesk_application::ports::media::EncodedPacketMeta, AppError> {
+        self.inner.encode(frame, out)
+    }
+}
+
+/// 合成 HEVC 硬件编码器夹具，供无头端验证并发开启硬编与 `HEVC` UpdateProfile 交叠。
+#[cfg(any(windows, target_os = "macos"))]
+struct HeadlessFakeHwHevcEncoder;
+
+#[cfg(any(windows, target_os = "macos"))]
+impl nndesk_application::ports::media::VideoEncoder for HeadlessFakeHwHevcEncoder {
+    /// 返回 HEVC 标准标识。
+    fn kind(&self) -> VideoCodecKind {
+        VideoCodecKind::Hevc
+    }
+    /// 声明为硬件编码器。
+    fn is_hardware(&self) -> bool {
+        true
+    }
+    /// 忽略测试重配参数。
+    fn reconfigure(
+        &mut self,
+        _cfg: &nndesk_application::ports::media::EncoderConfig,
+    ) -> Result<(), AppError> {
+        Ok(())
+    }
+    /// 忽略关键帧标记请求。
+    fn request_keyframe(&mut self) {}
+    /// 产出包含 VPS/SPS/PPS/IDR 的最小 Annex-B HEVC 帧。
+    fn encode(
+        &mut self,
+        _frame: &CapturedFrame,
+        out: &mut Vec<u8>,
+    ) -> Result<nndesk_application::ports::media::EncodedPacketMeta, AppError> {
+        out.extend_from_slice(&[
+            0, 0, 0, 1, 0x40, 0x01, 0, 0, 0, 1, 0x42, 0x01, 0, 0, 0, 1, 0x44, 0x01, 0, 0, 0, 1,
+            0x26, 0x01, 0xA0,
+        ]);
+        Ok(nndesk_application::ports::media::EncodedPacketMeta {
+            is_keyframe: true,
+            encode_time_us: 20,
+            is_hdr10: false,
+            is_chroma_444: false,
+        })
+    }
+}
+
+/// 验证无头端 `SetHardwareCodec(true)` 与并发 `UpdateProfile(HEVC)` 交叠时，
+/// 阻塞重建期间安装的新候选会在放行后按最新权威偏好重算为 `HEVC` 而非残留旧 `H.264` 钳制（R3-01）。
+#[cfg(any(windows, target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headless_host_hardware_codec_overlap_with_update_profile_recomputes_hevc() {
+    let _lock = HOST_HW_REJECT_LOCK.lock().await;
+    let _reset = GuardResetOnDrop;
+    set_hardware_codec_driver_fault(None);
+    set_hardware_codec_disabled_by_cli(false);
+    set_hardware_codec_user_enabled(true);
+    clear_hardware_codec_probe_unavailable();
+    set_guard_state_snapshot(HardwareCodecGuardState::Active {
+        hw_encoder: true,
+        hw_decoder: true,
+    });
+
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::<(
+        VideoCodecKind,
+        EncoderBackendChoice,
+    )>::new()));
+    let block_next_hw = Arc::new(AtomicBool::new(false));
+    let entered_hw = Arc::new(tokio::sync::Notify::new());
+    let release_hw = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+
+    let recorded_ctor = Arc::clone(&recorded);
+    let block_hw_ctor = Arc::clone(&block_next_hw);
+    let entered_hw_ctor = Arc::clone(&entered_hw);
+    let release_hw_ctor = Arc::clone(&release_hw);
+
+    let encoder_override: EncoderSelectionOverride = Arc::new(move |candidate| {
+        recorded_ctor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((candidate.codec, candidate.backend));
+        if candidate.backend == EncoderBackendChoice::Hardware
+            && block_hw_ctor.swap(false, Ordering::SeqCst)
+        {
+            entered_hw_ctor.notify_one();
+            let (lock, cvar) = &*release_hw_ctor;
+            let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = cvar.wait_timeout_while(guard, Duration::from_secs(5), |done| !*done);
+        }
+        match (candidate.codec, candidate.backend) {
+            (VideoCodecKind::Hevc, EncoderBackendChoice::Hardware) => Ok((
+                nndesk_media::CodecBackendKind::MfGenericHardware,
+                Box::new(HeadlessFakeHwHevcEncoder),
+            )),
+            (_, EncoderBackendChoice::Hardware) => {
+                let (_, inner) = EncoderFactory::create_software_h264(candidate.config.clone())?;
+                Ok((
+                    nndesk_media::CodecBackendKind::MfGenericHardware,
+                    Box::new(HeadlessFakeHwH264Encoder { inner }),
+                ))
+            }
+            (_, EncoderBackendChoice::OpenH264Software) => {
+                EncoderFactory::create_software_h264(candidate.config.clone())
+            }
+        }
+    });
+
+    let dir = TempDir::new().expect("temp");
+    let layout = DataDirLayout::from_root(dir.path()).expect("layout");
+    let seq = Arc::new(AtomicU32::new(0));
+    let seq_cap = Arc::clone(&seq);
+    let capturer_factory: CapturerFactoryFn = Arc::new(move |_, _| {
+        Ok(Box::new(SyntheticCapturer {
+            seq: Arc::clone(&seq_cap),
+        }))
+    });
+    let injector_factory: InjectorFactoryFn = Arc::new(|_| Ok(Box::new(DummyInjector)));
+
+    let mut cfg = HeadlessHostConfig::production(layout, true);
+    cfg.master_key_provider = Some(Arc::new(MemoryMasterKeyProvider::new()));
+    cfg.displays_override = Some(vec![DisplayInfo {
+        id: 0,
+        name: "Host-0".to_owned(),
+        model_name: None,
+        width: 320,
+        height: 240,
+        refresh_hz: 60,
+        x: 0,
+        y: 0,
+        is_primary: true,
+        is_virtual: false,
+        scale_percent: 100,
+        dpi_scale_percent: 100,
+    }]);
+    cfg.prefer_hardware_encoder = true;
+    cfg.prefer_vram_zero_copy = false;
+    cfg.enable_audio_capture = false;
+    cfg.capturer_factory = Some(capturer_factory);
+    cfg.injector_factory = Some(injector_factory);
+    cfg.encoder_override = Some(encoder_override);
+
+    let host = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), cfg)
+        .await
+        .expect("start host");
+    let pin = host.initial_pin().to_owned();
+    let host_addr = host.endpoint().local_peer_address().expect("host addr");
+    let viewer_ep = Arc::new(
+        IrohTransportEndpoint::bind(EndpointConfig::loopback())
+            .await
+            .expect("viewer ep"),
+    );
+    let viewer_orch = ViewerSessionOrchestrator::new(
+        Arc::clone(&viewer_ep) as Arc<dyn TransportEndpoint>,
+        host_addr.endpoint_id.clone(),
+        None,
+        AccessMode::FullControl,
+        StreamProfile::balanced(),
+    )
+    .expect("viewer orch");
+    let h264_hevc_caps = CodecCapabilities {
+        supported_codecs: vec![VideoCodecKind::H264, VideoCodecKind::Hevc],
+        max_width: 1920,
+        max_height: 1080,
+        max_fps: 60,
+        ..CodecCapabilities::default()
+    };
+    let mut initial_profile = StreamProfile::balanced();
+    initial_profile.preferred_codec = VideoCodecKind::H264;
+    viewer_orch
+        .connect(
+            ViewerConnectRequest {
+                target: host_addr,
+                device_id: None,
+                access_mode: AccessMode::FullControl,
+                profile: initial_profile,
+                auth_method: AuthMethod::TemporaryPin,
+                credential: pin.into_bytes(),
+                capabilities: h264_hevc_caps,
+                client_name: "issue55-host-overlap-viewer".to_owned(),
+                client_os: nndesk_domain::DeviceOs::Linux,
+            },
+            ShutdownDeadline::from_timeout(Duration::from_secs(8)),
+        )
+        .await
+        .expect("connect");
+
+    let sid = host
+        .orchestrator()
+        .active_sessions()
+        .into_iter()
+        .next()
+        .expect("active session")
+        .session_id;
+    let transport = viewer_orch.active_transport().expect("transport");
+    transport
+        .send_control(&ControlMessage::SetHardwareCodec { enabled: false })
+        .await
+        .expect("switch to software");
+    let (ok_init_off, _) = wait_for_hw_codec_ack(transport.as_ref()).await;
+    assert!(ok_init_off);
+    assert_eq!(
+        host.orchestrator().session_prefers_hardware_codec(sid),
+        Some(false)
+    );
+
+    *release_hw.0.lock().unwrap_or_else(|p| p.into_inner()) = false;
+    block_next_hw.store(true, Ordering::SeqCst);
+    transport
+        .send_control(&ControlMessage::SetHardwareCodec { enabled: true })
+        .await
+        .expect("send blocked SetHardwareCodec(true)");
+    tokio::time::timeout(Duration::from_secs(5), entered_hw.notified())
+        .await
+        .expect("等待无头端 SetHardwareCodec(true) 进入工厂阻塞点超时");
+    assert_eq!(
+        host.orchestrator().session_prefers_hardware_codec(sid),
+        Some(false)
+    );
+
+    let mut hevc_profile = StreamProfile::balanced();
+    hevc_profile.preferred_codec = VideoCodecKind::Hevc;
+    hevc_profile.chroma = nndesk_domain::ChromaSubsampling::Yuv420;
+    hevc_profile.color_depth = nndesk_domain::ColorDepth::Bit8;
+    hevc_profile.max_bitrate_kbps = 7000;
+    transport
+        .send_control(&ControlMessage::UpdateProfile(hevc_profile))
+        .await
+        .expect("send HEVC UpdateProfile during blocked enable");
+
+    let install_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let installed = host
+            .orchestrator()
+            .active_sessions()
+            .into_iter()
+            .find(|r| r.session_id == sid)
+            .is_some_and(|r| r.current_profile.preferred_codec == VideoCodecKind::Hevc);
+        if installed {
+            break;
+        }
+        assert!(
+            Instant::now() < install_deadline,
+            "等待无头端交叠 HEVC UpdateProfile 安装候选超时"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    *release_hw.0.lock().unwrap_or_else(|p| p.into_inner()) = true;
+    release_hw.1.notify_all();
+    let (ok_on, _) = wait_for_hw_codec_ack(transport.as_ref()).await;
+    assert!(ok_on);
+
+    let done_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let ok = host
+            .orchestrator()
+            .active_sessions()
+            .into_iter()
+            .find(|r| r.session_id == sid)
+            .is_some_and(|r| {
+                r.last_committed_profile.preferred_codec == VideoCodecKind::Hevc
+                    && r.negotiated.selected_codec == VideoCodecKind::Hevc
+            });
+        if ok {
+            break;
+        }
+        assert!(
+            Instant::now() < done_deadline,
+            "无头端交叠开启硬编后最终协商与提交配置必须重算为 HEVC"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        recorded
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&(VideoCodecKind::Hevc, EncoderBackendChoice::Hardware)),
+        "无头端交叠开启硬编后必须实际以 HEVC Hardware 候选重建运行器"
+    );
+
+    let sd = ShutdownDeadline::from_timeout(Duration::from_secs(3));
+    let _ = viewer_orch.disconnect("done", sd).await;
+    let _ = host.shutdown(sd).await;
+    let _ = viewer_ep.shutdown(sd.as_instant()).await;
+}

@@ -344,6 +344,8 @@ impl LoopbackHarness {
         profile.preferred_codec = VideoCodecKind::H264;
         profile.chroma = ChromaSubsampling::Yuv420;
         profile.color_depth = ColorDepth::Bit8;
+        // 当能力集显式声明 HEVC 时保持硬解偏好开启，防止 `connect_and_start` 把对端能力裁剪为仅 H.264。
+        let prefer_hardware_decoder = host_caps.supported_codecs.contains(&VideoCodecKind::Hevc);
         let viewer = LiveViewerSession::create(ViewerSessionInit {
             device_name: "issue55-host".to_owned(),
             runtime: tokio::runtime::Handle::current(),
@@ -362,7 +364,7 @@ impl LoopbackHarness {
             file_transfer: Arc::new(FileTransferService::new()),
             clipboard: None,
             diagnostics_dir: diag_dir.to_path_buf(),
-            prefer_hardware_decoder: false,
+            prefer_hardware_decoder,
             enable_audio_playback: false,
         })
         .expect("viewer");
@@ -1176,6 +1178,416 @@ async fn hardware_codec_toggle_failure_preserves_orchestrator_state() {
         assert_eq!(after_on_fail_neg, before_on_neg);
         h.wait_for_primary_frame().await;
     }
+
+    h.teardown().await;
+}
+
+/// 合成 HEVC 硬件编码器夹具：产出包含 VPS/SPS/PPS/IDR 的最小 Annex-B 帧以通过宿主启动验证门，
+/// 用于并发交叠测试验证 `HEVC` 协商与重建，完全不依赖物理 GPU。
+#[cfg(any(windows, target_os = "macos"))]
+struct FakeHardwareHevcEncoder;
+
+#[cfg(any(windows, target_os = "macos"))]
+impl nndesk_application::ports::media::VideoEncoder for FakeHardwareHevcEncoder {
+    /// 返回 HEVC 编码标准标识。
+    fn kind(&self) -> VideoCodecKind {
+        VideoCodecKind::Hevc
+    }
+    /// 声明为硬件编码路径以覆盖 `HEVC` 硬编准入与状态提交。
+    fn is_hardware(&self) -> bool {
+        true
+    }
+    /// 忽略测试重配参数并保持成功，验证控制面与协商结果。
+    fn reconfigure(
+        &mut self,
+        _cfg: &nndesk_application::ports::media::EncoderConfig,
+    ) -> Result<(), AppError> {
+        Ok(())
+    }
+    /// 忽略 IDR 标记请求，测试夹具每帧固定输出关键帧。
+    fn request_keyframe(&mut self) {}
+    /// 产出带完整 VPS/SPS/PPS/IDR 的最小 HEVC 随机访问单元，满足宿主运行器校验门禁。
+    fn encode(
+        &mut self,
+        _frame: &CapturedFrame,
+        out: &mut Vec<u8>,
+    ) -> Result<nndesk_application::ports::media::EncodedPacketMeta, AppError> {
+        out.extend_from_slice(&[
+            0, 0, 0, 1, 0x40, 0x01, 0, 0, 0, 1, 0x42, 0x01, 0, 0, 0, 1, 0x44, 0x01, 0, 0, 0, 1,
+            0x26, 0x01, 0xA0,
+        ]);
+        Ok(nndesk_application::ports::media::EncodedPacketMeta {
+            is_keyframe: true,
+            encode_time_us: 20,
+            is_hdr10: false,
+            is_chroma_444: false,
+        })
+    }
+}
+
+/// 构造同时支持 H.264 与 HEVC 的能力集，用于验证并发硬软编切换与 `UpdateProfile` 交叠不丢失目标编码。
+#[cfg(any(windows, target_os = "macos"))]
+fn h264_hevc_caps() -> CodecCapabilities {
+    CodecCapabilities {
+        supported_codecs: vec![VideoCodecKind::H264, VideoCodecKind::Hevc],
+        supports_yuv444: false,
+        supports_hdr10: false,
+        max_width: 1920,
+        max_height: 1080,
+        max_fps: 60,
+        prefers_constrained_baseline: true,
+        ..CodecCapabilities::default()
+    }
+}
+
+/// 验证当运行器启动边界真实采用的 `effective_hw_allowed == false` 且会话已存在非空自动恢复文案
+/// （`"视频编码已自动恢复，当前使用 H.264。"`）时，护盾恢复为 `Active` 后的同编码 `UpdateProfile`
+/// 仍能结构化触发主屏 `Hardware` 重建，不受 `effective_fallback.reasons` 文案干扰（R3-02）。
+#[cfg(any(windows, target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_recovery_reason_does_not_block_hw_reprobe_recovery() {
+    let _lock = HW_GATE_TEST_LOCK.lock().await;
+    let _reset = GuardResetOnDrop;
+
+    set_hardware_codec_driver_fault(None);
+    set_hardware_codec_disabled_by_cli(false);
+    set_hardware_codec_user_enabled(true);
+    set_hardware_codec_probe_unavailable("probe".to_owned(), "pending".to_owned());
+
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::<EncoderBackendChoice>::new()));
+    let recorded_ctor = Arc::clone(&recorded);
+    let encoder_override: EncoderSelectionOverride = Arc::new(move |candidate| {
+        recorded_ctor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(candidate.backend);
+        match candidate.backend {
+            EncoderBackendChoice::Hardware => {
+                let (_, inner) = EncoderFactory::create_software_h264(candidate.config.clone())?;
+                Ok((
+                    CodecBackendKind::MfGenericHardware,
+                    Box::new(FakeHardwareFlagEncoder { inner }),
+                ))
+            }
+            EncoderBackendChoice::OpenH264Software => {
+                EncoderFactory::create_software_h264(candidate.config.clone())
+            }
+        }
+    });
+
+    let h = LoopbackHarness::start(Some(encoder_override), h264_caps()).await;
+    h.wait_for_primary_frame().await;
+    h.wait_for_host_hw_encode(false).await;
+    let rec = h
+        .host_orch
+        .active_sessions()
+        .into_iter()
+        .next()
+        .expect("active session");
+    let sid = rec.session_id;
+    let session_gen = rec.session_generation;
+
+    // 显式写入自动恢复提示原因（非空 reasons），模拟运行期自动恢复到 H.264 软编后的状态。
+    let mut recovery_neg = rec.negotiated;
+    recovery_neg
+        .adjustment_reasons
+        .push("视频编码已自动恢复，当前使用 H.264。".to_owned());
+    h.host_orch
+        .commit_effective_stream(sid, session_gen, recovery_neg)
+        .expect("commit auto recovery reason");
+    assert!(matches!(
+        h.host_orch.session_effective_fallback(sid),
+        Some(Some(ref c)) if c.reasons.iter().any(|r| r == "视频编码已自动恢复，当前使用 H.264。")
+    ));
+
+    clear_hardware_codec_probe_unavailable();
+    set_guard_state_snapshot(HardwareCodecGuardState::Active {
+        hw_encoder: true,
+        hw_decoder: true,
+    });
+
+    let mut profile = StreamProfile::balanced();
+    profile.preferred_codec = VideoCodecKind::H264;
+    profile.chroma = ChromaSubsampling::Yuv420;
+    profile.color_depth = ColorDepth::Bit8;
+    profile.max_bitrate_kbps = 6500;
+    h.bridge
+        .update_profile(profile)
+        .expect("send same-codec bitrate UpdateProfile");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if recorded
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&EncoderBackendChoice::Hardware)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "带自动恢复文案的软启动运行器在护盾恢复后必须仍可触发 Hardware 重建"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    h.wait_for_host_hw_encode(true).await;
+
+    h.teardown().await;
+}
+
+/// 验证桌面端 `SetHardwareCodec` 与并发 `UpdateProfile` 交叠时（开启与关闭双方向），
+/// 阻塞在重建工厂期间安装的新候选不会在放行后残留旧偏好钳制（R3-01），零真实 GPU 与固定 sleep 依赖。
+#[cfg(any(windows, target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hardware_codec_toggle_overlap_with_update_profile_recomputes_negotiation() {
+    let _lock = HW_GATE_TEST_LOCK.lock().await;
+    let _reset = GuardResetOnDrop;
+    set_hardware_codec_driver_fault(None);
+    set_hardware_codec_disabled_by_cli(false);
+    set_hardware_codec_user_enabled(true);
+    clear_hardware_codec_probe_unavailable();
+    set_guard_state_snapshot(HardwareCodecGuardState::Active {
+        hw_encoder: true,
+        hw_decoder: true,
+    });
+
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::<(
+        VideoCodecKind,
+        EncoderBackendChoice,
+    )>::new()));
+    let block_next_hw = Arc::new(AtomicBool::new(false));
+    let entered_hw = Arc::new(tokio::sync::Notify::new());
+    let release_hw = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let block_next_sw = Arc::new(AtomicBool::new(false));
+    let entered_sw = Arc::new(tokio::sync::Notify::new());
+    let release_sw = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+
+    let recorded_ctor = Arc::clone(&recorded);
+    let block_hw_ctor = Arc::clone(&block_next_hw);
+    let entered_hw_ctor = Arc::clone(&entered_hw);
+    let release_hw_ctor = Arc::clone(&release_hw);
+    let block_sw_ctor = Arc::clone(&block_next_sw);
+    let entered_sw_ctor = Arc::clone(&entered_sw);
+    let release_sw_ctor = Arc::clone(&release_sw);
+
+    let encoder_override: EncoderSelectionOverride = Arc::new(move |candidate| {
+        recorded_ctor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((candidate.codec, candidate.backend));
+        if candidate.backend == EncoderBackendChoice::Hardware
+            && block_hw_ctor.swap(false, Ordering::SeqCst)
+        {
+            entered_hw_ctor.notify_one();
+            let (lock, cvar) = &*release_hw_ctor;
+            let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = cvar.wait_timeout_while(guard, Duration::from_secs(5), |done| !*done);
+        }
+        if candidate.backend == EncoderBackendChoice::OpenH264Software
+            && block_sw_ctor.swap(false, Ordering::SeqCst)
+        {
+            entered_sw_ctor.notify_one();
+            let (lock, cvar) = &*release_sw_ctor;
+            let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = cvar.wait_timeout_while(guard, Duration::from_secs(5), |done| !*done);
+        }
+        match (candidate.codec, candidate.backend) {
+            (VideoCodecKind::Hevc, EncoderBackendChoice::Hardware) => Ok((
+                CodecBackendKind::MfGenericHardware,
+                Box::new(FakeHardwareHevcEncoder),
+            )),
+            (_, EncoderBackendChoice::Hardware) => {
+                let (_, inner) = EncoderFactory::create_software_h264(candidate.config.clone())?;
+                Ok((
+                    CodecBackendKind::MfGenericHardware,
+                    Box::new(FakeHardwareFlagEncoder { inner }),
+                ))
+            }
+            (_, EncoderBackendChoice::OpenH264Software) => {
+                EncoderFactory::create_software_h264(candidate.config.clone())
+            }
+        }
+    });
+
+    let h = LoopbackHarness::start(Some(encoder_override), h264_hevc_caps()).await;
+    h.wait_for_primary_frame().await;
+    let sid = h
+        .host_orch
+        .active_sessions()
+        .into_iter()
+        .next()
+        .expect("active session")
+        .session_id;
+
+    // 1. 开启方向：先切到软编，再阻塞 `SetHardwareCodec(true)` 重建，期间发送 `HEVC` UpdateProfile。
+    h.bridge
+        .set_hardware_codec(false)
+        .expect("switch to software before overlap open");
+    let ack_init_off = h.wait_for_ack(SystemControlKind::HardwareCodec).await;
+    assert!(ack_init_off.accepted);
+    assert_eq!(h.host_orch.session_prefers_hardware_codec(sid), Some(false));
+
+    *release_hw.0.lock().unwrap_or_else(|p| p.into_inner()) = false;
+    block_next_hw.store(true, Ordering::SeqCst);
+    h.bridge
+        .set_hardware_codec(true)
+        .expect("send blocked SetHardwareCodec(true)");
+    tokio::time::timeout(Duration::from_secs(5), entered_hw.notified())
+        .await
+        .expect("等待 SetHardwareCodec(true) 进入工厂阻塞点超时");
+    assert_eq!(
+        h.host_orch.session_prefers_hardware_codec(sid),
+        Some(false),
+        "阻塞期间应用层权威偏好仍必须保持 false"
+    );
+
+    let mut hevc_profile = StreamProfile::balanced();
+    hevc_profile.preferred_codec = VideoCodecKind::Hevc;
+    hevc_profile.chroma = ChromaSubsampling::Yuv420;
+    hevc_profile.color_depth = ColorDepth::Bit8;
+    hevc_profile.max_bitrate_kbps = 7000;
+    h.bridge
+        .update_profile(hevc_profile)
+        .expect("send HEVC UpdateProfile during blocked enable");
+
+    let install_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let installed = h
+            .host_orch
+            .active_sessions()
+            .into_iter()
+            .find(|r| r.session_id == sid)
+            .is_some_and(|r| r.current_profile.preferred_codec == VideoCodecKind::Hevc);
+        if installed {
+            break;
+        }
+        assert!(
+            Instant::now() < install_deadline,
+            "等待交叠 HEVC UpdateProfile 安装候选超时"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    *release_hw.0.lock().unwrap_or_else(|p| p.into_inner()) = true;
+    release_hw.1.notify_all();
+    let ack_on = h.wait_for_ack(SystemControlKind::HardwareCodec).await;
+    assert!(ack_on.accepted, "SetHardwareCodec(true) 必须成功");
+
+    let open_done_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let ok = h
+            .host_orch
+            .active_sessions()
+            .into_iter()
+            .find(|r| r.session_id == sid)
+            .is_some_and(|r| {
+                r.last_committed_profile.preferred_codec == VideoCodecKind::Hevc
+                    && r.negotiated.selected_codec == VideoCodecKind::Hevc
+            });
+        if ok {
+            break;
+        }
+        assert!(
+            Instant::now() < open_done_deadline,
+            "交叠开启硬编后最终协商与提交配置必须重算为 HEVC；当前={:?}，recorded={:?}，pref={:?}，fb={:?}",
+            h.host_orch
+                .active_sessions()
+                .into_iter()
+                .find(|r| r.session_id == sid)
+                .map(|r| (
+                    r.current_profile.preferred_codec,
+                    r.last_committed_profile.preferred_codec,
+                    r.negotiated.selected_codec,
+                )),
+            recorded.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            h.host_orch.session_prefers_hardware_codec(sid),
+            h.host_orch.session_effective_fallback(sid),
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        recorded
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&(VideoCodecKind::Hevc, EncoderBackendChoice::Hardware)),
+        "交叠开启硬编后必须实际以 HEVC Hardware 候选重建运行器"
+    );
+
+    // 2. 关闭方向：从 HEVC + 硬编开启出发，阻塞 `SetHardwareCodec(false)` 重建，期间再发 HEVC UpdateProfile。
+    *release_sw.0.lock().unwrap_or_else(|p| p.into_inner()) = false;
+    block_next_sw.store(true, Ordering::SeqCst);
+    h.bridge
+        .set_hardware_codec(false)
+        .expect("send blocked SetHardwareCodec(false)");
+    tokio::time::timeout(Duration::from_secs(5), entered_sw.notified())
+        .await
+        .expect("等待 SetHardwareCodec(false) 进入工厂阻塞点超时");
+    assert_eq!(
+        h.host_orch.session_prefers_hardware_codec(sid),
+        Some(true),
+        "关闭重建阻塞期间应用层权威偏好仍必须保持 true"
+    );
+
+    let mut hevc_profile_2 = StreamProfile::balanced();
+    hevc_profile_2.preferred_codec = VideoCodecKind::Hevc;
+    hevc_profile_2.chroma = ChromaSubsampling::Yuv420;
+    hevc_profile_2.color_depth = ColorDepth::Bit8;
+    hevc_profile_2.max_bitrate_kbps = 7500;
+    h.bridge
+        .update_profile(hevc_profile_2)
+        .expect("send HEVC UpdateProfile during blocked disable");
+
+    let install_deadline_2 = Instant::now() + Duration::from_secs(5);
+    loop {
+        let installed = h
+            .host_orch
+            .active_sessions()
+            .into_iter()
+            .find(|r| r.session_id == sid)
+            .is_some_and(|r| r.current_profile.max_bitrate_kbps == 7500);
+        if installed {
+            break;
+        }
+        assert!(
+            Instant::now() < install_deadline_2,
+            "等待交叠关闭方向 HEVC UpdateProfile 安装候选超时"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    *release_sw.0.lock().unwrap_or_else(|p| p.into_inner()) = true;
+    release_sw.1.notify_all();
+    let ack_off = h.wait_for_ack(SystemControlKind::HardwareCodec).await;
+    assert!(ack_off.accepted, "SetHardwareCodec(false) 必须成功");
+
+    let close_done_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let committed = h
+            .host_orch
+            .active_sessions()
+            .into_iter()
+            .find(|r| r.session_id == sid)
+            .is_some_and(|r| r.last_committed_profile.max_bitrate_kbps == 7500);
+        if committed {
+            break;
+        }
+        assert!(
+            Instant::now() < close_done_deadline,
+            "等待交叠关闭方向 UpdateProfile 提交超时"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let final_rec = h
+        .host_orch
+        .active_sessions()
+        .into_iter()
+        .find(|r| r.session_id == sid)
+        .expect("final session record");
+    assert_eq!(h.host_orch.session_prefers_hardware_codec(sid), Some(false));
+    assert_eq!(final_rec.negotiated.selected_codec, VideoCodecKind::H264);
+    assert_eq!(final_rec.negotiated.chroma, ChromaSubsampling::Yuv420);
+    assert_eq!(final_rec.negotiated.color_depth, ColorDepth::Bit8);
+    h.wait_for_host_hw_encode(false).await;
 
     h.teardown().await;
 }

@@ -132,6 +132,10 @@ pub struct HostMediaProfileTransaction {
     pub snapshot: CommittedHostMediaProfile,
     pub candidate_revision: u64,
     pub candidate_profile: StreamProfile,
+    /// 安装事务时刻的会话硬/软编偏好快照，用于并发 `SetHardwareCodec` 交叠时识别是否需重算候选协商。
+    pub candidate_prefer_hardware_codec: bool,
+    /// 安装事务时刻的前置 `current_profile` 快照，保证延迟重算与安装瞬间遵循同一编码切换语义。
+    pub candidate_previous_profile: StreamProfile,
     /// 候选安装瞬间的独立协商快照，后续已提交 profile 的恢复不得覆盖它。
     pub candidate_negotiation: StreamNegotiation,
 }

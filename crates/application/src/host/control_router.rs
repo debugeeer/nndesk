@@ -57,6 +57,7 @@ fn apply_media_profile_update(
     }
 
     let previous = entry.record.current_profile.clone();
+    let candidate_prefer_hardware_codec = entry.prefer_hardware_codec;
     let snapshot = committed_media_snapshot(entry);
     let candidate_revision = entry.media_revision.wrapping_add(1);
     entry.rollback_snapshot = Some(snapshot.clone());
@@ -81,6 +82,8 @@ fn apply_media_profile_update(
         snapshot,
         candidate_revision,
         candidate_profile: profile.clone(),
+        candidate_prefer_hardware_codec,
+        candidate_previous_profile: previous,
         candidate_negotiation,
     })
 }
@@ -264,6 +267,53 @@ impl HostSessionOrchestrator {
             return Err(AppError::PermissionDenied("此操作需要桌面视频会话".into()));
         }
         apply_media_profile_update(entry, profile, &host_caps, &displays, standalone_app)
+    }
+
+    /// 若会话代次与候选 `media_revision` 仍匹配当前安装事务，按最新权威 `prefer_hardware_codec` 重算候选协商。
+    ///
+    /// 设计原因与约束：
+    /// - 当 `SetHardwareCodec` 与 `UpdateProfile` 并发交叠时，候选事务安装瞬间看到的可能是旧硬/软编偏好；
+    /// - 在不推进 `media_revision`、不改动 `rollback_snapshot` 与 `current_profile` 的前提下重算协商，
+    ///   并保留全部既有 revision 围栏（过期或代次变化直接返回 `None`）；
+    /// - 若候选相对前置配置切换了编码/色度/位深，清理交叠期间旧格式写入的 `effective_fallback`，
+    ///   使其与非交叠顺序 `(SetHardwareCodec -> UpdateProfile)` 的语义严格一致。
+    pub fn recompute_candidate_profile_negotiation_if_current(
+        &self,
+        session_id: SessionId,
+        expected_generation: u64,
+        candidate_revision: u64,
+        previous_profile: &StreamProfile,
+        candidate_profile: &StreamProfile,
+    ) -> Option<StreamNegotiation> {
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        let host_caps = guard.config.capabilities.clone();
+        let displays = guard.config.displays.clone();
+        let entry = guard.sessions.get_mut(&session_id)?;
+        if entry.record.session_generation != expected_generation
+            || entry.media_revision != candidate_revision
+        {
+            return None;
+        }
+        let standalone_app = entry.record.connection_purpose
+            == crate::ports::transport::ConnectionPurpose::StandaloneApp;
+        let format_changed = previous_profile.preferred_codec != candidate_profile.preferred_codec
+            || previous_profile.chroma != candidate_profile.chroma
+            || previous_profile.color_depth != candidate_profile.color_depth;
+        if !standalone_app && format_changed {
+            entry.effective_fallback = None;
+        }
+        let recomputed = negotiate_session_stream(
+            entry,
+            candidate_profile,
+            Some(previous_profile),
+            &host_caps,
+            &displays,
+            None,
+        );
+        if !standalone_app {
+            entry.record.negotiated = recomputed.clone();
+        }
+        Some(recomputed)
     }
 
     /// 预检指定会话是否允许执行 `SetHardwareCodec` 控制操作而不修改任何会话状态。
