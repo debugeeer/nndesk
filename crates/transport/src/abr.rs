@@ -14,7 +14,10 @@ use iroh::endpoint::PathId;
 use nndesk_application::ports::transport::PeerConnectionStats;
 use nndesk_domain::{StreamProfile, TransportPathKind};
 
-pub use crate::abr_config::{AbrConfig, initial_bitrate_for_path};
+pub use crate::abr_config::{
+    AbrConfig, RelayCapPolicy, initial_bitrate_for_path, initial_bitrate_for_path_with_relay,
+    resolve_relay_cap_policy,
+};
 use crate::{abr_config::path_tier, stats::SlidingMinRttTracker};
 
 /// 采样到的实时链路拥塞等级。
@@ -271,10 +274,11 @@ impl AbrController {
 
     /// 热更新目标 `StreamProfile` 上下限（如控制中心切换画质档位或帧率），不断开连接即刻生效。
     ///
+    /// 保留当前生效的 `relay_cap_policy`，避免热切画质将自建中继上限误重置回公共默认 4 Mbps；
     /// 码率与帧率上下限始终按 `last_path` 与最近 RTT 的共享路径边界钳位（无采样时
     /// 以保守的 `Connecting`/启动路径边界处理），绝不在首拍前退回裸区间跳升中继码率或把 600ms Relay 留在 60fps。
     pub fn reconfigure_from_profile(&mut self, profile: &StreamProfile) {
-        let new_config = AbrConfig::from_profile(profile);
+        let new_config = AbrConfig::from_profile_with_relay(profile, self.config.relay_cap_policy);
         let max_increased = new_config.max_bitrate_kbps > self.config.max_bitrate_kbps;
         let fps_increased = new_config.max_fps > self.config.max_fps;
         let last_rtt_ms = self.last_raw_rtt_ms.unwrap_or(0.0).ceil().max(0.0) as u32;
@@ -336,6 +340,41 @@ impl AbrController {
         self.has_known_path = true;
         self.last_raw_rtt_ms = Some(rtt_ms as f32);
         self.reconfigure_from_profile(profile);
+    }
+
+    /// 热更新当前生效的中继码率上限策略，不重置 RTT/拥塞基线。
+    ///
+    /// 下调时立即将当前码率与帧率钳制至新路径边界；上调时保留当前值并交由 AIMD/ABR 平滑爬升。
+    pub fn set_relay_cap_policy(&mut self, policy: RelayCapPolicy) {
+        let normalized = policy.normalized();
+        if self.config.relay_cap_policy == normalized
+            && self.config.relay_cap_bitrate_kbps == normalized.cap_kbps()
+        {
+            return;
+        }
+        self.config.relay_cap_policy = normalized;
+        self.config.relay_cap_bitrate_kbps = normalized.cap_kbps();
+        if self.has_known_path {
+            let last_rtt_ms = self.last_raw_rtt_ms.unwrap_or(0.0).ceil().max(0.0) as u32;
+            let (floor, cap) = self
+                .config
+                .effective_path_bitrate_bounds(self.last_path, last_rtt_ms);
+            self.current_bitrate_kbps = self.current_bitrate_kbps.clamp(floor as f32, cap as f32);
+            let (min_fps, max_fps) = self
+                .config
+                .effective_path_fps_bounds(self.last_path, last_rtt_ms);
+            self.current_fps = self.current_fps.clamp(min_fps, max_fps);
+        }
+    }
+
+    /// 返回当前生效的中继码率上限策略（供遥测日志与测试核验）。
+    pub fn relay_cap_policy(&self) -> RelayCapPolicy {
+        self.config.relay_cap_policy
+    }
+
+    /// 返回当前配置在指定路径与 RTT 下的有效码率上限（kbps），供遥测复用同一边界公式。
+    pub fn effective_bitrate_cap_for(&self, path: TransportPathKind, rtt_ms: u32) -> u32 {
+        self.config.effective_path_bitrate_cap(path, rtt_ms)
     }
 
     /// 返回当前生效的平滑推荐码率（kbps）。

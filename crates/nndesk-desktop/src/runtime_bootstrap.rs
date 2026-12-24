@@ -172,6 +172,7 @@ pub(super) async fn connect_service_host_and_select_seed(
             let initial_patch = HostServiceConfigPatch {
                 device_name: Some(args.settings.device_name.clone()),
                 relay_policy: Some(args.settings.relay_policy.clone()),
+                custom_relay_cap_bitrate_kbps: Some(args.settings.custom_relay_cap_bitrate_kbps),
                 access_policy: Some(args.settings.access_policy.clone()),
                 enable_lan_discovery: Some(args.settings.enable_lan_discovery),
                 assist_auth_mode: Some(map_ui_auth_mode_to_dto(startup_auth_mode)),
@@ -354,6 +355,12 @@ pub(super) fn build_and_start_host_service(
         svc
     };
     host_service.set_config_root(params.config_root);
+    let initial_custom_relay_cap = params
+        .cached_settings
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .custom_relay_cap_bitrate_kbps;
+    host_service.set_custom_relay_cap_bitrate_kbps(initial_custom_relay_cap);
     host_service.set_system_virtual_display(params.virtual_display);
     host_service.set_viewport_fit_controller(params.viewport_fit_controller);
     host_service.set_system_clipboard(sys_clip);
@@ -367,9 +374,13 @@ pub(super) fn build_and_start_host_service(
         let allow_ft = Arc::clone(&allow_ft_for_adopt);
         Box::pin(async move {
             let ui_prefs = prefs.ui_preferences();
-            let (enable_lan_discovery, cached_access_policy) = {
+            let (enable_lan_discovery, cached_access_policy, cached_custom_relay_cap) = {
                 let guard = cached_settings.lock().unwrap_or_else(|p| p.into_inner());
-                (guard.enable_lan_discovery, guard.access_policy.clone())
+                (
+                    guard.enable_lan_discovery,
+                    guard.access_policy.clone(),
+                    guard.custom_relay_cap_bitrate_kbps,
+                )
             };
             let loaded_secrets = load_vault_service_secrets(vault.as_ref()).await;
             let startup_auth_mode = resolve_startup_assist_auth_mode(
@@ -382,6 +393,7 @@ pub(super) fn build_and_start_host_service(
             HostServiceConfigPatch {
                 device_name: Some(orchestrator.host_name()),
                 relay_policy: Some(endpoint.relay_policy()),
+                custom_relay_cap_bitrate_kbps: Some(cached_custom_relay_cap),
                 access_policy: Some(cached_access_policy),
                 enable_lan_discovery: Some(enable_lan_discovery),
                 assist_auth_mode: Some(map_ui_auth_mode_to_dto(startup_auth_mode)),

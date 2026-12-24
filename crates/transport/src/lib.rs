@@ -69,7 +69,8 @@ pub(crate) mod webrtc_reliable_queue;
 
 pub use abr::{
     AbrAdjustmentReason, AbrConfig, AbrController, AbrDecision, AbrLinkActivity, AbrSample,
-    CongestionLevel, initial_bitrate_for_path,
+    CongestionLevel, RelayCapPolicy, initial_bitrate_for_path, initial_bitrate_for_path_with_relay,
+    resolve_relay_cap_policy,
 };
 pub use bulk_stream::{BULK_WRITE_SLICE_BYTES, IrohBulkStream};
 pub use control_decode::{

@@ -264,12 +264,16 @@ async fn settings_rejects_out_of_range_custom_relay_cap_and_v3_future_schema() -
     let dir = tempdir()?;
     let store = TomlSettingsStore::in_root(dir.path())?;
 
-    let mut too_low = AppSettings::default();
-    too_low.custom_relay_cap_bitrate_kbps = 3_999;
+    let too_low = AppSettings {
+        custom_relay_cap_bitrate_kbps: 3_999,
+        ..AppSettings::default()
+    };
     assert!(store.save_if_revision_matches(&too_low, 0).await.is_err());
 
-    let mut too_high = AppSettings::default();
-    too_high.custom_relay_cap_bitrate_kbps = 50_001;
+    let too_high = AppSettings {
+        custom_relay_cap_bitrate_kbps: 50_001,
+        ..AppSettings::default()
+    };
     assert!(store.save_if_revision_matches(&too_high, 0).await.is_err());
 
     let v3_toml = "schema_version = 3\nrevision = 7\n";

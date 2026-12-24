@@ -24,14 +24,16 @@ use nndesk_application::{
         transport::PeerTransport,
     },
 };
-use nndesk_domain::{AccessMode, SessionId};
+use nndesk_domain::{AccessMode, SessionId, TransportPathKind};
 use nndesk_media::{
     CaptureFactory, HostMediaRunner, STREAM_AUDIO_SAMPLE_RATE,
     capture::is_display_resolution_drifted,
 };
 use nndesk_protocol::DatagramPacket;
 use nndesk_protocol::DisplayDescriptor;
-use nndesk_transport::{AbrController, IrohPeerTransport};
+use nndesk_transport::{
+    AbrAdjustmentReason, AbrController, CongestionLevel, IrohPeerTransport, RelayCapPolicy,
+};
 use tokio::{sync::mpsc, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
@@ -886,6 +888,7 @@ pub(crate) struct AbrLoopArgs {
     pub streams: super::SubordinateDisplayMap,
     pub runner_abr: Arc<Mutex<Option<HostMediaRunner>>>,
     pub abr: Arc<Mutex<AbrController>>,
+    pub relay_cap_policy_provider: Arc<dyn Fn() -> RelayCapPolicy + Send + Sync>,
     pub cfg_abr: Arc<Mutex<EncoderConfig>>,
     pub session_id: SessionId,
     pub orchestrator: Arc<HostSessionOrchestrator>,
@@ -907,6 +910,7 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
             streams,
             runner_abr,
             abr,
+            relay_cap_policy_provider,
             cfg_abr,
             session_id,
             orchestrator,
@@ -915,6 +919,13 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
         } = args;
         let mut interval = tokio::time::interval(Duration::from_millis(250));
         let mut last_abr_idr_at: Option<Instant> = None;
+        let mut last_abr_log_key: Option<(
+            RelayCapPolicy,
+            TransportPathKind,
+            AbrAdjustmentReason,
+            CongestionLevel,
+        )> = None;
+        let mut last_abr_log_at: Option<Instant> = None;
         let mut sync_state = SessionTopologySyncState::for_startup();
         let mut last_active_display = orchestrator.active_display_id(session_id);
         streams.bind_peer(&peer_abr);
@@ -1105,10 +1116,57 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
                         continue;
                     }
                     let (sample, activity) = webrtc_slot.sample_abr_inputs(&peer_abr, is_keepalive);
-                    let decision = {
+                    let relay_cap_policy = relay_cap_policy_provider();
+                    let (decision, effective_cap_kbps, smoothed_jitter_ms) = {
                         let mut guard = abr.lock().unwrap_or_else(|p| p.into_inner());
-                        guard.observe_with_activity(&sample, activity)
+                        guard.set_relay_cap_policy(relay_cap_policy);
+                        let decision = guard.observe_with_activity(&sample, activity);
+                        let effective_rtt_u32 = activity
+                            .rtt_ms_f32
+                            .map(|ms| {
+                                if ms <= 0.0 {
+                                    0
+                                } else {
+                                    ms.ceil().max(1.0) as u32
+                                }
+                            })
+                            .unwrap_or(sample.stats.rtt_ms);
+                        let cap_kbps = guard
+                            .effective_bitrate_cap_for(sample.stats.path_kind, effective_rtt_u32);
+                        (decision, cap_kbps, guard.smoothed_jitter_ms())
                     };
+                    let log_key = (
+                        relay_cap_policy,
+                        sample.stats.path_kind,
+                        decision.reason,
+                        decision.congestion_level,
+                    );
+                    let is_relay_like = matches!(
+                        sample.stats.path_kind,
+                        TransportPathKind::Relay | TransportPathKind::Connecting
+                    );
+                    let should_log = last_abr_log_key != Some(log_key)
+                        || (is_relay_like
+                            && last_abr_log_at
+                                .is_none_or(|prev| prev.elapsed() >= Duration::from_secs(2)));
+                    if should_log {
+                        last_abr_log_key = Some(log_key);
+                        last_abr_log_at = Some(Instant::now());
+                        debug!(
+                            session_id = %session_id,
+                            path = ?sample.stats.path_kind,
+                            relay_cap_policy = ?relay_cap_policy,
+                            effective_cap_kbps,
+                            target_kbps = decision.recommended_bitrate_kbps,
+                            fps = decision.recommended_fps,
+                            reason = ?decision.reason,
+                            congestion = ?decision.congestion_level,
+                            smoothed_jitter_ms,
+                            dropped_frames = sample.dropped_video_frames,
+                            stream_resets = activity.delta_stream_resets,
+                            "ABR 调度遥测"
+                        );
+                    }
                     {
                         let mut cfg = cfg_abr.lock().unwrap_or_else(|p| p.into_inner());
                         let diff = cfg.bitrate_kbps.abs_diff(decision.recommended_bitrate_kbps);

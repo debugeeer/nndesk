@@ -306,6 +306,40 @@ pub(crate) fn render_network_tab(
                 .into_any_element(),
         ))
         .when(is_custom_relay, |card| {
+            let current_cap = settings.custom_relay_cap_bitrate_kbps;
+            let cap_presets: [(u32, &'static str, &'static str); 6] = [
+                (4_000, "settings-relay-cap-4m", "4 Mbps"),
+                (8_000, "settings-relay-cap-8m", "8 Mbps"),
+                (16_000, "settings-relay-cap-16m", "16 Mbps"),
+                (24_000, "settings-relay-cap-24m", "24 Mbps"),
+                (32_000, "settings-relay-cap-32m", "32 Mbps"),
+                (50_000, "settings-relay-cap-50m", "50 Mbps"),
+            ];
+            let is_preset = cap_presets.iter().any(|(kbps, _, _)| *kbps == current_cap);
+            let cap_desc = if is_preset {
+                "仅使用自建私有中继时生效；默认公共中继 N0 始终保持 4 Mbps 保护上限。高分屏建议按服务器上行带宽选择".to_owned()
+            } else {
+                format!(
+                    "仅使用自建私有中继时生效；默认公共中继 N0 始终保持 4 Mbps 保护上限。高分屏建议按服务器上行带宽选择 · 当前配置：{}",
+                    format_relay_cap_mbps(current_cap)
+                )
+            };
+            let mut cap_buttons = div().flex().flex_wrap().items_center().gap(px(6.0));
+            for (kbps, id, label) in cap_presets {
+                cap_buttons = cap_buttons.child(choice_button(
+                    id,
+                    label,
+                    current_cap == kbps,
+                    theme,
+                    cx.listener(move |view, _, window, cx| {
+                        view.commit_settings_change(
+                            |draft| draft.custom_relay_cap_bitrate_kbps = kbps,
+                            window,
+                            cx,
+                        );
+                    }),
+                ));
+            }
             card.child(
                 div()
                     .pb(px(12.0))
@@ -335,6 +369,13 @@ pub(crate) fn render_network_tab(
                             })),
                     ),
             )
+            .child(setting_row(
+                "自建中继码率上限",
+                cap_desc,
+                true,
+                theme,
+                cap_buttons.into_any_element(),
+            ))
         })
         .child(setting_row(
             "局域网 mDNS 自动发现",
@@ -555,4 +596,13 @@ fn parse_relay_urls(raw: &str) -> Vec<String> {
         .filter(|item| !item.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+/// 将非预设的自建中继码率上限格式化为简洁可读的 Mbps 文本，保留 TOML 手工整数配置的可视反馈。
+fn format_relay_cap_mbps(kbps: u32) -> String {
+    if kbps.is_multiple_of(1_000) {
+        format!("{} Mbps", kbps / 1_000)
+    } else {
+        format!("{:.1} Mbps", kbps as f64 / 1_000.0)
+    }
 }

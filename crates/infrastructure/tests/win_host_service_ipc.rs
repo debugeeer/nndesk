@@ -649,3 +649,38 @@ async fn create_host_control_pipe_server_rejects_duplicate_first_instance_withou
         }
     );
 }
+
+/// 验证 `custom_relay_cap_bitrate_kbps` 为可选增量字段：省略时不序列化且兼容旧版完整快照判定。
+#[test]
+fn custom_relay_cap_ipc_patch_omits_none_and_keeps_legacy_snapshot_complete() {
+    let legacy_complete = HostServiceConfigPatch {
+        device_name: Some("Legacy-PC".to_owned()),
+        relay_policy: Some(nndesk_application::ports::transport::RelayPolicy::DefaultN0),
+        access_policy: Some(nndesk_domain::AccessPolicy::default()),
+        enable_lan_discovery: Some(true),
+        assist_auth_mode: Some(HostAssistAuthModeDto::Both),
+        allow_file_transfer: Some(true),
+        allow_same_account: Some(true),
+        preferred_virtual_display: PatchValue::Clear,
+        preferred_virtual_audio: PatchValue::Clear,
+        hardware_codec_enabled: Some(true),
+        keep_virtual_displays_on_disconnect: Some(false),
+        config_revision: Some(3),
+        ..HostServiceConfigPatch::default()
+    };
+    assert!(legacy_complete.is_complete_config_snapshot());
+    let json = serde_json::to_value(&legacy_complete).expect("serialize legacy");
+    assert!(json.get("custom_relay_cap_bitrate_kbps").is_none());
+
+    let with_cap = HostServiceConfigPatch {
+        custom_relay_cap_bitrate_kbps: Some(32_000),
+        ..legacy_complete
+    };
+    let framed =
+        encode_host_ipc_frame(&HostServiceRequest::UpdateConfig(with_cap.clone())).expect("encode");
+    let decoded: HostServiceRequest = decode_host_ipc_frame(&framed).expect("decode");
+    let HostServiceRequest::UpdateConfig(decoded_patch) = decoded else {
+        panic!("expected UpdateConfig");
+    };
+    assert_eq!(decoded_patch.custom_relay_cap_bitrate_kbps, Some(32_000));
+}

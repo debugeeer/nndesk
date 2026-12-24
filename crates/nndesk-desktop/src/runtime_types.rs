@@ -536,6 +536,8 @@ impl DesktopRuntime {
         self.record_confirmed_settings(&confirmed, true);
         self.host_orchestrator
             .update_host_name(&confirmed.device_name);
+        self.host_service
+            .set_custom_relay_cap_bitrate_kbps(confirmed.custom_relay_cap_bitrate_kbps);
         if let Err(err) = self
             .account_sync
             .update_base_policy_and_name_with_service_sync(
@@ -611,6 +613,8 @@ impl DesktopRuntime {
                 Ok(saved) => {
                     self.update_cached_settings_if_not_stale(&saved);
                     self.host_orchestrator.update_host_name(&saved.device_name);
+                    self.host_service
+                        .set_custom_relay_cap_bitrate_kbps(saved.custom_relay_cap_bitrate_kbps);
                     let relay_hint = self
                         .account_sync
                         .nat_discovery_hint_for(&saved.relay_policy);
@@ -625,6 +629,9 @@ impl DesktopRuntime {
                         svc.push_config_async(nndesk_infrastructure::HostServiceConfigPatch {
                             device_name: Some(saved.device_name.clone()),
                             relay_policy: Some(saved.relay_policy.clone()),
+                            custom_relay_cap_bitrate_kbps: Some(
+                                saved.custom_relay_cap_bitrate_kbps,
+                            ),
                             access_policy: Some(saved.access_policy.clone()),
                             enable_lan_discovery: Some(saved.enable_lan_discovery),
                             ..nndesk_infrastructure::HostServiceConfigPatch::default()

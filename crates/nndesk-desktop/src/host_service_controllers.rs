@@ -204,6 +204,7 @@ impl HostRuntimeService {
                 .unwrap_or_else(|p| p.into_inner())
                 .clone(),
             preferred_virtual_mic: Arc::clone(&self.preferred_virtual_mic),
+            custom_relay_cap_bitrate_kbps: Arc::clone(&self.custom_relay_cap_bitrate_kbps),
             elevation_in_progress: Arc::clone(&self.elevation_in_progress),
             window_cmd_tx: self
                 .window_cmd_tx
@@ -216,6 +217,16 @@ impl HostRuntimeService {
                 .unwrap_or_else(|p| p.into_inner())
                 .clone(),
         }
+    }
+
+    /// 热更新内嵌被控端自建私有中继码率上限（kbps），活跃会话 ABR 在下一拍平滑应用且不重绑端点。
+    pub fn set_custom_relay_cap_bitrate_kbps(&self, cap_kbps: u32) {
+        let clamped = cap_kbps.clamp(
+            nndesk_application::ports::storage::MIN_CUSTOM_RELAY_CAP_BITRATE_KBPS,
+            nndesk_application::ports::storage::MAX_CUSTOM_RELAY_CAP_BITRATE_KBPS,
+        );
+        self.custom_relay_cap_bitrate_kbps
+            .store(clamped, std::sync::atomic::Ordering::Release);
     }
 
     /// 设置本机用户在「设置 → 驱动」选定的默认首选虚拟麦克风标识（热更新免重启，全部在途与新会话即时可见）。

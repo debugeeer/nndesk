@@ -20,7 +20,10 @@ use std::{
     future::Future,
     path::PathBuf,
     pin::Pin,
-    sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex as StdMutex, RwLock as StdRwLock,
+        atomic::{AtomicBool, AtomicU32},
+    },
     time::Duration,
 };
 
@@ -250,6 +253,8 @@ pub struct HostRuntimeService {
     pub(super) drop_target_resolver: StdMutex<Option<DropTargetDirResolver>>,
     pub(super) system_clipboard: StdMutex<Option<Arc<nndesk_infrastructure::SystemClipboardPort>>>,
     pub(super) preferred_virtual_mic: Arc<StdRwLock<Option<String>>>,
+    /// 运行期共享的自建私有中继码率上限（kbps），供内嵌宿主会话 ABR 每拍热读。
+    pub(super) custom_relay_cap_bitrate_kbps: Arc<AtomicU32>,
     pub(super) elevation_in_progress: Arc<AtomicBool>,
     pub(super) window_cmd_tx:
         StdMutex<Option<crossbeam_channel::Sender<crate::runtime::WindowCommand>>>,
@@ -300,6 +305,9 @@ impl HostRuntimeService {
             drop_target_resolver: StdMutex::new(None),
             system_clipboard: StdMutex::new(None),
             preferred_virtual_mic: Arc::new(StdRwLock::new(None)),
+            custom_relay_cap_bitrate_kbps: Arc::new(AtomicU32::new(
+                nndesk_application::ports::storage::DEFAULT_CUSTOM_RELAY_CAP_BITRATE_KBPS,
+            )),
             elevation_in_progress: Arc::new(AtomicBool::new(false)),
             window_cmd_tx: StdMutex::new(None),
             service_adopt_patch_builder: StdMutex::new(None),
@@ -336,6 +344,9 @@ impl HostRuntimeService {
             drop_target_resolver: StdMutex::new(None),
             system_clipboard: StdMutex::new(None),
             preferred_virtual_mic: Arc::new(StdRwLock::new(None)),
+            custom_relay_cap_bitrate_kbps: Arc::new(AtomicU32::new(
+                nndesk_application::ports::storage::DEFAULT_CUSTOM_RELAY_CAP_BITRATE_KBPS,
+            )),
             elevation_in_progress: Arc::new(AtomicBool::new(false)),
             window_cmd_tx: StdMutex::new(None),
             service_adopt_patch_builder: StdMutex::new(None),

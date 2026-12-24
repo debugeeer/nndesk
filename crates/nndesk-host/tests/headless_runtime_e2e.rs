@@ -466,5 +466,42 @@ fn negotiated_abr_uses_real_stream_profile_instead_of_balanced_default() {
     assert_eq!(abr.current_bitrate_kbps(), 45_000);
 }
 
+/// 回归：Service Host 必须基于 viewer 的 `initial_profile` 与协商结果构建有效档位，
+/// 当移动端请求较低上限（如 Smooth 8 Mbps）时不得被宿主机默认 45 Mbps `balanced()` 抬高。
+#[test]
+fn service_host_respects_viewer_lower_max_bitrate() {
+    let mut viewer_smooth = StreamProfile::balanced();
+    viewer_smooth.target_fps = 30;
+    viewer_smooth.min_bitrate_kbps = 500;
+    viewer_smooth.max_bitrate_kbps = 8_000;
+
+    let negotiated = StreamNegotiation {
+        selected_codec: VideoCodecKind::H264,
+        chroma: ChromaSubsampling::Yuv420,
+        color_depth: ColorDepth::Bit8,
+        width: 1920,
+        height: 1080,
+        target_fps: 30,
+        initial_bitrate_kbps: 4_000,
+        display_id: 0,
+        audio_enabled: false,
+        true_opus_enabled: false,
+        adjustment_reasons: Vec::new(),
+    };
+
+    let effective = build_negotiated_stream_profile(&viewer_smooth, &negotiated);
+    assert_eq!(effective.max_bitrate_kbps, 8_000);
+    assert_eq!(effective.min_bitrate_kbps, 500);
+    assert_eq!(effective.target_fps, 30);
+
+    let abr = build_negotiated_abr_controller(&viewer_smooth, &negotiated);
+    assert_eq!(abr.current_bitrate_kbps(), 4_000);
+    assert_eq!(abr.current_fps(), 30);
+    assert_eq!(
+        abr.effective_bitrate_cap_for(nndesk_domain::TransportPathKind::DirectLan, 5),
+        8_000
+    );
+}
+
 #[path = "suites/headless_clipboard_and_cleanup.rs"]
 mod headless_clipboard_and_cleanup;

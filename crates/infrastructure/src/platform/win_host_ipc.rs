@@ -247,6 +247,9 @@ pub struct HostServiceConfigPatch {
     pub device_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_policy: Option<RelayPolicy>,
+    /// `None` 表示不修改；`Some(kbps)` 表示同步自建私有中继标称码率上限（4_000..=50_000）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_relay_cap_bitrate_kbps: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_policy: Option<AccessPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -283,9 +286,12 @@ pub struct HostServiceConfigPatch {
 impl HostServiceConfigPatch {
     /// 版本化同步是否包含全部非加密 Vault 配置字段；局部补丁不得占用或推进全局配置 revision。
     ///
-    /// 设计约束：桌面端启动若遇到本地 Vault 临时读取异常，`unattended_secret_b64` 与
-    /// `account_session_json` 必须保持 `PatchValue::Unchanged`（绝不折叠为 `Clear` 抹除
-    /// 服务端有效凭据），同时不得阻塞其余完整配置字段的正常版本化收敛。
+    /// 设计约束：
+    /// - 桌面端启动若遇到本地 Vault 临时读取异常，`unattended_secret_b64` 与
+    ///   `account_session_json` 必须保持 `PatchValue::Unchanged`（绝不折叠为 `Clear` 抹除
+    ///   服务端有效凭据），同时不得阻塞其余完整配置字段的正常版本化收敛；
+    /// - `custom_relay_cap_bitrate_kbps` 为 v2 新增的可选增量字段：刻意不纳入必填判定，
+    ///   确保旧版客户端发送的完整 v1 快照仍可兼容通过且不覆盖服务侧已配置的自定义上限。
     pub fn is_complete_config_snapshot(&self) -> bool {
         self.device_name.is_some()
             && self.relay_policy.is_some()

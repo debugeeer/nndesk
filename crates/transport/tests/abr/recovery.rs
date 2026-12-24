@@ -253,3 +253,288 @@ fn relay_or_connecting_high_floor_profiles_recover_immediately_on_direct_upgrade
         }
     }
 }
+
+/// 验证 `resolve_relay_cap_policy` 仅在非空自定义 URL 列表下启用自定义上限，
+/// 对 `DefaultN0`、`Disabled` 与空白/纯空格自定义列表均安全回退为 `PublicDefault`。
+#[test]
+fn custom_relay_cap_policy_resolution_and_public_default_guard() {
+    use nndesk_application::ports::transport::RelayPolicy;
+    use nndesk_transport::{RelayCapPolicy, resolve_relay_cap_policy};
+
+    assert_eq!(
+        resolve_relay_cap_policy(&RelayPolicy::DefaultN0, 50_000),
+        RelayCapPolicy::PublicDefault
+    );
+    assert_eq!(
+        resolve_relay_cap_policy(&RelayPolicy::Disabled, 50_000),
+        RelayCapPolicy::PublicDefault
+    );
+    assert_eq!(
+        resolve_relay_cap_policy(&RelayPolicy::Custom(vec![]), 32_000),
+        RelayCapPolicy::PublicDefault
+    );
+    assert_eq!(
+        resolve_relay_cap_policy(&RelayPolicy::Custom(vec!["   ".to_owned()]), 32_000),
+        RelayCapPolicy::PublicDefault
+    );
+    assert_eq!(
+        resolve_relay_cap_policy(
+            &RelayPolicy::Custom(vec!["https://relay.example.com".to_owned()]),
+            1_000
+        ),
+        RelayCapPolicy::Custom { cap_kbps: 4_000 }
+    );
+    assert_eq!(
+        resolve_relay_cap_policy(
+            &RelayPolicy::Custom(vec!["https://relay.example.com".to_owned()]),
+            90_000
+        ),
+        RelayCapPolicy::Custom { cap_kbps: 50_000 }
+    );
+    assert_eq!(
+        resolve_relay_cap_policy(
+            &RelayPolicy::Custom(vec!["https://relay.example.com".to_owned()]),
+            20_000
+        ),
+        RelayCapPolicy::Custom { cap_kbps: 20_000 }
+    );
+}
+
+/// 验证 `PublicDefault` 与 `Custom`（4/8/16/20/50 Mbps）在全部 RTT 边界处的码率与帧率阶梯。
+#[test]
+fn custom_relay_cap_rtt_and_fps_ladders_across_boundaries() {
+    use nndesk_transport::{RelayCapPolicy, initial_bitrate_for_path_with_relay};
+
+    let mut ultra = StreamProfile::ultra_hdr();
+    ultra.max_bitrate_kbps = 60_000;
+    ultra.target_fps = 120;
+
+    // PublicDefault 保持原有 4000/3000/2000/1000/500 与 <= 30 fps 保护线。
+    let pub_cfg = AbrConfig::from_profile_with_relay(&ultra, RelayCapPolicy::PublicDefault);
+    for (rtt, exp_cap, exp_fps) in [
+        (149, 4_000, 30),
+        (150, 3_000, 30),
+        (249, 3_000, 30),
+        (250, 2_000, 30),
+        (499, 2_000, 30),
+        (500, 1_000, 20),
+        (999, 1_000, 20),
+        (1_000, 500, 15),
+    ] {
+        let (_, cap) = pub_cfg.effective_path_bitrate_bounds(TransportPathKind::Relay, rtt);
+        let (_, max_fps) = pub_cfg.effective_path_fps_bounds(TransportPathKind::Relay, rtt);
+        assert_eq!(cap, exp_cap, "PublicDefault rtt={rtt}");
+        assert_eq!(max_fps, exp_fps, "PublicDefault fps rtt={rtt}");
+    }
+
+    // Custom 4/8/16/20/50 Mbps RTT 与 FPS 阶梯。
+    for (custom_cap, cases) in [
+        (
+            4_000,
+            [
+                (149, 4_000, 30),
+                (150, 3_000, 30),
+                (249, 3_000, 30),
+                (250, 2_000, 30),
+                (499, 2_000, 30),
+                (500, 1_000, 20),
+                (999, 1_000, 20),
+                (1_000, 500, 15),
+            ],
+        ),
+        (
+            8_000,
+            [
+                (149, 8_000, 60),
+                (150, 6_000, 45),
+                (249, 6_000, 45),
+                (250, 4_000, 30),
+                (499, 4_000, 30),
+                (500, 1_000, 20),
+                (999, 1_000, 20),
+                (1_000, 500, 15),
+            ],
+        ),
+        (
+            16_000,
+            [
+                (149, 16_000, 60),
+                (150, 12_000, 45),
+                (249, 12_000, 45),
+                (250, 8_000, 30),
+                (499, 8_000, 30),
+                (500, 1_000, 20),
+                (999, 1_000, 20),
+                (1_000, 500, 15),
+            ],
+        ),
+        (
+            20_000,
+            [
+                (149, 20_000, 60),
+                (150, 15_000, 45),
+                (249, 15_000, 45),
+                (250, 10_000, 30),
+                (499, 10_000, 30),
+                (500, 1_000, 20),
+                (999, 1_000, 20),
+                (1_000, 500, 15),
+            ],
+        ),
+        (
+            50_000,
+            [
+                (149, 50_000, 60),
+                (150, 37_500, 45),
+                (249, 37_500, 45),
+                (250, 25_000, 30),
+                (499, 25_000, 30),
+                (500, 1_000, 20),
+                (999, 1_000, 20),
+                (1_000, 500, 15),
+            ],
+        ),
+    ] {
+        let policy = RelayCapPolicy::Custom {
+            cap_kbps: custom_cap,
+        };
+        let cfg = AbrConfig::from_profile_with_relay(&ultra, policy);
+        for (rtt, exp_cap, exp_fps) in cases {
+            let (floor, cap) = cfg.effective_path_bitrate_bounds(TransportPathKind::Relay, rtt);
+            let (_, max_fps) = cfg.effective_path_fps_bounds(TransportPathKind::Relay, rtt);
+            assert_eq!(cap, exp_cap, "Custom {custom_cap} rtt={rtt}");
+            assert_eq!(max_fps, exp_fps, "Custom {custom_cap} fps rtt={rtt}");
+            let init =
+                initial_bitrate_for_path_with_relay(&ultra, TransportPathKind::Relay, rtt, policy);
+            assert!((floor..=cap).contains(&init));
+        }
+    }
+
+    assert_eq!(
+        initial_bitrate_for_path_with_relay(
+            &ultra,
+            TransportPathKind::Relay,
+            80,
+            RelayCapPolicy::Custom { cap_kbps: 16_000 }
+        ),
+        8_000
+    );
+    assert_eq!(
+        initial_bitrate_for_path_with_relay(
+            &ultra,
+            TransportPathKind::Relay,
+            180,
+            RelayCapPolicy::Custom { cap_kbps: 16_000 }
+        ),
+        5_333
+    );
+}
+
+/// 验证即使自建中继上限配置为 50 Mbps，`Connecting` 路径仍始终保持保守的 `<= 2500 kbps` 与 `<= 30 fps`。
+#[test]
+fn connecting_remains_conservative_even_with_50mbps_custom_relay_cap() {
+    use nndesk_transport::{RelayCapPolicy, initial_bitrate_for_path_with_relay};
+
+    let policy = RelayCapPolicy::Custom { cap_kbps: 50_000 };
+    let ultra = StreamProfile::ultra_hdr();
+    let cfg = AbrConfig::from_profile_with_relay(&ultra, policy);
+    assert_eq!(cfg.path_bitrate_cap(TransportPathKind::Connecting), 2_500);
+
+    for (rtt, exp_cap, exp_fps) in [
+        (50, 2_500, 30),
+        (249, 2_500, 30),
+        (250, 2_000, 30),
+        (500, 1_000, 20),
+        (1_000, 500, 15),
+    ] {
+        let (_, cap) = cfg.effective_path_bitrate_bounds(TransportPathKind::Connecting, rtt);
+        let (_, max_fps) = cfg.effective_path_fps_bounds(TransportPathKind::Connecting, rtt);
+        assert_eq!(cap, exp_cap, "Connecting rtt={rtt}");
+        assert_eq!(max_fps, exp_fps, "Connecting fps rtt={rtt}");
+        assert!(
+            initial_bitrate_for_path_with_relay(&ultra, TransportPathKind::Connecting, rtt, policy)
+                <= exp_cap
+        );
+    }
+}
+
+/// 验证热重配保留 `Custom` 中继上限，以及 `set_relay_cap_policy` 下调即时钳位、上调平滑恢复且不重置 RTT 基线。
+#[test]
+fn custom_relay_cap_preserved_across_reconfigure_and_live_policy_updates() {
+    use nndesk_transport::RelayCapPolicy;
+
+    let policy_24m = RelayCapPolicy::Custom { cap_kbps: 24_000 };
+    let balanced = StreamProfile::balanced();
+    let mut cfg = AbrConfig::from_profile_with_relay(&balanced, policy_24m);
+    cfg.initial_bitrate_kbps = 20_000;
+    let mut abr = AbrController::new_for_path(cfg, TransportPathKind::Relay, 60);
+    let t0 = Instant::now();
+    let _ = abr.observe(&sample(TransportPathKind::Relay, 60, 0.0, 0, t0));
+    let _ = abr.observe(&sample(
+        TransportPathKind::Relay,
+        68,
+        0.0,
+        0,
+        t0 + Duration::from_millis(300),
+    ));
+    assert!(abr.baseline_rtt_ms().is_some());
+    let jitter_before = abr.smoothed_jitter_ms();
+
+    // 热切换 Profile 不得将自建中继策略重置回 PublicDefault。
+    let mut office = StreamProfile::office_true_color();
+    office.max_bitrate_kbps = 40_000;
+    abr.reconfigure_from_profile(&office);
+    assert_eq!(abr.relay_cap_policy(), policy_24m);
+    assert_eq!(
+        abr.effective_bitrate_cap_for(TransportPathKind::Relay, 68),
+        24_000
+    );
+
+    abr.reconfigure_for_path(&balanced, TransportPathKind::Relay, 68);
+    assert_eq!(abr.relay_cap_policy(), policy_24m);
+    assert_eq!(
+        abr.effective_bitrate_cap_for(TransportPathKind::Relay, 68),
+        24_000
+    );
+
+    // 下调上限至 8 Mbps：立即钳制当前码率，保留 RTT 基线。
+    let _ = abr.observe(&sample(
+        TransportPathKind::Relay,
+        60,
+        0.0,
+        0,
+        t0 + Duration::from_millis(600),
+    ));
+    let _ = abr.observe(&sample(
+        TransportPathKind::Relay,
+        70,
+        0.0,
+        0,
+        t0 + Duration::from_millis(900),
+    ));
+    let baseline_before_change = abr.baseline_rtt_ms();
+    let jitter_before_change = abr.smoothed_jitter_ms();
+    abr.set_relay_cap_policy(RelayCapPolicy::Custom { cap_kbps: 8_000 });
+    assert_eq!(abr.current_bitrate_kbps(), 8_000);
+    assert_eq!(abr.baseline_rtt_ms(), baseline_before_change);
+    assert_eq!(abr.smoothed_jitter_ms(), jitter_before_change);
+    let _ = jitter_before;
+
+    // 切回 PublicDefault：立即压至 4 Mbps 与 <= 30 fps。
+    abr.set_relay_cap_policy(RelayCapPolicy::PublicDefault);
+    assert_eq!(abr.current_bitrate_kbps(), 4_000);
+    assert!(abr.current_fps() <= 30);
+
+    // 上调回 16 Mbps：不瞬跳，交由 AIMD 平滑爬升。
+    abr.set_relay_cap_policy(RelayCapPolicy::Custom { cap_kbps: 16_000 });
+    assert_eq!(abr.current_bitrate_kbps(), 4_000);
+    let next = abr.observe(&sample(
+        TransportPathKind::Relay,
+        60,
+        0.0,
+        0,
+        t0 + Duration::from_millis(1_200),
+    ));
+    assert!(next.recommended_bitrate_kbps > 4_000);
+    assert!(next.recommended_bitrate_kbps < 16_000);
+}

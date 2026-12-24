@@ -23,7 +23,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
 };
 
@@ -38,7 +38,10 @@ use nndesk_application::{
 };
 use nndesk_domain::{AccessMode, PrivacyScreenMode};
 use nndesk_media::{DEFAULT_FRAME_POOL_MAX_BYTES, FrameBufferPool, HostMediaConfig};
-use nndesk_transport::{AbrConfig, AbrController, IrohPeerTransport, initial_bitrate_for_path};
+use nndesk_transport::{
+    AbrConfig, AbrController, IrohPeerTransport, RelayCapPolicy,
+    initial_bitrate_for_path_with_relay, resolve_relay_cap_policy,
+};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
@@ -72,6 +75,7 @@ pub struct SessionPumpHooks {
     pub drop_target_resolver: Option<DropTargetDirResolver>,
     pub system_clipboard: Option<Arc<nndesk_infrastructure::SystemClipboardPort>>,
     pub preferred_virtual_mic: Arc<std::sync::RwLock<Option<String>>>,
+    pub custom_relay_cap_bitrate_kbps: Arc<AtomicU32>,
     pub elevation_in_progress: Arc<AtomicBool>,
     pub window_cmd_tx: Option<crossbeam_channel::Sender<crate::runtime::WindowCommand>>,
     pub service_adopt_patch_builder: Option<crate::host_service::ServiceAdoptPatchBuilder>,
@@ -92,6 +96,7 @@ pub async fn spawn_session_pumps(
         drop_target_resolver,
         system_clipboard,
         preferred_virtual_mic,
+        custom_relay_cap_bitrate_kbps,
         elevation_in_progress,
         window_cmd_tx,
         service_adopt_patch_builder,
@@ -129,8 +134,23 @@ pub async fn spawn_session_pumps(
     }
     let clamped_profile = build_clamped_stream_profile(&record.initial_profile, &record.negotiated);
     let st = peer.stats();
-    let path_kbps = initial_bitrate_for_path(&clamped_profile, st.path_kind, st.rtt_ms);
-    let mut abr_cfg = AbrConfig::from_profile(&clamped_profile);
+    let endpoint_for_cap = Arc::clone(&deps.endpoint);
+    let cap_for_provider = Arc::clone(&custom_relay_cap_bitrate_kbps);
+    let relay_cap_policy_provider: Arc<dyn Fn() -> RelayCapPolicy + Send + Sync> =
+        Arc::new(move || {
+            resolve_relay_cap_policy(
+                &endpoint_for_cap.relay_policy(),
+                cap_for_provider.load(Ordering::Acquire),
+            )
+        });
+    let relay_cap_policy = relay_cap_policy_provider();
+    let path_kbps = initial_bitrate_for_path_with_relay(
+        &clamped_profile,
+        st.path_kind,
+        st.rtt_ms,
+        relay_cap_policy,
+    );
+    let mut abr_cfg = AbrConfig::from_profile_with_relay(&clamped_profile, relay_cap_policy);
     // 按真实路径与 RTT 的有效边界钳位首帧码率：Relay/Connecting 绝不能被 profile 的
     // `min_bitrate_kbps`（2~10 Mbps）反向抬升，否则启动瞬间即撑爆中继缓冲区。
     let (path_floor_kbps, path_cap_kbps) =
@@ -393,6 +413,7 @@ pub async fn spawn_session_pumps(
             vram: deps.prefer_vram_zero_copy,
             config: enc_cfg,
             abr: abr_cfg,
+            relay_cap_policy_provider: Arc::clone(&relay_cap_policy_provider),
             cancel: session_cancel.clone(),
             withdraw: Box::new(move || {
                 mount.withdraw();
@@ -421,6 +442,7 @@ pub async fn spawn_session_pumps(
         encoded_rx_slot,
         injector_for_ctrl: Arc::clone(&injector),
         abr_for_ctrl: Arc::clone(&abr),
+        relay_cap_policy_provider: Arc::clone(&relay_cap_policy_provider),
         cfg_for_ctrl: Arc::clone(&active_enc_cfg),
         active_codec,
         active_hw_encode: Arc::clone(&active_hw_encode),
@@ -505,6 +527,7 @@ pub async fn spawn_session_pumps(
             streams: subordinate_runners.clone(),
             runner_abr: Arc::clone(&media_runner),
             abr,
+            relay_cap_policy_provider,
             cfg_abr: Arc::clone(&active_enc_cfg),
             session_id: record.session_id,
             orchestrator: Arc::clone(&deps.orchestrator),
