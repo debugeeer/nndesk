@@ -116,6 +116,7 @@ async fn serve_conn(mut stream: TcpStream, state: Arc<Mutex<RelayMockState>>) {
     let _ = stream.shutdown().await;
 }
 
+/// 设备列表 mock 需兼容查询字符串与控制器字段，避免新客户端契约误判路由或反序列化失败。
 fn route_req(
     method: &str,
     path: &str,
@@ -193,7 +194,10 @@ fn route_req(
                 "online": true
             }),
         ),
-        ("GET", "/api/v1/devices") => ("200 OK", json!({ "devices": [] })),
+        ("GET", p) if p.starts_with("/api/v1/devices") => (
+            "200 OK",
+            json!({ "devices": [], "controller_endpoint_ids": [] }),
+        ),
         _ => (
             "404 Not Found",
             json!({ "error": { "code": "not_found", "message": "未找到" } }),
