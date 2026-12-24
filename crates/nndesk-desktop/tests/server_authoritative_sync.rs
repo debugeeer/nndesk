@@ -42,6 +42,8 @@ mod local_account_only_favorite_regression;
 mod login_and_device_action_regressions;
 #[path = "suites/queued_account_mutation_regressions.rs"]
 mod queued_account_mutation_regressions;
+#[path = "suites/rebind_host_presence_regressions.rs"]
+mod rebind_host_presence_regressions;
 
 #[derive(Default)]
 struct SyncMockState {
@@ -2066,6 +2068,7 @@ where
     (cancel, join)
 }
 
+/// 委派外部重绑必须验证 H；普通 Controller 登录不要求 H 已存在。
 #[cfg(windows)]
 #[test]
 fn delegated_rebind_requires_service_confirmed_bound_snapshot() {
@@ -2155,9 +2158,20 @@ fn delegated_rebind_requires_service_confirmed_bound_snapshot() {
 
     *binding_state.lock().unwrap_or_else(|p| p.into_inner()) =
         Some(HostCloudBindingStateDto::Bound);
+    let missing_host_err = bridge
+        .rebind_local_host()
+        .expect_err("authoritative list without H must reject delegated rebind");
+    assert!(
+        missing_host_err.contains("权威设备清单未包含本机主机"),
+        "err={missing_host_err}"
+    );
+    assert!(desktop.account_sync.local_host_unbound());
+
+    // 普通登录此前已在缺少 H 时成功；仅外部重绑确认补入 H 后才允许转为 Bound。
+    insert_host(&server, &host_ep, "Service-Host");
     bridge
         .rebind_local_host()
-        .expect("Bound snapshot must be accepted");
+        .expect("Bound snapshot with authoritative H must be accepted");
 
     cancel.cancel();
     let _ =
@@ -2359,6 +2373,7 @@ fn login_list_failure_leaves_settings_vault_session_devices_and_server_state_unt
     task.abort();
 }
 
+/// 畸形名称对账失败时不得应用注册新名称；清单保留目标 Host 以隔离该断言。
 #[test]
 fn login_register_new_name_not_applied_when_reconcile_fails() {
     let rt_handle = tokio::runtime::Builder::new_multi_thread()
@@ -2382,7 +2397,6 @@ fn login_register_new_name_not_applied_when_reconcile_fails() {
     });
     {
         let mut guard = server.lock().unwrap_or_else(|p| p.into_inner());
-        guard.devices_override = Some(vec![bad_host]);
         guard.register_name_override = Some("Server-Returned-New-Name".to_string());
     }
     let dir = TempDir::new().expect("dir");
@@ -2394,6 +2408,28 @@ fn login_register_new_name_not_applied_when_reconcile_fails() {
             true,
         ))
         .expect("desktop");
+    let local_ep = desktop.endpoint.local_endpoint_id();
+    let authoritative_devices = vec![
+        json!({
+            "endpoint_id": local_ep.as_str(),
+            "name": "Local-Host",
+            "os": "windows",
+            "role": "host",
+            "favorite": false,
+            "wol_mac": null,
+            "wol_broadcast": null,
+            "wol_port": null,
+            "relay_url": null,
+            "direct_addrs": [],
+            "last_seen_at": "2026-12-05T00:00:00Z",
+            "online": true
+        }),
+        bad_host,
+    ];
+    server
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .devices_override = Some(authoritative_devices);
     let bridge = desktop.ui_bridge();
     let initial = bridge.settings();
     let mut draft = initial.clone();

@@ -162,3 +162,12 @@ pub fn is_controller_device_view(view: &ServerDeviceView) -> bool {
         "android" | "ios"
     )
 }
+
+/// 判断指定记录是否为目标端点的 Host；Controller 或移动主控角色不计入，供重绑确认共用。
+pub fn is_host_device_view_for_endpoint(
+    view: &ServerDeviceView,
+    endpoint: &EndpointIdentity,
+) -> bool {
+    EndpointIdentity::parse(&view.endpoint_id).ok().as_ref() == Some(endpoint)
+        && !is_controller_device_view(view)
+}

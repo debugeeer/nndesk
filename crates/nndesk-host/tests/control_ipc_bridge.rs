@@ -1606,6 +1606,7 @@ struct HostCloudMockState {
     me_requests: usize,
     unbound_register: bool,
     fail_register: bool,
+    fail_list: bool,
     register_name: String,
     devices: Vec<serde_json::Value>,
     list_gate: Option<(
@@ -1625,6 +1626,7 @@ fn host_cloud_mock(name: &str) -> HostCloudMockState {
     }
 }
 
+/// 启动可注入注册、列表失败与门控的 Host 云端 mock，成功注册时同步回写权威设备清单。
 async fn spawn_host_cloud_mock(
     initial: HostCloudMockState,
 ) -> (
@@ -1783,25 +1785,28 @@ async fn spawn_host_cloud_mock(
                         )
                         .await;
                     } else {
-                        write_json(
-                            &mut stream,
-                            "200 OK",
-                            &serde_json::json!({
-                                "endpoint_id": endpoint_id,
-                                "name": name,
-                                "os": "windows",
-                                "role": role,
-                                "favorite": false,
-                                "wol_mac": null,
-                                "wol_broadcast": null,
-                                "wol_port": null,
-                                "relay_url": null,
-                                "direct_addrs": [],
-                                "last_seen_at": "2026-01-01T00:00:00Z",
-                                "online": true
-                            }),
-                        )
-                        .await;
+                        let view = serde_json::json!({
+                            "endpoint_id": endpoint_id.clone(),
+                            "name": name,
+                            "os": "windows",
+                            "role": role,
+                            "favorite": false,
+                            "wol_mac": null,
+                            "wol_broadcast": null,
+                            "wol_port": null,
+                            "relay_url": null,
+                            "direct_addrs": [],
+                            "last_seen_at": "2026-01-01T00:00:00Z",
+                            "online": true
+                        });
+                        {
+                            let mut guard = state_conn.lock().unwrap_or_else(|p| p.into_inner());
+                            guard.devices.retain(|item| {
+                                item["endpoint_id"].as_str() != Some(endpoint_id.as_str())
+                            });
+                            guard.devices.push(view.clone());
+                        }
+                        write_json(&mut stream, "200 OK", &view).await;
                     }
                 } else if line.starts_with("POST /api/v1/devices/heartbeat") {
                     write_json(
@@ -1828,6 +1833,21 @@ async fn spawn_host_cloud_mock(
                     if let Some((entered, release)) = gate {
                         let _ = entered.send(());
                         release.notified().await;
+                    }
+                    if state_conn
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .fail_list
+                    {
+                        write_json(
+                            &mut stream,
+                            "500 Internal Server Error",
+                            &serde_json::json!({
+                                "error": { "code": "internal", "message": "模拟列表失败" }
+                            }),
+                        )
+                        .await;
+                        return;
                     }
                     let devices = {
                         let guard = state_conn.lock().unwrap_or_else(|p| p.into_inner());

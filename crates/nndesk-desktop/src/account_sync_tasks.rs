@@ -125,6 +125,7 @@ impl AccountSyncManager {
     }
 
     /// 注册与对账的统一事务；`force_rebind` 的过期路径必须报错，普通同步才允许丢弃为 `Ok(0)`。
+    /// 目标 Host 校验仅覆盖独立重绑定与委派外部确认，普通委派 Controller 登录不要求云端已存在 H。
     async fn register_local_and_sync_with_rebind_inner(
         &self,
         force_rebind: bool,
@@ -311,7 +312,9 @@ impl AccountSyncManager {
                 return Err(err);
             }
         };
-        let merged = if rebind_confirmed {
+        // 普通委派登录只注册纯主控 V，不能误要求 H；独立重绑定及外部 H 重绑必须验证目标 Host。
+        let require_rebind_host = rebind_confirmed && (!delegated || external_rebind_confirmed);
+        let merged = if require_rebind_host {
             self.merge_cloud_devices_after_rebind(expected_gen, &cloud_resp)
                 .await?
         } else {

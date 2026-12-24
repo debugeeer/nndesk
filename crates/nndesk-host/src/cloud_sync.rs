@@ -32,6 +32,7 @@ use nndesk_infrastructure::{
         server_client::{
             HeartbeatDeviceRequest, RegisterDeviceRequest, ServerApiClient,
             ServerDevicesListResponse, device_os_to_api, is_controller_device_view,
+            is_host_device_view_for_endpoint,
         },
     },
 };
@@ -752,6 +753,17 @@ impl HostCloudSyncManager {
                 return Err(err);
             }
         };
+        if rebind_confirmed {
+            let host_confirmed = list
+                .devices
+                .iter()
+                .any(|item| is_host_device_view_for_endpoint(item, &local_id));
+            if !host_confirmed {
+                // 清单未确认目标 Host 时失败关闭，旧端点即使仍在内存中也不得恢复动态信任。
+                self.set_local_host_unbound_if_generation(expected_gen, true)?;
+                return Err("重绑定后的权威设备清单未包含本机主机，请稍后重试".to_string());
+            }
+        }
         let endpoints_updated = if rebind_confirmed {
             self.update_cloud_endpoints_after_rebind_if_generation(expected_gen, &list)
         } else {

@@ -27,7 +27,8 @@ use tracing::{debug, warn};
 
 use super::{AccountSyncManager, account_scope_from_session};
 use crate::server_client::{
-    ServerDevicesListResponse, is_controller_device_view, server_device_to_host_snapshot,
+    ServerDevicesListResponse, is_controller_device_view, is_host_device_view_for_endpoint,
+    server_device_to_host_snapshot,
 };
 
 /// 入站握手触发按需同步的超时上限，兼顾局域网/公网快速响应与离线降级不拖慢 PIN 握手。
@@ -226,7 +227,8 @@ impl AccountSyncManager {
             .await
     }
 
-    /// 在同一状态锁内提交端点快照，并仅在明确的重绑定 fresh list 路径上清除解绑标记。
+    /// 在同一状态锁内提交端点快照，并仅在目标 Host 已确认的重绑定 fresh list 路径上清除解绑标记。
+    /// 清单缺少目标 Host 时先保持 Unbound 并返回错误，不进入设备簿对账或端点更新。
     async fn merge_cloud_devices_inner(
         &self,
         expected_gen: u64,
@@ -239,6 +241,17 @@ impl AccountSyncManager {
         let scope = self
             .active_account_scope()
             .ok_or_else(|| "账号身份尚未确认，请联网同步后重试".to_string())?;
+        if clear_local_host_unbound {
+            let target_host = self.effective_host_endpoint_id();
+            let host_confirmed = cloud
+                .devices
+                .iter()
+                .any(|item| is_host_device_view_for_endpoint(item, &target_host));
+            if !host_confirmed {
+                self.set_local_host_unbound_if_generation(expected_gen, true)?;
+                return Err("重绑定后的权威设备清单未包含本机主机，请稍后重试".to_string());
+            }
+        }
         let Some(prepared) = self
             .prepare_cloud_sync(cloud, Some(scope.clone()), expected_gen, true)
             .await?
