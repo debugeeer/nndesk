@@ -1,12 +1,15 @@
 //! RFC 5389 国内优先的 STUN 公网映射与 NAT 拓扑异步探测引擎。
 //!
 //! 设计原因与关键约束：
-//! - 自建双端口与国内节点优先，只有首轮零有效观测时才尝试海外节点。
-//! - **严防离线/沙箱/Fake-IP 误报 `UdpBlocked`**：DNS 超时、解析结果全为 Fake-IP、`send_to` 无路由失败或回包全为非公网地址时
-//!   一律返回 `StunNatTopology::Unknown`；仅当确已向真实公网 IP 发出 STUN 包全超时、且并发 TCP 公网连通性探针证实外网可达时，
+//! - 自建双端口与国内节点优先；首轮拓扑仍为 `Unknown`（零有效观测或仅单条有效观测）时，
+//!   在**同一存活 UDP 套接字**上向多厂商海外任播节点池发起回退并合并异源证据，国内已收敛时零额外延迟。
+//! - 主探测、海外回退与可选单次 TCP 确认共享总时长预算（`OVERALL_STUN_PROBE_BUDGET = 1_850ms`），
+//!   保证总耗时安全低于移动端 `2_400ms` 诊断超时。
+//! - **严防离线/沙箱/Fake-IP 误报 `UdpBlocked`**：DNS 超时、解析结果全为 Fake-IP、`send_to` 无路由失败或合并后仍无公网观测且存在非公网回包时
+//!   一律返回 `StunNatTopology::Unknown`；仅当确已向真实公网 IP 发出 STUN 包全超时、且末尾单次 TCP 公网连通性探针证实外网可达时，
 //!   才判定为防火墙封禁 UDP 出站（`StunNatTopology::UdpBlocked`）；
-//! - **消除 `drop` 再 `bind` 端口抢占竞态**：核心引擎 `probe_stun_on_socket` 直接在调用方持有的存活 `UdpSocket`
-//!   上原位完成探测；端点启动路径持续持有端口所有权至 `iroh::Endpoint::bind` 前一刻。
+//! - **消除 `drop` 再 `bind` 端口抢占竞态**：核心引擎 `probe_stun_on_socket` 与 `probe_preferred_routes`
+//!   直接在调用方持有的存活 `UdpSocket` 上原位完成探测；端点启动路径持续持有端口所有权至 `iroh::Endpoint::bind` 前一刻。
 //!
 //! @author kongweiguang
 
@@ -34,13 +37,28 @@ pub use crate::stun_wire::{
 /// 国内节点用于采集同一路由策略下的映射。
 pub const DEFAULT_DOMESTIC_STUN_SERVERS: [&str; 2] =
     ["stun.miwifi.com:3478", "stun.chat.bilibili.com:3478"];
-/// 海外解析可能走代理出口，仅用于国内与自建节点均无有效观测时。
-pub const FALLBACK_OVERSEAS_STUN_SERVERS: [&str; 1] = ["stun.cloudflare.com:3478"];
+/// 海外多厂商独立任播 STUN 节点池（Cloudflare / Google / Twilio），用于首轮国内/自建节点未得出确定拓扑时
+/// 在同一套接字上补足异源证据，规避单运营商不可达或同 IP 去重导致的 `Unknown`。
+pub const FALLBACK_OVERSEAS_STUN_SERVERS: [&str; 3] = [
+    "stun.cloudflare.com:3478",
+    "stun.l.google.com:19302",
+    "global.stun.twilio.com:3478",
+];
+/// 主探测、海外回退与可选单次 TCP 确认共享的总预算，保证整体耗时安全低于移动端 `2_400ms` 诊断超时。
+pub const OVERALL_STUN_PROBE_BUDGET: Duration = Duration::from_millis(1_850);
 
-const DEFAULT_STUN_DNS_BUDGET: Duration = Duration::from_millis(320);
-const DEFAULT_STUN_PROBE_BUDGET: Duration = Duration::from_millis(620);
+const DEFAULT_STUN_DNS_BUDGET: Duration = Duration::from_millis(260);
+const DEFAULT_STUN_PROBE_BUDGET: Duration = Duration::from_millis(520);
 const SECOND_OBSERVATION_SETTLE_BUDGET: Duration = Duration::from_millis(110);
-const DEFAULT_WAN_TCP_CHECK_BUDGET: Duration = Duration::from_millis(350);
+const DEFAULT_WAN_TCP_CHECK_BUDGET: Duration = Duration::from_millis(300);
+
+/// 单轮 STUN 探测采集到的原始证据，供跨轮合并后再统一判定拓扑与执行至多一次 TCP 确认。
+struct RoundOutcome {
+    observations: Vec<StunServerObservation>,
+    queried_ips: Vec<IpAddr>,
+    real_public_ips: Vec<IpAddr>,
+    had_non_public_response: bool,
+}
 
 /// 直接在调用方已绑定且持续持有的 `UdpSocket` 上向异源 STUN 节点并发发起探测：
 /// 全程**零 `drop`、零重绑**，且自动结合公网 TCP 连通性区分离线 `Unknown` 与真实 `UdpBlocked`。
@@ -66,7 +84,8 @@ pub async fn probe_stun_on_socket_with_extra(
     probe_round(socket, servers, extra_stun_addrs, None).await
 }
 
-/// 两阶段共用同一源端口，海外出口仅在整轮没有有效映射时参与。
+/// 两阶段共用同一源端口：首轮已收敛（`Cone`/`Symmetric`）立即返回；
+/// 首轮仍为 `Unknown`（零观测或单观测）时向多厂商海外池回退并合并异源证据，末尾至多执行一次 TCP 确认。
 pub(crate) async fn probe_preferred_routes(
     socket: &UdpSocket,
     extra_stun_addrs: &[SocketAddr],
@@ -80,23 +99,174 @@ pub(crate) async fn probe_preferred_routes(
     .await
 }
 
-/// 注入两组 STUN 路由，以便在同一个真实套接字上验证海外回退。
+/// 注入两组 STUN 路由，以便在同一个真实套接字上验证海外回退、跨轮合并与总预算收敛。
 async fn probe_routes(
     socket: &UdpSocket,
     domestic: &[&str],
     extra_stun_addrs: &[SocketAddr],
     overseas: &[&str],
 ) -> StunTopologyProbe {
-    let primary = probe_stun_on_socket_with_extra(socket, domestic, extra_stun_addrs).await;
-    if primary.external_addr.is_some() {
-        return primary;
+    probe_routes_with_budget(
+        socket,
+        domestic,
+        extra_stun_addrs,
+        overseas,
+        OVERALL_STUN_PROBE_BUDGET,
+        None,
+    )
+    .await
+}
+
+/// 在共享总截止时间内执行主探测 + 条件海外回退 + 至多一次 TCP 可达性确认，全程复用同一 UDP 套接字。
+///
+/// 取舍：仅在 `!primary.had_non_public_response` 时为末尾 TCP 确认预留 `DEFAULT_WAN_TCP_CHECK_BUDGET`，
+/// 确保真实 UDP 封禁场景下海外回退耗尽后仍有足够预算完成 TCP 判别，而存在非公网回包时把剩余时间全给海外回退。
+async fn probe_routes_with_budget(
+    socket: &UdpSocket,
+    domestic: &[&str],
+    extra_stun_addrs: &[SocketAddr],
+    overseas: &[&str],
+    overall_budget: Duration,
+    custom_tcp_targets: Option<&[SocketAddr]>,
+) -> StunTopologyProbe {
+    let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
+    if local_port == 0 {
+        return StunTopologyProbe::default();
     }
-    let fallback = probe_stun_on_socket(socket, overseas).await;
-    if fallback.external_addr.is_none() && fallback.topology == StunNatTopology::Unknown {
-        primary
+
+    let overall_deadline = tokio::time::Instant::now() + overall_budget;
+    let primary =
+        collect_round_on_socket(socket, domestic, extra_stun_addrs, &[], 0, overall_deadline).await;
+
+    let primary_report =
+        classify_distinct_stun_observations(local_port, primary.observations.clone());
+    if primary_report.topology != StunNatTopology::Unknown {
+        debug!(
+            local_port,
+            topology = primary_report.topology.as_code(),
+            external_addr = ?primary_report.external_addr,
+            observation_count = primary_report.observations.len(),
+            "STUN 首轮探测已收敛，跳过海外回退"
+        );
+        return primary_report;
+    }
+
+    let (merged_observations, had_non_public_response, all_real_public_ips) = if overseas.is_empty()
+    {
+        (
+            primary.observations,
+            primary.had_non_public_response,
+            primary.real_public_ips,
+        )
     } else {
-        fallback
+        let now = tokio::time::Instant::now();
+        let tcp_reserve = if primary.had_non_public_response {
+            Duration::ZERO
+        } else {
+            DEFAULT_WAN_TCP_CHECK_BUDGET.min(overall_budget)
+        };
+        let phase2_deadline = overall_deadline
+            .checked_sub(tcp_reserve)
+            .unwrap_or(now)
+            .max(now);
+        if phase2_deadline > now {
+            let fallback = collect_round_on_socket(
+                socket,
+                overseas,
+                &[],
+                &primary.queried_ips,
+                primary.observations.len(),
+                phase2_deadline,
+            )
+            .await;
+            (
+                merge_stun_observations(primary.observations, fallback.observations),
+                primary.had_non_public_response || fallback.had_non_public_response,
+                merge_unique_ips(primary.real_public_ips, fallback.real_public_ips),
+            )
+        } else {
+            (
+                primary.observations,
+                primary.had_non_public_response,
+                primary.real_public_ips,
+            )
+        }
+    };
+
+    let tcp_budget = overall_deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .min(DEFAULT_WAN_TCP_CHECK_BUDGET);
+    let report = finalize_probe(
+        local_port,
+        merged_observations,
+        had_non_public_response,
+        &all_real_public_ips,
+        custom_tcp_targets,
+        tcp_budget,
+    )
+    .await;
+
+    debug!(
+        local_port,
+        topology = report.topology.as_code(),
+        external_addr = ?report.external_addr,
+        observation_count = report.observations.len(),
+        "STUN 两阶段拓扑探测完成"
+    );
+    report
+}
+
+/// 合并两轮有效公网观测：保留发包先后顺序，去除完全重复项，同时保留同 IP 不同端口以供对称 NAT 检测。
+fn merge_stun_observations(
+    mut primary: Vec<StunServerObservation>,
+    fallback: Vec<StunServerObservation>,
+) -> Vec<StunServerObservation> {
+    for obs in fallback {
+        if !primary.contains(&obs) {
+            primary.push(obs);
+        }
     }
+    primary
+}
+
+/// 合并两轮已发包的真实公网 STUN IP 列表并保持去重。
+fn merge_unique_ips(mut primary: Vec<IpAddr>, fallback: Vec<IpAddr>) -> Vec<IpAddr> {
+    for ip in fallback {
+        if !primary.contains(&ip) {
+            primary.push(ip);
+        }
+    }
+    primary
+}
+
+/// 基于合并后的观测与非公网回包标记得出最终报告；仅在零公网观测且无非公网回包且确实向真实公网发包时发起单次 TCP 确认。
+async fn finalize_probe(
+    local_port: u16,
+    observations: Vec<StunServerObservation>,
+    had_non_public_response: bool,
+    real_public_ips: &[IpAddr],
+    custom_tcp_targets: Option<&[SocketAddr]>,
+    tcp_budget: Duration,
+) -> StunTopologyProbe {
+    if !observations.is_empty() {
+        return classify_distinct_stun_observations(local_port, observations);
+    }
+    if had_non_public_response || real_public_ips.is_empty() {
+        return unknown_probe(local_port);
+    }
+    let wan_tcp_ok = match custom_tcp_targets {
+        Some(targets) => confirm_wan_tcp_reachable(targets, tcp_budget).await,
+        None => {
+            let default_targets = build_default_wan_tcp_targets(real_public_ips);
+            confirm_wan_tcp_reachable(&default_targets, tcp_budget).await
+        }
+    };
+    classify_stun_topology_with_reachability(
+        local_port,
+        &observations,
+        real_public_ips.len(),
+        wan_tcp_ok,
+    )
 }
 
 #[cfg(test)]
@@ -120,7 +290,7 @@ async fn send_probe(
     }
 }
 
-/// 自建端点按完整地址去重，域名仍按 IP 去重以免同一 DNS 出口伪造共识。
+/// 单轮显式服务器列表探测：采集原始证据并按需执行末尾 TCP 确认。
 async fn probe_round(
     socket: &UdpSocket,
     servers: &[&str],
@@ -132,6 +302,45 @@ async fn probe_round(
         return StunTopologyProbe::default();
     }
 
+    let phase_deadline =
+        tokio::time::Instant::now() + DEFAULT_STUN_DNS_BUDGET + DEFAULT_STUN_PROBE_BUDGET;
+    let outcome =
+        collect_round_on_socket(socket, servers, extra_stun_addrs, &[], 0, phase_deadline).await;
+    let report = finalize_probe(
+        local_port,
+        outcome.observations,
+        outcome.had_non_public_response,
+        &outcome.real_public_ips,
+        custom_tcp_targets,
+        DEFAULT_WAN_TCP_CHECK_BUDGET,
+    )
+    .await;
+
+    debug!(
+        local_port,
+        topology = report.topology.as_code(),
+        external_addr = ?report.external_addr,
+        observation_count = report.observations.len(),
+        "STUN 拓扑探测完成"
+    );
+    report
+}
+
+/// 在给定套接字与截止时间内执行单轮 DNS 解析、发包与回包采集。
+///
+/// 约束：
+/// - `extra_stun_addrs` 按完整 `SocketAddr` 去重（允许自建双端口复用同一 IP）；
+/// - 域名解析结果同时跳过 `skip_ips` 与本轮已发包 IP，避免跨轮或双域名同 IP 伪造异源共识；
+/// - `existing_valid_count` 用于跨轮衔接 `SECOND_OBSERVATION_SETTLE_BUDGET`，首轮已有 1 条有效观测时
+///   海外回退只需再收 1 条即进入短收尾等待。
+async fn collect_round_on_socket(
+    socket: &UdpSocket,
+    servers: &[&str],
+    extra_stun_addrs: &[SocketAddr],
+    skip_ips: &[IpAddr],
+    existing_valid_count: usize,
+    phase_deadline: tokio::time::Instant,
+) -> RoundOutcome {
     let mut dns_tasks = tokio::task::JoinSet::new();
     for &host in servers {
         let owned = host.to_owned();
@@ -144,8 +353,9 @@ async fn probe_round(
         });
     }
 
-    let dns_deadline = tokio::time::Instant::now() + DEFAULT_STUN_DNS_BUDGET;
-    let mut sent_targets: Vec<(SocketAddr, [u8; 12])> = Vec::with_capacity(servers.len());
+    let dns_deadline = (tokio::time::Instant::now() + DEFAULT_STUN_DNS_BUDGET).min(phase_deadline);
+    let mut sent_targets: Vec<(SocketAddr, [u8; 12])> =
+        Vec::with_capacity(servers.len() + extra_stun_addrs.len());
     for &target in extra_stun_addrs {
         if target.is_ipv4()
             && target.port() != 0
@@ -162,9 +372,10 @@ async fn probe_round(
         }
         match tokio::time::timeout(remaining, dns_tasks.join_next()).await {
             Ok(Some(Ok(Some(target)))) => {
-                if sent_targets
-                    .iter()
-                    .any(|(existing, _)| existing.ip() == target.ip())
+                if skip_ips.contains(&target.ip())
+                    || sent_targets
+                        .iter()
+                        .any(|(existing, _)| existing.ip() == target.ip())
                 {
                     continue;
                 }
@@ -177,29 +388,41 @@ async fn probe_round(
     dns_tasks.abort_all();
 
     if sent_targets.is_empty() {
-        return unknown_probe(local_port);
+        return RoundOutcome {
+            observations: Vec::new(),
+            queried_ips: Vec::new(),
+            real_public_ips: Vec::new(),
+            had_non_public_response: false,
+        };
     }
 
-    let real_public_ips: Vec<IpAddr> = sent_targets
-        .iter()
-        .map(|(sa, _)| sa.ip())
-        .filter(|ip| is_valid_public_ipv4_mapping(SocketAddr::new(*ip, 3478)))
-        .collect();
+    let mut queried_ips = Vec::with_capacity(sent_targets.len());
+    let mut real_public_ips = Vec::with_capacity(sent_targets.len());
+    for &(sa, _) in &sent_targets {
+        let ip = sa.ip();
+        if !queried_ips.contains(&ip) {
+            queried_ips.push(ip);
+        }
+        if is_valid_public_ipv4_mapping(SocketAddr::new(ip, 3478)) && !real_public_ips.contains(&ip)
+        {
+            real_public_ips.push(ip);
+        }
+    }
 
     let mut ordered = vec![None; sent_targets.len()];
     let mut seen_tx_ids: Vec<[u8; 12]> = Vec::with_capacity(sent_targets.len());
     let mut had_non_public_response = false;
-    let overall_deadline = tokio::time::Instant::now() + DEFAULT_STUN_PROBE_BUDGET;
+    let recv_deadline =
+        (tokio::time::Instant::now() + DEFAULT_STUN_PROBE_BUDGET).min(phase_deadline);
     let mut settle_deadline: Option<tokio::time::Instant> = None;
     let mut buf = [0u8; 256];
 
     while seen_tx_ids.len() < sent_targets.len() {
         let active_deadline = match settle_deadline {
-            Some(d) if d < overall_deadline => d,
-            _ => overall_deadline,
+            Some(d) if d < recv_deadline => d,
+            _ => recv_deadline,
         };
-        let now = tokio::time::Instant::now();
-        if now >= active_deadline {
+        if tokio::time::Instant::now() >= active_deadline {
             break;
         }
         let (len, source) =
@@ -220,7 +443,9 @@ async fn probe_round(
                         server_ip: server_addr.ip(),
                         mapped_addr: mapped,
                     });
-                    if ordered.iter().flatten().count() >= 2 && settle_deadline.is_none() {
+                    if existing_valid_count + ordered.iter().flatten().count() >= 2
+                        && settle_deadline.is_none()
+                    {
                         settle_deadline =
                             Some(tokio::time::Instant::now() + SECOND_OBSERVATION_SETTLE_BUDGET);
                     }
@@ -232,35 +457,12 @@ async fn probe_round(
         }
     }
 
-    let observations: Vec<_> = ordered.into_iter().flatten().collect();
-    let report = if !observations.is_empty() {
-        classify_distinct_stun_observations(local_port, observations)
-    } else if had_non_public_response || real_public_ips.is_empty() {
-        unknown_probe(local_port)
-    } else {
-        let wan_tcp_ok = match custom_tcp_targets {
-            Some(targets) => confirm_wan_tcp_reachable(targets, DEFAULT_WAN_TCP_CHECK_BUDGET).await,
-            None => {
-                let default_targets = build_default_wan_tcp_targets(&real_public_ips);
-                confirm_wan_tcp_reachable(&default_targets, DEFAULT_WAN_TCP_CHECK_BUDGET).await
-            }
-        };
-        classify_stun_topology_with_reachability(
-            local_port,
-            &observations,
-            real_public_ips.len(),
-            wan_tcp_ok,
-        )
-    };
-
-    debug!(
-        local_port,
-        topology = report.topology.as_code(),
-        external_addr = ?report.external_addr,
-        observation_count = report.observations.len(),
-        "STUN 拓扑探测完成"
-    );
-    report
+    RoundOutcome {
+        observations: ordered.into_iter().flatten().collect(),
+        queried_ips,
+        real_public_ips,
+        had_non_public_response,
+    }
 }
 
 /// 构造 `Unknown` 拓扑报告辅助函数。

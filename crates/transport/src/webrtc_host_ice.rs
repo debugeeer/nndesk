@@ -25,7 +25,8 @@ use crate::{
     net_env::{is_unusable_direct_ip, local_global_ipv6s, local_routable_ipv4s},
     stats::classify_ip_path_kind,
     stun::{
-        DEFAULT_DOMESTIC_STUN_SERVERS, build_stun_binding_request, parse_stun_binding_response,
+        DEFAULT_DOMESTIC_STUN_SERVERS, FALLBACK_OVERSEAS_STUN_SERVERS, build_stun_binding_request,
+        parse_stun_binding_response,
     },
     udp_socket::{bind_resilient_udp_socket, is_transient_udp_recv_error},
 };
@@ -36,8 +37,10 @@ pub const WEBRTC_SCTP_MAX_BUFFERED_BYTES: usize = 4 * 1024 * 1024;
 const WEBRTC_PEER_STATS_INTERVAL: Duration = Duration::from_millis(250);
 /// 同端口快速 STUN `srflx` DNS 解析预算（180ms）。
 const FAST_SRFLX_DNS_BUDGET: Duration = Duration::from_millis(180);
-/// 同端口快速 STUN `srflx` 首包响应预算（240ms），保证 Answer SDP 在 ~300ms 内极速返回。
+/// 同端口快速 STUN `srflx` 单轮首包响应预算（240ms），保证国内 Answer SDP 在 ~300ms 内极速返回。
 const FAST_SRFLX_RECV_BUDGET: Duration = Duration::from_millis(240);
+/// 国内首轮 + 海外回退快速 `srflx` 共享总预算（900ms），为 1.8s 初始憋帧窗口预留充足 ICE 连通时间。
+const FAST_SRFLX_TOTAL_BUDGET: Duration = Duration::from_millis(900);
 
 /// 已绑定并注册为 `str0m` 本地 ICE `host` 候选的 UDP 套接字描述。
 pub struct BoundIceSocket {
@@ -168,12 +171,51 @@ pub async fn bind_host_ice_sockets(
     Ok((bound, srflx_addr))
 }
 
-/// 在已绑定的物理网卡 IPv4 `UdpSocket` 上直接并发探测首包 STUN `srflx` 公网映射（零 `drop` 再 `bind` 竞态）。
+/// 在已绑定的物理网卡 IPv4 `UdpSocket` 上国内优先、海外回退地探测首包 STUN `srflx` 公网映射（零 `drop` 再 `bind` 竞态）。
 async fn probe_fast_srflx_on_socket(socket: &UdpSocket) -> Option<SocketAddr> {
+    probe_fast_srflx_routes(
+        socket,
+        &DEFAULT_DOMESTIC_STUN_SERVERS,
+        &FALLBACK_OVERSEAS_STUN_SERVERS,
+        FAST_SRFLX_TOTAL_BUDGET,
+    )
+    .await
+}
+
+/// 同端口两阶段快速收集首个合法公网 `srflx` 地址：
+/// 国内首轮命中即刻返回（不引入海外延迟）；未命中时在同一套接字上向海外池回退并跳过已查询 IP。
+async fn probe_fast_srflx_routes(
+    socket: &UdpSocket,
+    domestic: &[&str],
+    overseas: &[&str],
+    total_budget: Duration,
+) -> Option<SocketAddr> {
+    let overall_deadline = tokio::time::Instant::now() + total_budget;
+    let (primary_addr, queried_ips) =
+        probe_fast_srflx_round(socket, domestic, &[], overall_deadline).await;
+    if primary_addr.is_some()
+        || overseas.is_empty()
+        || tokio::time::Instant::now() >= overall_deadline
+    {
+        return primary_addr;
+    }
+    probe_fast_srflx_round(socket, overseas, &queried_ips, overall_deadline)
+        .await
+        .0
+}
+
+/// 执行单轮快速 STUN `srflx` 探测，校验回包来源地址与公网直连属性，并返回本轮已发包 IP 供下轮去重。
+async fn probe_fast_srflx_round(
+    socket: &UdpSocket,
+    servers: &[&str],
+    skip_ips: &[IpAddr],
+    overall_deadline: tokio::time::Instant,
+) -> (Option<SocketAddr>, Vec<IpAddr>) {
     let mut dns_set = tokio::task::JoinSet::new();
-    for host in DEFAULT_DOMESTIC_STUN_SERVERS {
+    for &host in servers {
+        let owned = host.to_owned();
         dns_set.spawn(async move {
-            lookup_host(host).await.ok().and_then(|addrs| {
+            lookup_host(owned).await.ok().and_then(|addrs| {
                 addrs
                     .into_iter()
                     .find(|sa| sa.is_ipv4() && !is_unusable_direct_ip(sa.ip()))
@@ -181,9 +223,9 @@ async fn probe_fast_srflx_on_socket(socket: &UdpSocket) -> Option<SocketAddr> {
         });
     }
 
-    let dns_deadline = tokio::time::Instant::now() + FAST_SRFLX_DNS_BUDGET;
-    let mut tx_ids = Vec::with_capacity(DEFAULT_DOMESTIC_STUN_SERVERS.len());
-    let mut sent_ips = Vec::with_capacity(DEFAULT_DOMESTIC_STUN_SERVERS.len());
+    let dns_deadline = (tokio::time::Instant::now() + FAST_SRFLX_DNS_BUDGET).min(overall_deadline);
+    let mut sent_targets: Vec<(SocketAddr, [u8; 12])> = Vec::with_capacity(servers.len());
+    let mut sent_ips: Vec<IpAddr> = Vec::with_capacity(servers.len());
     while !dns_set.is_empty() {
         let rem = dns_deadline.saturating_duration_since(tokio::time::Instant::now());
         if rem.is_zero() {
@@ -191,7 +233,7 @@ async fn probe_fast_srflx_on_socket(socket: &UdpSocket) -> Option<SocketAddr> {
         }
         match tokio::time::timeout(rem, dns_set.join_next()).await {
             Ok(Some(Ok(Some(target)))) => {
-                if sent_ips.contains(&target.ip()) {
+                if skip_ips.contains(&target.ip()) || sent_ips.contains(&target.ip()) {
                     continue;
                 }
                 sent_ips.push(target.ip());
@@ -199,7 +241,7 @@ async fn probe_fast_srflx_on_socket(socket: &UdpSocket) -> Option<SocketAddr> {
                 tx_id.copy_from_slice(&Uuid::new_v4().as_bytes()[..12]);
                 let req = build_stun_binding_request(tx_id);
                 if socket.send_to(&req, target).await.is_ok() {
-                    tx_ids.push(tx_id);
+                    sent_targets.push((target, tx_id));
                 }
             }
             Ok(Some(_)) => {}
@@ -207,27 +249,35 @@ async fn probe_fast_srflx_on_socket(socket: &UdpSocket) -> Option<SocketAddr> {
         }
     }
     dns_set.abort_all();
-    if tx_ids.is_empty() {
-        return None;
+    if sent_targets.is_empty() {
+        return (None, sent_ips);
     }
 
-    let recv_deadline = tokio::time::Instant::now() + FAST_SRFLX_RECV_BUDGET;
+    let recv_deadline =
+        (tokio::time::Instant::now() + FAST_SRFLX_RECV_BUDGET).min(overall_deadline);
     let mut buf = [0u8; 256];
     while tokio::time::Instant::now() < recv_deadline {
         let rem = recv_deadline.saturating_duration_since(tokio::time::Instant::now());
-        let len = match tokio::time::timeout(rem, socket.recv_from(&mut buf)).await {
-            Ok(Ok((len, _))) => len,
+        let (len, source) = match tokio::time::timeout(rem, socket.recv_from(&mut buf)).await {
+            Ok(Ok(packet)) => packet,
             Ok(Err(err)) if is_transient_udp_recv_error(&err) => continue,
             _ => break,
         };
-        for tx_id in &tx_ids {
+        for &(server_addr, ref tx_id) in &sent_targets {
+            if server_addr != source {
+                continue;
+            }
             if let Some(mapped) = parse_stun_binding_response(&buf[..len], tx_id)
                 && !is_unusable_direct_ip(mapped.ip())
                 && classify_ip_path_kind(mapped.ip()) == TransportPathKind::DirectWan
             {
-                return Some(mapped);
+                return (Some(mapped), sent_ips);
             }
         }
     }
-    None
+    (None, sent_ips)
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/webrtc_srflx_fallback.rs"]
+mod tests;
