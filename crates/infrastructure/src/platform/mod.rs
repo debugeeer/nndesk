@@ -9,8 +9,44 @@ use std::{path::Path, sync::Arc};
 use nndesk_application::ports::terminal::PersistentTerminalPort;
 use nndesk_application::ports::{
     audio::AudioEndpointPort,
-    system::{AutoStartPort, HostPowerControlPort, PlatformPermissionPort, SleepInhibitPort},
+    system::{
+        AutoStartMode, AutoStartPort, HostPowerControlPort, PlatformPermissionPort,
+        SleepInhibitPort,
+    },
 };
+
+/// 开机自启动静默到托盘的标准 CLI 参数。
+#[cfg(feature = "desktop")]
+pub const AUTOSTART_MINIMIZED_ARG: &str = "--minimized";
+/// 开机自启动静默到托盘的兼容别名参数（与 `--minimized` 等价）。
+#[cfg(feature = "desktop")]
+pub const AUTOSTART_TRAY_ALIAS_ARG: &str = "--tray";
+
+/// 判断启动参数切片是否请求静默驻留系统托盘（识别 `--minimized` 与兼容别名 `--tray`）。
+#[cfg(feature = "desktop")]
+pub(crate) fn autostart_args_request_minimized(args: &[String]) -> bool {
+    args.iter()
+        .any(|arg| arg == AUTOSTART_MINIMIZED_ARG || arg == AUTOSTART_TRAY_ALIAS_ARG)
+}
+
+/// 在保留自定义额外参数的前提下，将参数列表规范化为目标 `AutoStartMode` 对应的精确形式。
+#[cfg(feature = "desktop")]
+pub(crate) fn normalize_autostart_args_for_mode(
+    base_args: &[String],
+    mode: AutoStartMode,
+) -> Vec<String> {
+    let mut out: Vec<String> = base_args
+        .iter()
+        .filter(|arg| {
+            arg.as_str() != AUTOSTART_MINIMIZED_ARG && arg.as_str() != AUTOSTART_TRAY_ALIAS_ARG
+        })
+        .cloned()
+        .collect();
+    if mode == AutoStartMode::MinimizedToTray {
+        out.push(AUTOSTART_MINIMIZED_ARG.to_owned());
+    }
+    out
+}
 
 #[cfg(feature = "desktop")]
 pub mod clipboard;
@@ -167,8 +203,9 @@ pub use linux_service::{
     LINUX_AUTOSTART_DESKTOP_FILENAME, LINUX_SYSTEMD_IMPORT_ENV_COMMAND,
     LINUX_SYSTEMD_UNIT_FILENAME, LinuxAutoStart, LinuxDisplayEnvDiagnostic,
     LinuxDisplayEnvSnapshot, LinuxDisplaySessionKind, LinuxPermissionChecker,
-    LinuxPermissionProbeSnapshot, diagnose_linux_systemd_user_env, escape_desktop_exec_arg,
-    escape_systemd_exec_arg, evaluate_linux_permissions, render_systemd_user_unit,
+    LinuxPermissionProbeSnapshot, classify_xdg_desktop_mode, diagnose_linux_systemd_user_env,
+    escape_desktop_exec_arg, escape_systemd_exec_arg, evaluate_linux_permissions,
+    linux_desktop_needs_reconcile, parse_desktop_exec_line, render_systemd_user_unit,
     render_xdg_autostart_desktop, systemd_user_unit_path, xdg_autostart_desktop_path,
 };
 #[cfg(all(feature = "desktop", target_os = "macos"))]
@@ -202,8 +239,9 @@ pub use mac_service::{
     MAC_LAUNCH_AGENT_FILENAME, MAC_LAUNCH_AGENT_LABEL, MAC_SETTINGS_ACCESSIBILITY_URL,
     MAC_SETTINGS_AUDIO_CAPTURE_URL, MAC_SETTINGS_AUDIO_URL, MAC_SETTINGS_PRIVACY_ROOT_URL,
     MAC_SETTINGS_SCREEN_CAPTURE_URL, MacAutoStart, MacPermissionChecker, TccPromptState,
-    TccPromptTracker, escape_plist_xml, launch_agent_plist_path, mac_permission_settings_url,
-    render_launch_agent_plist,
+    TccPromptTracker, classify_launch_agent_mode, escape_plist_xml, launch_agent_plist_path,
+    mac_launch_agent_needs_reconcile, mac_permission_settings_url,
+    parse_launch_agent_program_arguments, render_launch_agent_plist,
 };
 #[cfg(feature = "desktop")]
 pub use mac_virtual_display::*;

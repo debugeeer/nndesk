@@ -9,7 +9,7 @@ pub mod security_tab;
 
 use gpui_kit::{
     AnyElement, Context, FontWeight, SharedString,
-    component::{Sizable as _, button::Button, switch::Switch, tooltip::Tooltip},
+    component::{Disableable as _, Sizable as _, button::Button, switch::Switch, tooltip::Tooltip},
     div,
     prelude::*,
     px,
@@ -448,6 +448,24 @@ fn render_general_tab(
                     let enabled = *checked;
                     view.commit_settings_change(
                         |draft| draft.launch_on_startup = enabled,
+                        window,
+                        cx,
+                    );
+                }))
+                .into_any_element(),
+        ))
+        .child(setting_row(
+            "开机自启时静默到托盘",
+            "系统登录后隐藏至系统托盘运行，不弹出主控台窗口；手动启动仍会正常打开主窗口",
+            true,
+            theme,
+            Switch::new("settings-launch-minimized")
+                .checked(settings.launch_minimized_on_startup)
+                .disabled(!settings.launch_on_startup)
+                .on_click(cx.listener(|view, checked: &bool, window, cx| {
+                    let enabled = *checked;
+                    view.commit_settings_change(
+                        |draft| draft.launch_minimized_on_startup = enabled,
                         window,
                         cx,
                     );

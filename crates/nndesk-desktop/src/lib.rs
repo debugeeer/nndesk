@@ -59,9 +59,66 @@ use tracing::{error, info, warn};
 
 const SHUTDOWN_BUDGET: Duration = Duration::from_secs(6);
 
-/// 初始化结构化日志、校验单实例锁并唤醒已有实例、持有 Windows 安装器检测互斥体、
-/// 启动 Tokio 与六层组合根、运行原生 GPUI 窗口并在退出时执行有界优雅回收。
+/// 桌面端本次进程的启动模式：区分交互式打开主控台与开机自启静默驻留系统托盘。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LaunchMode {
+    #[default]
+    Interactive,
+    MinimizedToTray,
+}
+
+/// 桌面端命令行参数解析结果，供可执行入口与外置集成测试共同复用。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CliAction {
+    PrintVersion,
+    PrintHelp,
+    Run {
+        launch_mode: LaunchMode,
+        disable_hw_codec: bool,
+    },
+}
+
+/// 解析桌面端 CLI 参数（支持 `-V`/`--version`、`-h`/`--help`、`--disable-hw-codec`、`--minimized` 及别名 `--tray`）。
+///
+/// 设计取舍：未知参数保持忽略以兼容 OS 或启动器注入的附加标记（如 macOS `-psn_*`），
+/// 避免因外部未知选项阻断正常启动。
+pub fn parse_cli_args<I, S>(args: I) -> CliAction
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut launch_mode = LaunchMode::Interactive;
+    let mut disable_hw_codec = false;
+    for arg in args {
+        match arg.as_ref() {
+            "--version" | "-V" => return CliAction::PrintVersion,
+            "--help" | "-h" => return CliAction::PrintHelp,
+            "--disable-hw-codec" => disable_hw_codec = true,
+            "--minimized" | "--tray" => launch_mode = LaunchMode::MinimizedToTray,
+            _ => {}
+        }
+    }
+    CliAction::Run {
+        launch_mode,
+        disable_hw_codec,
+    }
+}
+
+/// 构造 `--help` / `-h` 帮助文本，确保文档与 `parse_cli_args` 支持的标志严格一致。
+pub fn format_cli_help(version: &str) -> String {
+    format!(
+        "nnDesk {version} - 跨平台低延迟点对点远程桌面客户端与被控端\n\n用法:\n  nnDesk [选项]\n\n选项:\n  -V, --version        输出版本号并退出\n  -h, --help           输出帮助说明并退出\n  --minimized, --tray  静默启动并驻留至系统托盘（不弹出主控制台窗口）\n  --disable-hw-codec   禁用 GPU 硬件编解码探测与加速，强制使用软件编解码\n\n环境变量:\n  NNDESK_DISABLE_HW_CODEC=1  同 --disable-hw-codec"
+    )
+}
+
+/// 默认交互式启动入口（兼容旧调用方，委托给 `run_with_launch_mode(LaunchMode::Interactive)`）。
 pub fn run() {
+    run_with_launch_mode(LaunchMode::Interactive);
+}
+
+/// 初始化结构化日志、按 `launch_mode` 执行单实例锁裁决（交互式唤醒主窗口，静默模式仅探活不弹窗）、
+/// 持有 Windows 安装器检测互斥体、启动 Tokio 与六层组合根、运行原生 GPUI 窗口并在退出时执行有界优雅回收。
+pub fn run_with_launch_mode(launch_mode: LaunchMode) {
     init_tracing();
 
     let layout = match DataDirLayout::resolve_default() {
@@ -73,13 +130,23 @@ pub fn run() {
     };
 
     // 在拉起 Tokio、打开 SQLite 与绑定 Iroh 之前最先执行单实例裁决：
-    // 若同数据目录已有实例在运行，直接交接前台激活权并唤醒已有主控制台后安静退出，彻底杜绝双进程抢占。
-    let single_instance = match SingleInstanceGuard::acquire_or_activate(layout.root()) {
+    // 交互式重复启动交接前台激活权并唤醒已有主控制台；静默重复启动仅 PING 探活后安静退出，避免抢焦点。
+    let single_instance = match SingleInstanceGuard::acquire_or_activate_with_mode(
+        layout.root(),
+        launch_mode,
+    ) {
         Ok(SingleInstanceOutcome::Primary(guard)) => guard,
         Ok(SingleInstanceOutcome::ActivatedExisting { primary_pid }) => {
             info!(
                 primary_pid,
                 "检测到已有 nnDesk 实例正在运行，已唤醒主控制台窗口，当前重复进程退出"
+            );
+            return;
+        }
+        Ok(SingleInstanceOutcome::AlreadyRunningSilent { primary_pid }) => {
+            info!(
+                primary_pid,
+                "检测到已有 nnDesk 实例正在运行，静默启动模式不唤醒主窗口，当前重复进程安静退出"
             );
             return;
         }
@@ -92,24 +159,28 @@ pub fn run() {
         Err(err) => {
             warn!("初始化单实例保护失败，降级继续启动：{err}");
             // 仅在极端文件系统异常时降级继续，避免阻断用户正常启动。
-            return run_without_single_instance(layout);
+            return run_without_single_instance(layout, launch_mode);
         }
     };
 
-    if !run_as_primary(layout, Some(single_instance)) {
+    if !run_as_primary(layout, Some(single_instance), launch_mode) {
         std::process::exit(1);
     }
 }
 
 /// 极端异常回退路径：当无法在数据目录创建单实例 IPC 文件时仍允许主程序运行。
-fn run_without_single_instance(layout: DataDirLayout) {
-    if !run_as_primary(layout, None) {
+fn run_without_single_instance(layout: DataDirLayout, launch_mode: LaunchMode) {
+    if !run_as_primary(layout, None, launch_mode) {
         std::process::exit(1);
     }
 }
 
 /// 作为唯一主实例执行组合根启动、原生 GPUI 事件循环与有界优雅退出回收（返回 `false` 表示启动失败）。
-fn run_as_primary(layout: DataDirLayout, single_instance: Option<SingleInstanceGuard>) -> bool {
+fn run_as_primary(
+    layout: DataDirLayout,
+    single_instance: Option<SingleInstanceGuard>,
+    launch_mode: LaunchMode,
+) -> bool {
     let _installer_mutex_guard =
         nndesk_infrastructure::updater::acquire_windows_installer_app_mutex();
 
@@ -150,13 +221,18 @@ fn run_as_primary(layout: DataDirLayout, single_instance: Option<SingleInstanceG
 
     info!(
         endpoint_id = %desktop_runtime.endpoint.local_endpoint_id().short_label(),
+        ?launch_mode,
         "NNDesk 桌面端组合根就绪，进入 GPUI 原生事件循环"
     );
 
     let shutdown_handle = single_instance
         .as_ref()
         .map(SingleInstanceGuard::shutdown_handle);
-    windowing::run_native_windows(std::sync::Arc::clone(&desktop_runtime), shutdown_handle);
+    windowing::run_native_windows_with_mode(
+        std::sync::Arc::clone(&desktop_runtime),
+        shutdown_handle,
+        launch_mode,
+    );
 
     if let Some(guard) = &single_instance {
         guard.begin_shutdown();

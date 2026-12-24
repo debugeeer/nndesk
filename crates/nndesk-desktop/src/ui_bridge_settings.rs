@@ -6,6 +6,7 @@ use std::{sync::Arc, time::Duration};
 
 use nndesk_application::ports::{
     storage::{AppSettings, SettingsStore},
+    system::AutoStartMode,
     transport::RelayPolicy,
 };
 use nndesk_transport::validate_relay_policy;
@@ -105,7 +106,10 @@ impl DesktopUiBridge {
                 queue.push_back(PendingSettingsSave {
                     draft,
                     expected_revision,
-                    prev_launch_on_startup: prev_cached.launch_on_startup,
+                    prev_auto_start_mode: AutoStartMode::from_flags(
+                        prev_cached.launch_on_startup,
+                        prev_cached.launch_minimized_on_startup,
+                    ),
                 });
                 optimistic
             };
@@ -126,12 +130,19 @@ impl DesktopUiBridge {
             async move {
                 let _save_guard = rt.settings_save_lock.lock().await;
                 rt.drain_settings_save_queue_locked().await;
-                let prev_auto_start = rt.cached_settings().launch_on_startup;
-                let auto_start_changed = prev_auto_start != draft.launch_on_startup;
+                let prev_cached = rt.cached_settings();
+                let prev_mode = AutoStartMode::from_flags(
+                    prev_cached.launch_on_startup,
+                    prev_cached.launch_minimized_on_startup,
+                );
+                let next_mode = AutoStartMode::from_flags(
+                    draft.launch_on_startup,
+                    draft.launch_minimized_on_startup,
+                );
+                let auto_start_changed = prev_mode != next_mode;
                 if auto_start_changed {
                     let prefs = Arc::clone(&rt.prefs);
-                    let next_auto = draft.launch_on_startup;
-                    tokio::task::spawn_blocking(move || prefs.apply_auto_start(next_auto))
+                    tokio::task::spawn_blocking(move || prefs.apply_auto_start_mode(next_mode))
                         .await
                         .map_err(|err| format!("后台执行开机自启同步任务异常：{err}"))??;
                 }
@@ -145,7 +156,7 @@ impl DesktopUiBridge {
                         if auto_start_changed {
                             let prefs = Arc::clone(&rt.prefs);
                             if let Err(rollback_err) = tokio::task::spawn_blocking(move || {
-                                prefs.apply_auto_start(prev_auto_start)
+                                prefs.apply_auto_start_mode(prev_mode)
                             })
                             .await
                             .map_err(|e| format!("回滚开机自启同步任务异常：{e}"))

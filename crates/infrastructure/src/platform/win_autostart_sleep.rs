@@ -10,12 +10,18 @@ use std::{
 use nndesk_application::{
     AppError,
     ports::system::{
-        AutoStartPort, PermissionStatus, PlatformPermissionPort, PlatformPermissionState,
-        SleepInhibitPort,
+        AutoStartMode, AutoStartPort, PermissionStatus, PlatformPermissionPort,
+        PlatformPermissionState, SleepInhibitPort,
     },
 };
 
-use crate::{error::InfraError, platform::win_session::quote_windows_command_arg};
+use crate::{
+    error::InfraError,
+    platform::{
+        autostart_args_request_minimized, normalize_autostart_args_for_mode,
+        win_session::quote_windows_command_arg,
+    },
+};
 
 /// Windows 当前用户登录自启动注册表子键（`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`）。
 pub const WINDOWS_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -65,6 +71,176 @@ pub fn build_windows_autostart_command(
     Ok(parts.join(" "))
 }
 
+/// 按 `CommandLineToArgvW` 规则解析 Windows 命令行字符串，与 `quote_windows_command_arg` 严格互逆。
+pub fn parse_windows_command_line(cmd_line: &str) -> Vec<String> {
+    let mut chars = cmd_line.chars().peekable();
+    let mut args = Vec::new();
+
+    loop {
+        while matches!(chars.peek(), Some(' ' | '\t' | '\n' | '\r')) {
+            let _ = chars.next();
+        }
+        if chars.peek().is_none() {
+            break;
+        }
+
+        let mut token = String::new();
+        let mut in_quotes = false;
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => {
+                    let mut backslashes = 1usize;
+                    while matches!(chars.peek(), Some('\\')) {
+                        let _ = chars.next();
+                        backslashes += 1;
+                    }
+                    if matches!(chars.peek(), Some('"')) {
+                        for _ in 0..(backslashes / 2) {
+                            token.push('\\');
+                        }
+                        if backslashes % 2 == 1 {
+                            let _ = chars.next();
+                            token.push('"');
+                        } else {
+                            let _ = chars.next();
+                            in_quotes = !in_quotes;
+                        }
+                    } else {
+                        for _ in 0..backslashes {
+                            token.push('\\');
+                        }
+                    }
+                }
+                '"' => {
+                    in_quotes = !in_quotes;
+                }
+                ' ' | '\t' | '\n' | '\r' if !in_quotes => {
+                    break;
+                }
+                other => {
+                    token.push(other);
+                }
+            }
+        }
+        args.push(token);
+    }
+
+    args
+}
+
+/// 从 Windows 自启命令行中拆解 `(可执行文件路径, 参数列表)`；兼容未加引号且含空格的 `.exe` 路径。
+pub fn parse_windows_autostart_parts(cmd_line: &str) -> Option<(String, Vec<String>)> {
+    let trimmed = cmd_line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let (exe, args) = if trimmed.starts_with('"') {
+        let mut parts = parse_windows_command_line(trimmed);
+        if parts.is_empty() {
+            return None;
+        }
+        let exe = parts.remove(0);
+        (exe, parts)
+    } else {
+        // 兼容历史未加引号且目录含空格的 `.exe` 启动项（截取至首个边界 `.exe` 结尾）。
+        let lower = trimmed.to_ascii_lowercase();
+        let exe_boundary = lower.match_indices(".exe").find_map(|(idx, _)| {
+            let end = idx + 4;
+            let next = trimmed.as_bytes().get(end).copied();
+            (next.is_none() || next.is_some_and(|b| b.is_ascii_whitespace())).then_some(end)
+        });
+        match exe_boundary {
+            Some(end) => {
+                let exe = trimmed[..end].trim().to_owned();
+                let rest = parse_windows_command_line(&trimmed[end..]);
+                (exe, rest)
+            }
+            None => {
+                let mut parts = parse_windows_command_line(trimmed);
+                if parts.is_empty() {
+                    return None;
+                }
+                let exe = parts.remove(0);
+                (exe, parts)
+            }
+        }
+    };
+
+    let exe = exe.trim().to_owned();
+    (!exe.is_empty()).then_some((exe, args))
+}
+
+/// 按目标 `AutoStartMode` 构造 Windows `HKCU\...\Run` 命令行（`Disabled` 返回 `Ok(None)`）。
+pub fn windows_autostart_command_for_mode(
+    executable_path: &Path,
+    mode: AutoStartMode,
+) -> Result<Option<String>, InfraError> {
+    if !mode.is_enabled() {
+        return Ok(None);
+    }
+    let args = normalize_autostart_args_for_mode(&[], mode);
+    build_windows_autostart_command(executable_path, &args).map(Some)
+}
+
+/// 根据 Windows 注册表自启命令行识别其当前登记的自启模式（纯函数，可跨平台离线测试）。
+pub fn classify_windows_autostart_command(cmd_line: &str) -> AutoStartMode {
+    let Some((_, args)) = parse_windows_autostart_parts(cmd_line) else {
+        return AutoStartMode::Disabled;
+    };
+    if autostart_args_request_minimized(&args) {
+        AutoStartMode::MinimizedToTray
+    } else {
+        AutoStartMode::Interactive
+    }
+}
+
+/// 比较 Windows 路径文本与目标 `Path` 是否指向同一可执行文件（忽略大小写、斜杠方向与 `\\?\` 前缀）。
+fn windows_exe_paths_match(parsed_exe: &str, expected_exe: &Path) -> bool {
+    let Some(expected_str) = expected_exe.to_str() else {
+        return false;
+    };
+    let normalize = |raw: &str| -> String {
+        let mut s = raw.trim().to_owned();
+        if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+            s = format!(r"\\{stripped}");
+        } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            s = stripped.to_owned();
+        }
+        s.replace('/', "\\")
+    };
+    normalize(parsed_exe).eq_ignore_ascii_case(&normalize(expected_str))
+}
+
+/// 判断 Windows 注册表当前值是否需要按期望可执行文件与模式重新写入对账（纯函数，可跨平台离线测试）。
+pub fn windows_autostart_needs_reconcile(
+    existing_cmd: Option<&str>,
+    expected_exe: &Path,
+    desired: AutoStartMode,
+) -> bool {
+    windows_autostart_needs_reconcile_with_args(existing_cmd, expected_exe, &[], desired)
+}
+
+/// 带基础自定义参数的 Windows 注册表自启对账判定：精确核验可执行文件路径与规范化参数列表。
+fn windows_autostart_needs_reconcile_with_args(
+    existing_cmd: Option<&str>,
+    expected_exe: &Path,
+    base_args: &[String],
+    desired: AutoStartMode,
+) -> bool {
+    if !desired.is_enabled() {
+        return existing_cmd.is_some();
+    }
+    let Some(raw) = existing_cmd else {
+        return true;
+    };
+    let Some((parsed_exe, parsed_args)) = parse_windows_autostart_parts(raw) else {
+        return true;
+    };
+    let expected_args = normalize_autostart_args_for_mode(base_args, desired);
+    !(windows_exe_paths_match(&parsed_exe, expected_exe) && parsed_args == expected_args)
+}
+
 /// Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 开机自启适配器。
 #[derive(Clone, Debug)]
 pub struct WindowsAutoStart {
@@ -102,31 +278,38 @@ impl WindowsAutoStart {
         }
     }
 
+    /// 解析当前适配器使用的可执行文件路径。
+    fn resolve_executable_path(&self) -> Result<PathBuf, InfraError> {
+        match &self.executable_path_override {
+            Some(path) => Ok(path.clone()),
+            None => std::env::current_exe()
+                .map_err(|err| InfraError::storage_io("获取当前可执行文件路径", err)),
+        }
+    }
+
     /// 构造拟写入注册表的启动命令行。
     pub fn resolve_command_line(&self) -> Result<String, InfraError> {
-        let exe = match &self.executable_path_override {
-            Some(path) => path.clone(),
-            None => std::env::current_exe()
-                .map_err(|err| InfraError::storage_io("获取当前可执行文件路径", err))?,
-        };
+        let exe = self.resolve_executable_path()?;
         build_windows_autostart_command(&exe, &self.args)
+    }
+
+    /// 构造指定自启模式对应的注册表启动命令行（保留自定义额外参数并规范化静默标志）。
+    pub fn resolve_command_line_for_mode(
+        &self,
+        mode: AutoStartMode,
+    ) -> Result<Option<String>, InfraError> {
+        if !mode.is_enabled() {
+            return Ok(None);
+        }
+        let exe = self.resolve_executable_path()?;
+        let args = normalize_autostart_args_for_mode(&self.args, mode);
+        build_windows_autostart_command(&exe, &args).map(Some)
     }
 }
 
 impl AutoStartPort for WindowsAutoStart {
     fn is_enabled(&self) -> Result<bool, AppError> {
-        #[cfg(windows)]
-        {
-            win_reg::hkcu_run_is_enabled(&self.value_name).map_err(AppError::from)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = &self.value_name;
-            Err(AppError::from(InfraError::Unsupported {
-                feature: "windows_autostart",
-                reason: "当前非 Windows 平台，不支持 HKCU Run 注册表开机自启".to_owned(),
-            }))
-        }
+        Ok(self.current_mode()?.is_enabled())
     }
 
     fn set_enabled(&self, enabled: bool) -> Result<(), AppError> {
@@ -143,6 +326,70 @@ impl AutoStartPort for WindowsAutoStart {
         #[cfg(not(windows))]
         {
             let _ = (enabled, &self.value_name);
+            Err(AppError::from(InfraError::Unsupported {
+                feature: "windows_autostart",
+                reason: "当前非 Windows 平台，不支持 HKCU Run 注册表开机自启".to_owned(),
+            }))
+        }
+    }
+
+    fn current_mode(&self) -> Result<AutoStartMode, AppError> {
+        #[cfg(windows)]
+        {
+            let Some(raw) =
+                win_reg::hkcu_run_read_raw_value(&self.value_name).map_err(AppError::from)?
+            else {
+                return Ok(AutoStartMode::Disabled);
+            };
+            if !win_reg::is_valid_autostart_command_line(&raw) {
+                return Ok(AutoStartMode::Disabled);
+            }
+            Ok(classify_windows_autostart_command(&raw))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = &self.value_name;
+            Err(AppError::from(InfraError::Unsupported {
+                feature: "windows_autostart",
+                reason: "当前非 Windows 平台，不支持 HKCU Run 注册表开机自启".to_owned(),
+            }))
+        }
+    }
+
+    fn set_mode(&self, mode: AutoStartMode) -> Result<(), AppError> {
+        #[cfg(windows)]
+        {
+            let command_line = self
+                .resolve_command_line_for_mode(mode)
+                .map_err(AppError::from)?;
+            win_reg::hkcu_run_set_enabled(&self.value_name, command_line.as_deref())
+                .map_err(AppError::from)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (mode, &self.value_name);
+            Err(AppError::from(InfraError::Unsupported {
+                feature: "windows_autostart",
+                reason: "当前非 Windows 平台，不支持 HKCU Run 注册表开机自启".to_owned(),
+            }))
+        }
+    }
+
+    fn needs_reconcile(&self, desired: AutoStartMode) -> Result<bool, AppError> {
+        #[cfg(windows)]
+        {
+            let raw = win_reg::hkcu_run_read_raw_value(&self.value_name).map_err(AppError::from)?;
+            let expected_exe = self.resolve_executable_path().map_err(AppError::from)?;
+            Ok(windows_autostart_needs_reconcile_with_args(
+                raw.as_deref(),
+                &expected_exe,
+                &self.args,
+                desired,
+            ))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (desired, &self.value_name);
             Err(AppError::from(InfraError::Unsupported {
                 feature: "windows_autostart",
                 reason: "当前非 Windows 平台，不支持 HKCU Run 注册表开机自启".to_owned(),
@@ -377,40 +624,12 @@ mod win_reg {
         }
     }
 
-    /// 从注册表自启命令行中提取可执行文件路径（剥离首尾引号与后续参数），用于核验自启目标是否合法有效。
-    fn extract_autostart_executable_path(cmd_line: &str) -> Option<&str> {
-        let trimmed = cmd_line.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let raw_exe = if let Some(rest) = trimmed.strip_prefix('"') {
-            match rest.find('"') {
-                Some(end) => &rest[..end],
-                None => rest,
-            }
-        } else {
-            // 兼容未加引号且路径中含空格的 `.exe` 启动串（截取至首个边界 `.exe` 结尾）。
-            let lower = trimmed.to_ascii_lowercase();
-            let exe_boundary = lower.match_indices(".exe").find_map(|(idx, _)| {
-                let end = idx + 4;
-                let next = trimmed.as_bytes().get(end).copied();
-                (next.is_none() || next.is_some_and(|b| b.is_ascii_whitespace())).then_some(end)
-            });
-            match exe_boundary {
-                Some(end) => &trimmed[..end],
-                None => trimmed.split_whitespace().next().unwrap_or(""),
-            }
-        };
-        let exe = raw_exe.trim().trim_matches('"').trim();
-        (!exe.is_empty()).then_some(exe)
-    }
-
     /// 校验自启命令行解析出的可执行路径是否指向 nnDesk / 当前宿主程序或本机真实存在的可执行文件。
-    fn is_valid_autostart_command_line(cmd_line: &str) -> bool {
-        let Some(exe_path) = extract_autostart_executable_path(cmd_line) else {
+    pub(super) fn is_valid_autostart_command_line(cmd_line: &str) -> bool {
+        let Some((exe_path, _)) = super::parse_windows_autostart_parts(cmd_line) else {
             return false;
         };
-        let path = std::path::Path::new(exe_path);
+        let path = std::path::Path::new(&exe_path);
         let current_exe = std::env::current_exe().ok();
         let current_name = current_exe
             .as_ref()
@@ -438,11 +657,10 @@ mod win_reg {
         matches_target || path.is_file()
     }
 
-    /// 检查 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下是否存在有效的开机自启条目。
-    ///
-    /// 设计约束：除检查键存在性外，必须核验值类型为 `REG_SZ`/`REG_EXPAND_SZ` 且解码后命令行指向非空
-    /// `nnDesk.exe`（或当前可执行文件名/stem）或实际存在的可执行文件，防止空串/非字符串/残缺值误判为已启用。
-    pub(super) fn hkcu_run_is_enabled(value_name: &str) -> Result<bool, InfraError> {
+    /// 读取 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下指定值的原始字符串内容：
+    /// - 键或值不存在返回 `Ok(None)`；
+    /// - 值存在但类型非字符串或长度异常返回 `Ok(Some(""))`，便于识别为失效并触发对账修复/清理。
+    pub(super) fn hkcu_run_read_raw_value(value_name: &str) -> Result<Option<String>, InfraError> {
         let subkey_w = to_wide_null(WINDOWS_RUN_SUBKEY);
         let value_w = to_wide_null(value_name);
         let mut hkey: Hkey = 0;
@@ -456,7 +674,7 @@ mod win_reg {
             )
         };
         if open_rc == ERROR_FILE_NOT_FOUND_CODE as i32 {
-            return Ok(false);
+            return Ok(None);
         }
         if open_rc != 0 {
             return Err(InfraError::SystemControl {
@@ -478,7 +696,7 @@ mod win_reg {
             )
         };
         if query_rc == ERROR_FILE_NOT_FOUND_CODE as i32 {
-            return Ok(false);
+            return Ok(None);
         }
         if query_rc != 0 {
             return Err(InfraError::SystemControl {
@@ -487,7 +705,7 @@ mod win_reg {
             });
         }
         if !matches!(value_type, REG_SZ | REG_EXPAND_SZ) || data_len < size_of::<u16>() as u32 {
-            return Ok(false);
+            return Ok(Some(String::new()));
         }
 
         let mut buf: Vec<u16> = Vec::new();
@@ -518,7 +736,7 @@ mod win_reg {
             }
         }
         if read_rc == ERROR_FILE_NOT_FOUND_CODE as i32 {
-            return Ok(false);
+            return Ok(None);
         }
         if read_rc != 0 {
             return Err(InfraError::SystemControl {
@@ -527,7 +745,7 @@ mod win_reg {
             });
         }
         if !matches!(value_type, REG_SZ | REG_EXPAND_SZ) {
-            return Ok(false);
+            return Ok(Some(String::new()));
         }
 
         let word_count = (data_len as usize / size_of::<u16>()).min(buf.len());
@@ -536,8 +754,7 @@ mod win_reg {
             .iter()
             .position(|&unit| unit == 0)
             .unwrap_or(raw_units.len());
-        let cmd_line = String::from_utf16_lossy(&raw_units[..nul_pos]);
-        Ok(is_valid_autostart_command_line(&cmd_line))
+        Ok(Some(String::from_utf16_lossy(&raw_units[..nul_pos])))
     }
 
     /// 在 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 写入或幂等删除开机自启条目。

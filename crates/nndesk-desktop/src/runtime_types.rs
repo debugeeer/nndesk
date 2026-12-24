@@ -14,6 +14,7 @@ use nndesk_application::{
     ports::{
         media::{DisplayInfo, VirtualDisplaySpec},
         storage::{AppSettings, DeviceRepository, SettingsStore, ThemePreference},
+        system::AutoStartMode,
         transport::{LanDiscovery, TransportEndpoint},
     },
 };
@@ -38,7 +39,7 @@ pub(crate) struct AccountDeviceCacheSnapshot {
 pub(crate) struct PendingSettingsSave {
     pub(crate) draft: AppSettings,
     pub(crate) expected_revision: u64,
-    pub(crate) prev_launch_on_startup: bool,
+    pub(crate) prev_auto_start_mode: AutoStartMode,
 }
 
 /// 判断本机是否应对外广播 mDNS：发现开关除了用于发现功能，还直接门控对外广播；关闭时只停止广播，
@@ -471,12 +472,18 @@ impl DesktopRuntime {
             .unwrap_or_else(|p| p.into_inner());
         registry.retain(|entry| entry.cache.strong_count() > 0);
 
-        let confirmed_launch_on_startup = registry
+        let (confirmed_launch_on_startup, confirmed_launch_minimized_on_startup) = registry
             .iter()
             .find(|entry| entry.cache.as_ptr() == cache_ptr)
-            .map(|entry| entry.settings.launch_on_startup)
-            .unwrap_or(cached.launch_on_startup);
+            .map(|entry| {
+                (
+                    entry.settings.launch_on_startup,
+                    entry.settings.launch_minimized_on_startup,
+                )
+            })
+            .unwrap_or((cached.launch_on_startup, cached.launch_minimized_on_startup));
         saved.launch_on_startup = confirmed_launch_on_startup;
+        saved.launch_minimized_on_startup = confirmed_launch_minimized_on_startup;
 
         if let Some(entry) = registry
             .iter_mut()
@@ -570,15 +577,20 @@ impl DesktopRuntime {
             let Some(job) = job else {
                 break;
             };
-            let auto_start_changed = job.prev_launch_on_startup != job.draft.launch_on_startup;
+            let next_auto_mode = AutoStartMode::from_flags(
+                job.draft.launch_on_startup,
+                job.draft.launch_minimized_on_startup,
+            );
+            let auto_start_changed = job.prev_auto_start_mode != next_auto_mode;
             let mut auto_start_applied = false;
             let persist_res: Result<AppSettings, String> = async {
                 if auto_start_changed {
                     let prefs = Arc::clone(&self.prefs);
-                    let target_auto = job.draft.launch_on_startup;
-                    tokio::task::spawn_blocking(move || prefs.apply_auto_start(target_auto))
-                        .await
-                        .map_err(|err| format!("后台执行开机自启写入任务异常：{err}"))??;
+                    tokio::task::spawn_blocking(move || {
+                        prefs.apply_auto_start_mode(next_auto_mode)
+                    })
+                    .await
+                    .map_err(|err| format!("后台执行开机自启写入任务异常：{err}"))??;
                     auto_start_applied = true;
                 }
                 match self
@@ -590,9 +602,9 @@ impl DesktopRuntime {
                     Err(err) => {
                         if auto_start_applied {
                             let prefs = Arc::clone(&self.prefs);
-                            let prev_auto = job.prev_launch_on_startup;
+                            let prev_mode = job.prev_auto_start_mode;
                             if let Err(rollback_err) = tokio::task::spawn_blocking(move || {
-                                prefs.apply_auto_start(prev_auto)
+                                prefs.apply_auto_start_mode(prev_mode)
                             })
                             .await
                             .map_err(|e| format!("后台回滚开机自启任务异常：{e}"))
@@ -651,9 +663,9 @@ impl DesktopRuntime {
                     match self.settings_store.load().await {
                         Ok(mut authoritative) => {
                             if !self.isolated_env
-                                && let Ok(actual) = self.prefs.is_auto_start_enabled()
+                                && let Ok(actual_mode) = self.prefs.current_auto_start_mode()
                             {
-                                authoritative.launch_on_startup = actual;
+                                authoritative.launch_on_startup = actual_mode.is_enabled();
                             }
                             self.restore_confirmed_settings_transaction(authoritative);
                         }

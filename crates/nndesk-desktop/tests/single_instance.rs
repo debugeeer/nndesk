@@ -14,6 +14,7 @@ use std::{
 
 use crossbeam_channel::unbounded;
 use nndesk_desktop::{
+    LaunchMode,
     runtime::WindowCommand,
     single_instance::{SingleInstanceGuard, SingleInstanceOutcome, instance_scope_key},
 };
@@ -317,4 +318,153 @@ fn scope_key_is_stable_and_normalizes_trailing_separators() {
         let upper = std::path::PathBuf::from(base.to_string_lossy().to_uppercase());
         assert_eq!(instance_scope_key(base), instance_scope_key(&upper));
     }
+}
+
+#[test]
+fn silent_duplicate_launch_pings_without_emitting_focus_command() {
+    let dir = TempDir::new().expect("创建临时数据目录");
+    let primary = match SingleInstanceGuard::acquire_or_activate_with_timeout_and_mode(
+        dir.path(),
+        Duration::from_secs(2),
+        LaunchMode::MinimizedToTray,
+    )
+    .expect("首次静默启动获取单实例锁不应失败")
+    {
+        SingleInstanceOutcome::Primary(guard) => guard,
+        other => panic!("首次启动必须成为 Primary，实际得到：{other:?}"),
+    };
+
+    let (tx, rx) = unbounded();
+    primary.attach_window_command_sender(tx);
+
+    let second = SingleInstanceGuard::acquire_or_activate_with_timeout_and_mode(
+        dir.path(),
+        Duration::from_secs(2),
+        LaunchMode::MinimizedToTray,
+    )
+    .expect("静默重复启动探测不应返回 IO 错误");
+    match second {
+        SingleInstanceOutcome::AlreadyRunningSilent { primary_pid } => {
+            assert_eq!(primary_pid, std::process::id());
+        }
+        other => panic!("静默重复启动必须返回 AlreadyRunningSilent，实际得到：{other:?}"),
+    }
+
+    assert!(
+        rx.recv_timeout(Duration::from_millis(150)).is_err(),
+        "静默重复启动绝不能向主实例投递 FocusConsoleWindow 命令"
+    );
+
+    // 对比确认：交互式重复启动仍正常唤醒并投递 FocusConsoleWindow。
+    let interactive = SingleInstanceGuard::acquire_or_activate_with_timeout_and_mode(
+        dir.path(),
+        Duration::from_secs(2),
+        LaunchMode::Interactive,
+    )
+    .expect("交互式重复启动探测不应返回 IO 错误");
+    assert!(matches!(
+        interactive,
+        SingleInstanceOutcome::ActivatedExisting { .. }
+    ));
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(1)),
+        Ok(WindowCommand::FocusConsoleWindow)
+    ));
+}
+
+#[test]
+fn silent_duplicate_during_startup_does_not_buffer_focus_command() {
+    let dir = TempDir::new().expect("创建临时数据目录");
+    let primary = match SingleInstanceGuard::acquire_or_activate_with_timeout(
+        dir.path(),
+        Duration::from_secs(2),
+    )
+    .expect("首次获取单实例锁")
+    {
+        SingleInstanceOutcome::Primary(guard) => guard,
+        other => panic!("首次启动必须成为 Primary，实际得到：{other:?}"),
+    };
+
+    let silent = SingleInstanceGuard::acquire_or_activate_with_timeout_and_mode(
+        dir.path(),
+        Duration::from_secs(2),
+        LaunchMode::MinimizedToTray,
+    )
+    .expect("启动期静默探测不应失败");
+    assert!(matches!(
+        silent,
+        SingleInstanceOutcome::AlreadyRunningSilent { .. }
+    ));
+
+    let (tx, rx) = unbounded();
+    primary.attach_window_command_sender(tx);
+    assert!(
+        rx.recv_timeout(Duration::from_millis(150)).is_err(),
+        "启动期静默 PING 不得置位 pending_focus 导致绑定后误弹出窗口"
+    );
+}
+
+#[test]
+fn silent_duplicate_launch_waits_for_shutting_down_primary_and_takes_over() {
+    let dir = TempDir::new().expect("创建临时数据目录");
+    let primary = match SingleInstanceGuard::acquire_or_activate_with_timeout(
+        dir.path(),
+        Duration::from_secs(2),
+    )
+    .expect("首次获取单实例锁")
+    {
+        SingleInstanceOutcome::Primary(guard) => guard,
+        other => panic!("首次启动必须成为 Primary，实际得到：{other:?}"),
+    };
+
+    primary.begin_shutdown();
+    let releaser = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(200));
+        drop(primary);
+    });
+
+    let takeover = SingleInstanceGuard::acquire_or_activate_with_timeout_and_mode(
+        dir.path(),
+        Duration::from_secs(3),
+        LaunchMode::MinimizedToTray,
+    )
+    .expect("退出交接期间静默启动探测不应失败");
+    releaser.join().expect("旧实例释放线程应正常结束");
+
+    match takeover {
+        SingleInstanceOutcome::Primary(new_guard) => {
+            assert!(new_guard.listen_port() > 0);
+        }
+        other => panic!("旧实例退出后静默启动也应接管为 Primary，实际得到：{other:?}"),
+    }
+}
+
+#[test]
+fn forged_ping_token_is_rejected_without_reply() {
+    let dir = TempDir::new().expect("创建临时数据目录");
+    let primary = match SingleInstanceGuard::acquire_or_activate_with_timeout(
+        dir.path(),
+        Duration::from_secs(2),
+    )
+    .expect("获取主实例锁")
+    {
+        SingleInstanceOutcome::Primary(guard) => guard,
+        other => panic!("首次启动必须成为 Primary，实际得到：{other:?}"),
+    };
+
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), primary.listen_port());
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_secs(1)).expect("连接本机监听端口");
+    stream
+        .set_read_timeout(Some(Duration::from_millis(400)))
+        .expect("设置读超时");
+    writeln!(stream, "PING 00000000000000000000000000000000").expect("发送伪造 PING 令牌");
+    stream.flush().expect("刷新写缓冲");
+
+    let mut reply = String::new();
+    let _ = BufReader::new(&stream).read_line(&mut reply);
+    assert!(
+        reply.trim().is_empty(),
+        "伪造 PING 令牌不得收到响应，实际收到：{reply:?}"
+    );
 }

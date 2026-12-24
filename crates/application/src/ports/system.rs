@@ -350,6 +350,33 @@ pub trait PlatformInputLockExecutor: Send + Sync {
     ) -> Result<(), AppError>;
 }
 
+/// 开机自启动模式：区分禁用、正常显示主窗口与静默驻留系统托盘。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum AutoStartMode {
+    #[default]
+    Disabled,
+    Interactive,
+    MinimizedToTray,
+}
+
+impl AutoStartMode {
+    /// 由持久化布尔开关映射为统一的开机自启模式，避免各层重复散落条件判断。
+    pub const fn from_flags(launch_on_startup: bool, launch_minimized: bool) -> Self {
+        if !launch_on_startup {
+            Self::Disabled
+        } else if launch_minimized {
+            Self::MinimizedToTray
+        } else {
+            Self::Interactive
+        }
+    }
+
+    /// 返回该模式是否启用了随系统登录自动启动。
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+}
+
 /// 开机自启配置端口（Windows Registry/Task、macOS LaunchAgent、Linux XDG Autostart / systemd）。
 pub trait AutoStartPort: Send + Sync {
     /// 查询当前是否已启用随系统登录自动启动。
@@ -357,6 +384,25 @@ pub trait AutoStartPort: Send + Sync {
 
     /// 开启或关闭随系统登录自动启动。
     fn set_enabled(&self, enabled: bool) -> Result<(), AppError>;
+
+    /// 查询当前系统登记的开机自启模式（兼容未覆写的旧实现时按 `is_enabled()` 映射为 `Interactive`/`Disabled`）。
+    fn current_mode(&self) -> Result<AutoStartMode, AppError> {
+        Ok(if self.is_enabled()? {
+            AutoStartMode::Interactive
+        } else {
+            AutoStartMode::Disabled
+        })
+    }
+
+    /// 按目标模式写入或移除开机自启登记（兼容未覆写的旧实现时回退到 `set_enabled`）。
+    fn set_mode(&self, mode: AutoStartMode) -> Result<(), AppError> {
+        self.set_enabled(mode.is_enabled())
+    }
+
+    /// 判断当前系统登记是否与期望模式及目标可执行文件路径一致；返回 `true` 表示需要重新写入对账。
+    fn needs_reconcile(&self, desired: AutoStartMode) -> Result<bool, AppError> {
+        Ok(self.current_mode()? != desired)
+    }
 }
 
 /// 防系统休眠 / 锁屏抑制端口（Windows `SetThreadExecutionState`、macOS `IOPMAssertion`、Linux `org.freedesktop.ScreenSaver`）。

@@ -19,11 +19,16 @@ use std::{
 use nndesk_application::{
     AppError,
     ports::system::{
-        AutoStartPort, PermissionStatus, PlatformPermissionPort, PlatformPermissionState,
+        AutoStartMode, AutoStartPort, PermissionStatus, PlatformPermissionPort,
+        PlatformPermissionState,
     },
 };
 
-use crate::{error::InfraError, storage::atomic::atomic_write_file};
+use crate::{
+    error::InfraError,
+    platform::{autostart_args_request_minimized, normalize_autostart_args_for_mode},
+    storage::atomic::atomic_write_file,
+};
 
 /// macOS LaunchAgent 唯一服务标签（与桌面端 Bundle ID 对齐）。
 pub const MAC_LAUNCH_AGENT_LABEL: &str = "com.kongweiguang.nndesk.desktop";
@@ -131,6 +136,101 @@ pub fn render_launch_agent_plist(
 "#,
         label = escape_plist_xml(trimmed_label),
     ))
+}
+
+/// 反转义 XML 文本节点中的标准实体引用（按单遍扫描避免二次解码 `&amp;lt;`）。
+fn unescape_plist_xml(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp_idx) = rest.find('&') {
+        out.push_str(&rest[..amp_idx]);
+        let after_amp = &rest[amp_idx + 1..];
+        if let Some(semi_idx) = after_amp.find(';') {
+            let entity = &after_amp[..semi_idx];
+            match entity {
+                "amp" => out.push('&'),
+                "lt" => out.push('<'),
+                "gt" => out.push('>'),
+                "quot" => out.push('"'),
+                "apos" => out.push('\''),
+                _ => {
+                    out.push('&');
+                    out.push_str(entity);
+                    out.push(';');
+                }
+            }
+            rest = &after_amp[semi_idx + 1..];
+        } else {
+            out.push('&');
+            rest = after_amp;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 从 LaunchAgent `.plist` XML 中提取 `ProgramArguments` 字符串数组（纯函数，可跨平台离线测试）。
+pub fn parse_launch_agent_program_arguments(xml: &str) -> Option<Vec<String>> {
+    let key_pos = xml.find("<key>ProgramArguments</key>")?;
+    let after_key = &xml[key_pos + "<key>ProgramArguments</key>".len()..];
+    let array_start = after_key.find("<array>")?;
+    let after_array = &after_key[array_start + "<array>".len()..];
+    let array_end = after_array.find("</array>")?;
+    let body = &after_array[..array_end];
+
+    let mut args = Vec::new();
+    let mut rest = body;
+    while let Some(start) = rest.find("<string>") {
+        let after_open = &rest[start + "<string>".len()..];
+        let end = after_open.find("</string>")?;
+        args.push(unescape_plist_xml(&after_open[..end]));
+        rest = &after_open[end + "</string>".len()..];
+    }
+    (!args.is_empty()).then_some(args)
+}
+
+/// 根据 LaunchAgent `.plist` 内容判定当前登记的自启模式（纯函数，可跨平台离线测试）。
+pub fn classify_launch_agent_mode(xml: &str) -> AutoStartMode {
+    let Some(argv) = parse_launch_agent_program_arguments(xml) else {
+        return AutoStartMode::Disabled;
+    };
+    if autostart_args_request_minimized(&argv[1..]) {
+        AutoStartMode::MinimizedToTray
+    } else {
+        AutoStartMode::Interactive
+    }
+}
+
+/// 判断 macOS LaunchAgent `.plist` 是否需要按期望可执行文件与自启模式重写对账。
+pub fn mac_launch_agent_needs_reconcile(
+    xml: Option<&str>,
+    expected_exe: &Path,
+    desired: AutoStartMode,
+) -> bool {
+    mac_launch_agent_needs_reconcile_with_args(xml, expected_exe, &[], desired)
+}
+
+/// 带基础自定义参数的 macOS LaunchAgent 对账判定。
+fn mac_launch_agent_needs_reconcile_with_args(
+    xml: Option<&str>,
+    expected_exe: &Path,
+    base_args: &[String],
+    desired: AutoStartMode,
+) -> bool {
+    if !desired.is_enabled() {
+        return xml.is_some();
+    }
+    let Some(xml) = xml else {
+        return true;
+    };
+    let Some(expected_exe_str) = expected_exe.to_str() else {
+        return true;
+    };
+    let Some(argv) = parse_launch_agent_program_arguments(xml) else {
+        return true;
+    };
+    let expected_args = normalize_autostart_args_for_mode(base_args, desired);
+    !(argv[0] == expected_exe_str && argv[1..] == expected_args[..])
 }
 
 /// 根据权限标识返回对应的 macOS 系统设置 URL（支持标准键名与常见别名）。
@@ -326,26 +426,26 @@ impl MacAutoStart {
     }
 }
 
-impl AutoStartPort for MacAutoStart {
-    /// 检查 LaunchAgent `.plist` 文件是否已存在且为常规文件。
-    fn is_enabled(&self) -> Result<bool, AppError> {
+impl MacAutoStart {
+    /// 读取目标 LaunchAgent `.plist` 文件文本；文件不存在时返回 `Ok(None)`。
+    fn read_plist_optional(&self) -> Result<Option<String>, AppError> {
         let path = self.resolve_plist_path().map_err(AppError::from)?;
-        match fs::symlink_metadata(&path) {
-            Ok(meta) => Ok(meta.is_file()),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        match fs::read_to_string(&path) {
+            Ok(content) => Ok(Some(content)),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
             Err(err) => Err(AppError::from(InfraError::storage_io(
-                "读取 macOS LaunchAgent 状态",
+                "读取 macOS LaunchAgent 配置",
                 err,
             ))),
         }
     }
 
-    /// 开启时原子写入 LaunchAgent `.plist`；关闭时幂等删除目标 `.plist` 文件。
-    fn set_enabled(&self, enabled: bool) -> Result<(), AppError> {
+    /// 以指定参数列表原子写入 LaunchAgent `.plist`，或幂等删除并在真实 macOS 上通知 launchd 卸载。
+    fn write_or_remove_plist(&self, args: Option<&[String]>) -> Result<(), AppError> {
         let plist_path = self.resolve_plist_path().map_err(AppError::from)?;
-        if enabled {
+        if let Some(args) = args {
             let exe = self.resolve_executable_path().map_err(AppError::from)?;
-            let xml = render_launch_agent_plist(MAC_LAUNCH_AGENT_LABEL, &exe, &self.args)
+            let xml = render_launch_agent_plist(MAC_LAUNCH_AGENT_LABEL, &exe, args)
                 .map_err(AppError::from)?;
             atomic_write_file(&plist_path, xml.as_bytes()).map_err(AppError::from)?;
         } else {
@@ -370,6 +470,60 @@ impl AutoStartPort for MacAutoStart {
             }
         }
         Ok(())
+    }
+}
+
+impl AutoStartPort for MacAutoStart {
+    /// 检查 LaunchAgent `.plist` 文件是否已存在且为常规文件。
+    fn is_enabled(&self) -> Result<bool, AppError> {
+        let path = self.resolve_plist_path().map_err(AppError::from)?;
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => Ok(meta.is_file()),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(AppError::from(InfraError::storage_io(
+                "读取 macOS LaunchAgent 状态",
+                err,
+            ))),
+        }
+    }
+
+    /// 开启时保留 `self.args` 原样原子写入 LaunchAgent `.plist`；关闭时幂等删除目标 `.plist` 文件。
+    fn set_enabled(&self, enabled: bool) -> Result<(), AppError> {
+        if enabled {
+            self.write_or_remove_plist(Some(&self.args))
+        } else {
+            self.write_or_remove_plist(None)
+        }
+    }
+
+    /// 读取并解析 LaunchAgent `.plist` 的 `ProgramArguments` 以判定当前自启模式。
+    fn current_mode(&self) -> Result<AutoStartMode, AppError> {
+        let Some(xml) = self.read_plist_optional()? else {
+            return Ok(AutoStartMode::Disabled);
+        };
+        Ok(classify_launch_agent_mode(&xml))
+    }
+
+    /// 按目标模式规范化静默启动参数并原子写入或移除 LaunchAgent `.plist`。
+    fn set_mode(&self, mode: AutoStartMode) -> Result<(), AppError> {
+        if mode.is_enabled() {
+            let args = normalize_autostart_args_for_mode(&self.args, mode);
+            self.write_or_remove_plist(Some(&args))
+        } else {
+            self.write_or_remove_plist(None)
+        }
+    }
+
+    /// 校验 LaunchAgent `.plist` 的可执行文件路径与参数是否与期望模式完全一致。
+    fn needs_reconcile(&self, desired: AutoStartMode) -> Result<bool, AppError> {
+        let xml = self.read_plist_optional()?;
+        let exe = self.resolve_executable_path().map_err(AppError::from)?;
+        Ok(mac_launch_agent_needs_reconcile_with_args(
+            xml.as_deref(),
+            &exe,
+            &self.args,
+            desired,
+        ))
     }
 }
 

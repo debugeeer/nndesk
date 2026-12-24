@@ -20,7 +20,7 @@ pub use nndesk_application::ports::{
     media::{VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec},
     storage::{AppSettings, DeviceRepository, SecretVault, SettingsStore, ThemePreference},
     system::{
-        AutoStartPort, ClipboardPayload, ClipboardPort, HostPlatformCapabilities,
+        AutoStartMode, AutoStartPort, ClipboardPayload, ClipboardPort, HostPlatformCapabilities,
         HostPowerControlPort, PermissionStatus, PlatformPermissionPort, PlatformPermissionState,
         RemotePowerAction, SleepInhibitPort, WakeOnLanPort,
     },

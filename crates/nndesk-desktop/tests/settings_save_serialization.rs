@@ -15,7 +15,7 @@ use nndesk_application::{
     AppError, ShutdownDeadline,
     ports::{
         storage::{SettingsStore, ThemePreference},
-        system::AutoStartPort,
+        system::{AutoStartMode, AutoStartPort},
         transport::RelayPolicy,
     },
 };
@@ -1763,6 +1763,134 @@ async fn concurrent_rollback_and_gui_retry_never_resurrect_rejected_access_polic
     );
     assert_eq!(host_after_retry, "Rejected-Host");
     assert!(blocker_result.is_err());
+
+    drop(bridge);
+    rt.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(5)))
+        .await
+        .expect("shutdown desktop runtime");
+}
+
+/// 记录每次 `set_mode` 调用轨迹的测试用 `AutoStartPort`。
+struct ModeRecordingAutoStart {
+    current: Mutex<AutoStartMode>,
+    calls: Mutex<Vec<AutoStartMode>>,
+}
+
+impl ModeRecordingAutoStart {
+    fn new(initial: AutoStartMode) -> Self {
+        Self {
+            current: Mutex::new(initial),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_calls(&self) -> Vec<AutoStartMode> {
+        std::mem::take(&mut *self.calls.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    fn mode(&self) -> AutoStartMode {
+        *self.current.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+impl AutoStartPort for ModeRecordingAutoStart {
+    fn is_enabled(&self) -> Result<bool, AppError> {
+        Ok(self.mode().is_enabled())
+    }
+
+    fn set_enabled(&self, enabled: bool) -> Result<(), AppError> {
+        self.set_mode(if enabled {
+            AutoStartMode::Interactive
+        } else {
+            AutoStartMode::Disabled
+        })
+    }
+
+    fn current_mode(&self) -> Result<AutoStartMode, AppError> {
+        Ok(self.mode())
+    }
+
+    fn set_mode(&self, mode: AutoStartMode) -> Result<(), AppError> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(mode);
+        *self.current.lock().unwrap_or_else(|p| p.into_inner()) = mode;
+        Ok(())
+    }
+}
+
+/// 回归：
+/// 1. 关闭「开机自动启动」时切换「静默到托盘」绝不调用 OS 自启端口；
+/// 2. 开启「开机自动启动」时在 `MinimizedToTray` 与 `Interactive` 之间切换精确写入对应模式；
+/// 3. 磁盘保存失败（版本冲突）时自动将 OS 自启模式回滚到变更前的 `AutoStartMode`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn toggling_launch_minimized_respects_autostart_mode_and_rolls_back_on_failure() {
+    let _gui_guard = GuiThreadTestGuard::acquire();
+    let temp = TempDir::new().expect("temp dir");
+    let layout = DataDirLayout::from_root(temp.path().to_path_buf()).expect("layout");
+    let rt = DesktopRuntime::start(tokio::runtime::Handle::current(), layout.clone(), true)
+        .await
+        .expect("start desktop runtime");
+    let bridge = rt.ui_bridge();
+
+    let recorder = Arc::new(ModeRecordingAutoStart::new(AutoStartMode::Disabled));
+    rt.prefs
+        .set_auto_start_for_test(Arc::clone(&recorder) as Arc<dyn AutoStartPort>);
+
+    // 1. launch_on_startup == false 时切换 launch_minimized_on_startup：不触碰 OS。
+    let mut draft = rt.cached_settings();
+    assert!(!draft.launch_on_startup);
+    draft.launch_minimized_on_startup = !draft.launch_minimized_on_startup;
+    let rev1 = bridge
+        .save_settings(draft, 0)
+        .expect("toggle minimized while autostart disabled");
+    assert_eq!(rev1.revision, 1);
+    assert!(recorder.take_calls().is_empty());
+    assert_eq!(recorder.mode(), AutoStartMode::Disabled);
+
+    // 2. 开启 launch_on_startup 且 launch_minimized_on_startup = true -> OS 写入 MinimizedToTray。
+    let mut draft2 = rt.cached_settings();
+    draft2.launch_on_startup = true;
+    draft2.launch_minimized_on_startup = true;
+    let rev2 = bridge
+        .save_settings(draft2, 1)
+        .expect("enable autostart with minimized");
+    assert_eq!(rev2.revision, 2);
+    assert_eq!(recorder.take_calls(), vec![AutoStartMode::MinimizedToTray]);
+    assert_eq!(recorder.mode(), AutoStartMode::MinimizedToTray);
+
+    // 3. 保持自启开启，关闭 launch_minimized_on_startup -> OS 切换为 Interactive。
+    let mut draft3 = rt.cached_settings();
+    draft3.launch_minimized_on_startup = false;
+    let rev3 = bridge
+        .save_settings(draft3, 2)
+        .expect("switch autostart to interactive");
+    assert_eq!(rev3.revision, 3);
+    assert_eq!(recorder.take_calls(), vec![AutoStartMode::Interactive]);
+    assert_eq!(recorder.mode(), AutoStartMode::Interactive);
+
+    // 4. 外部进程推进修订制造 CAS 冲突，尝试切回 MinimizedToTray 失败后必须回滚至 Interactive。
+    let external = TomlSettingsStore::from_layout(&layout);
+    let mut ext_draft = rt.settings_store.load().await.expect("load rev 3");
+    ext_draft.device_name = "External-Bump".to_owned();
+    let ext_saved = external
+        .save_if_revision_matches(&ext_draft, 3)
+        .await
+        .expect("external bump to rev 4");
+    assert_eq!(ext_saved.revision, 4);
+
+    let mut conflict_draft = rt.cached_settings();
+    conflict_draft.launch_minimized_on_startup = true;
+    assert!(
+        bridge.save_settings(conflict_draft, 3).is_err(),
+        "修订冲突时应失败并触发回滚"
+    );
+    assert_eq!(
+        recorder.take_calls(),
+        vec![AutoStartMode::MinimizedToTray, AutoStartMode::Interactive]
+    );
+    assert_eq!(recorder.mode(), AutoStartMode::Interactive);
 
     drop(bridge);
     rt.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(5)))
