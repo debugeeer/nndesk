@@ -284,6 +284,7 @@ fn merge_config_patch(base: &mut HostServiceConfigPatch, patch: HostServiceConfi
     let HostServiceConfigPatch {
         device_name,
         relay_policy,
+        custom_relay_cap_bitrate_kbps,
         access_policy,
         enable_lan_discovery,
         assist_auth_mode,
@@ -302,6 +303,9 @@ fn merge_config_patch(base: &mut HostServiceConfigPatch, patch: HostServiceConfi
     }
     if relay_policy.is_some() {
         base.relay_policy = relay_policy;
+    }
+    if custom_relay_cap_bitrate_kbps.is_some() {
+        base.custom_relay_cap_bitrate_kbps = custom_relay_cap_bitrate_kbps;
     }
     if access_policy.is_some() {
         base.access_policy = access_policy;
@@ -352,6 +356,7 @@ pub(super) fn observable_config_matches(
 ) -> bool {
     if skip_write_check
         && (desired.relay_policy.is_some()
+            || desired.custom_relay_cap_bitrate_kbps.is_some()
             || desired.enable_lan_discovery.is_some()
             || desired.assist_auth_mode.is_some()
             || desired.allow_same_account.is_some()

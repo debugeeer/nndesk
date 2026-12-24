@@ -942,6 +942,7 @@ async fn update_config_serializes_concurrent_versioned_writes_and_prevents_parti
         hardware_codec_enabled: Some(false),
         keep_virtual_displays_on_disconnect: Some(false),
         config_revision: Some(rev),
+        ..HostServiceConfigPatch::default()
     };
 
     // 先提交有效 rev 5，确保后续低修订与非法输入都能对比校验。
@@ -1077,6 +1078,7 @@ async fn signed_in_cloud_sync_does_not_block_ipc_when_cloud_http_hangs() {
         hardware_codec_enabled: Some(false),
         keep_virtual_displays_on_disconnect: Some(false),
         config_revision: Some(1),
+        ..HostServiceConfigPatch::default()
     };
 
     let (resp1, _) = tokio::time::timeout(
@@ -1400,6 +1402,7 @@ async fn uninstall_cleanup_resets_persisted_config_revision_so_reinstall_rev1_ad
         hardware_codec_enabled: Some(true),
         keep_virtual_displays_on_disconnect: Some(false),
         config_revision: Some(rev),
+        ..HostServiceConfigPatch::default()
     };
 
     let (adopt_resp, _) = execute_control_request(
@@ -1519,6 +1522,7 @@ async fn update_config_rejects_invalid_relay_policy_before_persisting_or_bumping
                 hardware_codec_enabled: Some(true),
                 keep_virtual_displays_on_disconnect: Some(false),
                 config_revision: Some(1),
+                ..HostServiceConfigPatch::default()
             }),
         )
         .await;
@@ -1581,6 +1585,7 @@ async fn relay_policy_switch_acks_within_ipc_budget_without_blocking_on_old_endp
                 hardware_codec_enabled: Some(false),
                 keep_virtual_displays_on_disconnect: Some(false),
                 config_revision: Some(1),
+                ..HostServiceConfigPatch::default()
             }),
         ),
     )

@@ -17,7 +17,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64},
+        atomic::{AtomicBool, AtomicU32, AtomicU64},
     },
     time::Duration,
 };
@@ -130,6 +130,8 @@ pub struct HeadlessHostRuntime {
     pub(crate) cloud_sync: Option<Arc<HostCloudSyncManager>>,
     pub(crate) loopback_only: bool,
     pub(crate) allow_file_transfer: Arc<AtomicBool>,
+    /// 运行期共享的自建私有中继码率上限（kbps），仅在 `settings.toml` 成功落盘后发布更新。
+    pub(crate) custom_relay_cap_bitrate_kbps: Arc<AtomicU32>,
     pub(crate) prefer_hardware_encoder: Arc<AtomicBool>,
     /// 硬编偏好单调代次；探测仅在捕获代次仍当前时允许发布任何运行态。
     pub(crate) codec_pref_generation: AtomicU64,
@@ -497,6 +499,18 @@ impl HeadlessHostRuntime {
         ));
         let effective_allow_file_transfer =
             config.allow_file_transfer && persisted_prefs.allow_file_transfer;
+        let custom_relay_cap_bitrate_kbps =
+            Arc::new(AtomicU32::new(settings.custom_relay_cap_bitrate_kbps));
+        let endpoint_for_cap = Arc::clone(&endpoint);
+        let custom_cap_for_provider = Arc::clone(&custom_relay_cap_bitrate_kbps);
+        let relay_cap_policy_provider: Arc<
+            dyn Fn() -> nndesk_transport::RelayCapPolicy + Send + Sync,
+        > = Arc::new(move || {
+            nndesk_transport::resolve_relay_cap_policy(
+                &endpoint_for_cap.relay_policy(),
+                custom_cap_for_provider.load(std::sync::atomic::Ordering::Acquire),
+            )
+        });
         let pump_deps = SessionPumpDeps {
             config_root: Some(config.layout.root().to_path_buf()),
             is_system_service,
@@ -521,6 +535,7 @@ impl HeadlessHostRuntime {
             capturer_factory,
             injector_factory,
             encoder_override: config.encoder_override.clone(),
+            relay_cap_policy_provider,
         };
 
         let cloud_sync = match HostCloudSyncManager::new(
@@ -569,6 +584,7 @@ impl HeadlessHostRuntime {
             cloud_sync: cloud_sync.clone(),
             loopback_only: config.loopback_only,
             allow_file_transfer,
+            custom_relay_cap_bitrate_kbps,
             prefer_hardware_encoder,
             codec_pref_generation: AtomicU64::new(0),
             configured_prefer_hardware_encoder: configured_prefer_hw,
@@ -624,6 +640,12 @@ impl HeadlessHostRuntime {
     pub fn prefer_hardware_encoder(&self) -> bool {
         self.prefer_hardware_encoder
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 读取运行期生效的自建私有中继码率上限（kbps），供控制面与回归测试观测热发布结果。
+    pub fn custom_relay_cap_bitrate_kbps(&self) -> u32 {
+        self.custom_relay_cap_bitrate_kbps
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// 等待当前编解码变更及发布完成；不持有锁返回，适用诊断与确定性并发测试。

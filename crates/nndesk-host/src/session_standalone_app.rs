@@ -7,7 +7,7 @@ use nndesk_application::{
     ports::{media::EncoderConfig, system::HostPowerControlPort},
 };
 use nndesk_infrastructure::HostViewportFitController;
-use nndesk_transport::{AbrConfig, IrohPeerTransport};
+use nndesk_transport::{AbrConfig, IrohPeerTransport, RelayCapPolicy};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -29,6 +29,7 @@ pub(crate) struct Start {
     pub vram: bool,
     pub config: EncoderConfig,
     pub abr: AbrConfig,
+    pub relay_cap_policy_provider: Arc<dyn Fn() -> RelayCapPolicy + Send + Sync>,
     pub cancel: CancellationToken,
     pub withdraw: Box<dyn Fn() + Send>,
 }

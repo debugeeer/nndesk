@@ -45,6 +45,7 @@ fn full_config() -> HostServiceConfigPatch {
         hardware_codec_enabled: Some(false),
         keep_virtual_displays_on_disconnect: Some(true),
         config_revision: None,
+        ..HostServiceConfigPatch::default()
     }
 }
 

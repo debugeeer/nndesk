@@ -21,7 +21,10 @@ use nndesk_application::{
     AppError, AssistAuthMode, AuthMethod, ControlMessage, ShutdownDeadline,
     clean_peer_display_name_for_os,
     ports::{
-        storage::{AppSettings, SecretVault, SettingsStore},
+        storage::{
+            AppSettings, MAX_CUSTOM_RELAY_CAP_BITRATE_KBPS, MIN_CUSTOM_RELAY_CAP_BITRATE_KBPS,
+            SecretVault, SettingsStore,
+        },
         transport::{LanDiscovery, PeerTransport, TransportEndpoint},
     },
 };
@@ -562,6 +565,14 @@ async fn apply_config_patch_inner(
         nndesk_transport::validate_relay_policy(relay_policy)
             .map_err(|err| format!("服务中继策略无效：{err}"))?;
     }
+    if let Some(cap_kbps) = patch.custom_relay_cap_bitrate_kbps
+        && !(MIN_CUSTOM_RELAY_CAP_BITRATE_KBPS..=MAX_CUSTOM_RELAY_CAP_BITRATE_KBPS)
+            .contains(&cap_kbps)
+    {
+        return Err(format!(
+            "服务自建中继码率上限无效：{cap_kbps} kbps（允许范围 {MIN_CUSTOM_RELAY_CAP_BITRATE_KBPS}..={MAX_CUSTOM_RELAY_CAP_BITRATE_KBPS}）"
+        ));
+    }
     let decoded_secret = decode_unattended_secret_patch(&patch.unattended_secret_b64)?;
     let decoded_session = decode_account_session_patch(&patch.account_session_json)?;
 
@@ -589,6 +600,12 @@ async fn apply_config_patch_inner(
         && candidate_settings.relay_policy != policy
     {
         candidate_settings.relay_policy = policy;
+        settings_dirty = true;
+    }
+    if let Some(cap_kbps) = patch.custom_relay_cap_bitrate_kbps
+        && candidate_settings.custom_relay_cap_bitrate_kbps != cap_kbps
+    {
+        candidate_settings.custom_relay_cap_bitrate_kbps = cap_kbps;
         settings_dirty = true;
     }
     if let Some(ref access_policy) = patch.access_policy
@@ -919,6 +936,9 @@ async fn apply_config_patch_inner(
     if let Some(allow_ft) = pending_allow_file_transfer {
         host.allow_file_transfer.store(allow_ft, Ordering::Relaxed);
     }
+    // 仅更新原子上限供活跃会话 ABR 下一拍平滑读取，不因码率上限变更触发端点重绑。
+    host.custom_relay_cap_bitrate_kbps
+        .store(settings.custom_relay_cap_bitrate_kbps, Ordering::Release);
     if let Some(pref_disp) = pending_preferred_virtual_display
         && let Some(ref sys_vdisp) = host.system_virtual_display
     {

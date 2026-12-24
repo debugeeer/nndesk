@@ -5,7 +5,10 @@
 use std::{sync::Arc, time::Duration};
 
 use nndesk_application::ports::{
-    storage::{AppSettings, SettingsStore},
+    storage::{
+        AppSettings, MAX_CUSTOM_RELAY_CAP_BITRATE_KBPS, MIN_CUSTOM_RELAY_CAP_BITRATE_KBPS,
+        SettingsStore,
+    },
     system::AutoStartMode,
     transport::RelayPolicy,
 };
@@ -33,6 +36,14 @@ impl DesktopUiBridge {
     ) -> Result<AppSettings, String> {
         draft.device_name = resolve_effective_device_name(&draft.device_name);
         validate_relay_policy(&draft.relay_policy).map_err(|err| err.to_string())?;
+        if !(MIN_CUSTOM_RELAY_CAP_BITRATE_KBPS..=MAX_CUSTOM_RELAY_CAP_BITRATE_KBPS)
+            .contains(&draft.custom_relay_cap_bitrate_kbps)
+        {
+            return Err(format!(
+                "自建中继码率上限超出允许范围（{MIN_CUSTOM_RELAY_CAP_BITRATE_KBPS}..={MAX_CUSTOM_RELAY_CAP_BITRATE_KBPS} kbps）：{}",
+                draft.custom_relay_cap_bitrate_kbps
+            ));
+        }
         draft
             .access_policy
             .validate()
@@ -170,6 +181,8 @@ impl DesktopUiBridge {
                 };
                 rt.update_cached_settings_if_not_stale(&saved);
                 rt.host_orchestrator.update_host_name(&saved.device_name);
+                rt.host_service
+                    .set_custom_relay_cap_bitrate_kbps(saved.custom_relay_cap_bitrate_kbps);
                 let relay_hint = rt.account_sync.nat_discovery_hint_for(&saved.relay_policy);
                 rt.endpoint
                     .apply_relay_policy_with_hint(saved.relay_policy.clone(), relay_hint)
@@ -185,6 +198,7 @@ impl DesktopUiBridge {
                     svc.update_config(nndesk_infrastructure::HostServiceConfigPatch {
                         device_name: Some(saved.device_name.clone()),
                         relay_policy: Some(saved.relay_policy.clone()),
+                        custom_relay_cap_bitrate_kbps: Some(saved.custom_relay_cap_bitrate_kbps),
                         access_policy: Some(saved.access_policy.clone()),
                         enable_lan_discovery: Some(saved.enable_lan_discovery),
                         ..nndesk_infrastructure::HostServiceConfigPatch::default()

@@ -473,16 +473,15 @@ async fn apply_hot_profile_update(ctx: &Arc<ControlContext>, update: &HostProfil
     let next_audio = clamped.audio_enabled && ctx.deps.enable_audio_capture;
     let prev_audio = ctx.audio_enabled.load(Ordering::SeqCst);
 
-    let mut clamped_profile = profile.clone();
-    clamped_profile.preferred_codec = clamped.selected_codec;
-    clamped_profile.target_fps = clamped.target_fps;
-    clamped_profile.chroma = clamped.chroma;
-    clamped_profile.color_depth = clamped.color_depth;
+    let mut clamped_profile =
+        crate::session_pumps::build_negotiated_stream_profile(profile, &clamped);
     clamped_profile.audio_enabled = next_audio;
 
     let (sample, _) = ctx.webrtc_slot.sample_abr_inputs(&ctx.peer, false);
+    let relay_cap_policy = (ctx.deps.relay_cap_policy_provider)();
     let (prev_codec, prev_chroma, prev_depth, next_cfg, next_abr) = {
         let mut next_abr = ctx.abr.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        next_abr.set_relay_cap_policy(relay_cap_policy);
         let (bitrate_kbps, fps) = reconfigure_hot_profile_abr(
             &mut next_abr,
             &clamped_profile,

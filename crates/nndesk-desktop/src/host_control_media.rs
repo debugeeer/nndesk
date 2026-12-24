@@ -482,12 +482,14 @@ pub(super) fn spawn_hot_profile_update_op(
         let clamped_profile = build_clamped_stream_profile(profile, &clamped);
 
         let (sample, _) = ctx.webrtc_slot.sample_abr_inputs(&ctx.peer_ctrl, false);
+        let relay_cap_policy = (ctx.relay_cap_policy_provider)();
         let (prev_codec, prev_chroma, prev_depth, next_cfg, next_abr) = {
             let mut next_abr = ctx
                 .abr_for_ctrl
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
+            next_abr.set_relay_cap_policy(relay_cap_policy);
             let (bitrate_kbps, fps) = reconfigure_hot_profile_abr(
                 &mut next_abr,
                 &clamped_profile,

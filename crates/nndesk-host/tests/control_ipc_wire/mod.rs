@@ -399,3 +399,93 @@ async fn headless_host_runtime_applies_persisted_preferred_virtual_display_when_
     );
     shutdown(&host).await;
 }
+
+/// 验证 IPC `UpdateConfig` 对 `custom_relay_cap_bitrate_kbps` 执行范围预校验、原子持久化与热发布，
+/// 且仅变更上限时不触发中继策略重绑。
+#[tokio::test]
+async fn wire_custom_relay_cap_validates_persists_applies_without_rebind() {
+    use nndesk_application::ports::storage::SettingsStore;
+
+    let _lock = CONTROL_IPC_TEST_LOCK.lock().await;
+    let dir = tempdir().expect("tempdir");
+    let layout = DataDirLayout::from_root(dir.path().to_path_buf()).expect("layout");
+    let host = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), test_config(&layout))
+        .await
+        .expect("start host");
+
+    let initial_relay_policy = host.endpoint().relay_policy();
+    let initial_cap = host
+        .settings_store()
+        .load()
+        .await
+        .expect("load")
+        .custom_relay_cap_bitrate_kbps;
+    assert_eq!(initial_cap, 16_000);
+
+    // 越界值必须在任何落盘与运行态修改前被拒绝。
+    for bad_cap in [3_999u32, 50_001u32] {
+        let (resp, should_restart) = execute_wire(
+            &host,
+            HostServiceRequest::UpdateConfig(HostServiceConfigPatch {
+                custom_relay_cap_bitrate_kbps: Some(bad_cap),
+                ..HostServiceConfigPatch::default()
+            }),
+        )
+        .await;
+        assert!(!should_restart);
+        assert!(
+            matches!(resp, HostServiceResponse::Error { .. }),
+            "越界上限 {bad_cap} 必须被拒绝：{resp:?}"
+        );
+    }
+    assert_eq!(
+        host.settings_store()
+            .load()
+            .await
+            .expect("load after reject")
+            .custom_relay_cap_bitrate_kbps,
+        16_000
+    );
+
+    // 合法更新持久化至 settings.toml 并更新运行期共享上限，且不触发端点重绑。
+    let (ok_resp, should_restart) = execute_wire(
+        &host,
+        HostServiceRequest::UpdateConfig(HostServiceConfigPatch {
+            custom_relay_cap_bitrate_kbps: Some(24_000),
+            ..HostServiceConfigPatch::default()
+        }),
+    )
+    .await;
+    assert!(!should_restart);
+    assert_eq!(ok_resp, HostServiceResponse::Ok);
+    assert_eq!(
+        host.settings_store()
+            .load()
+            .await
+            .expect("load after update")
+            .custom_relay_cap_bitrate_kbps,
+        24_000
+    );
+    assert_eq!(host.custom_relay_cap_bitrate_kbps(), 24_000);
+    assert_eq!(host.endpoint().relay_policy(), initial_relay_policy);
+
+    // 后续不含该字段的增量补丁不得覆盖已持久化的自定义上限。
+    let (inc_resp, _) = execute_wire(
+        &host,
+        HostServiceRequest::UpdateConfig(HostServiceConfigPatch {
+            device_name: Some("Cap-Preserved-Host".to_owned()),
+            ..HostServiceConfigPatch::default()
+        }),
+    )
+    .await;
+    assert_eq!(inc_resp, HostServiceResponse::Ok);
+    assert_eq!(
+        host.settings_store()
+            .load()
+            .await
+            .expect("load after unrelated patch")
+            .custom_relay_cap_bitrate_kbps,
+        24_000
+    );
+    shutdown(&host).await;
+}

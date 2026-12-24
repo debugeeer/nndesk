@@ -51,7 +51,7 @@ use nndesk_domain::{
     AccessMode, ChromaSubsampling, ColorDepth, PrivacyScreenMode, SessionId, VideoCodecKind,
 };
 use nndesk_media::HostMediaRunner;
-use nndesk_transport::{AbrController, IrohPeerTransport};
+use nndesk_transport::{AbrController, IrohPeerTransport, RelayCapPolicy};
 use tokio::{
     sync::{Mutex as AsyncMutex, Notify, mpsc},
     task::JoinHandle,
@@ -91,6 +91,7 @@ pub(crate) struct ControlRxArgs {
     pub encoded_rx_slot: Arc<Mutex<(Receiver<EncodedFrame>, u64)>>,
     pub injector_for_ctrl: Arc<Mutex<Box<dyn InputInjector>>>,
     pub abr_for_ctrl: Arc<Mutex<AbrController>>,
+    pub relay_cap_policy_provider: Arc<dyn Fn() -> RelayCapPolicy + Send + Sync>,
     pub cfg_for_ctrl: Arc<Mutex<EncoderConfig>>,
     pub active_codec: Arc<Mutex<VideoCodecKind>>,
     pub active_hw_encode: Arc<AtomicBool>,
@@ -145,6 +146,7 @@ pub(crate) struct ControlRxContext {
     pub encoded_rx_slot: Arc<Mutex<(Receiver<EncodedFrame>, u64)>>,
     pub injector_for_ctrl: Arc<Mutex<Box<dyn InputInjector>>>,
     pub abr_for_ctrl: Arc<Mutex<AbrController>>,
+    pub relay_cap_policy_provider: Arc<dyn Fn() -> RelayCapPolicy + Send + Sync>,
     pub cfg_for_ctrl: Arc<Mutex<EncoderConfig>>,
     pub active_codec: Arc<Mutex<VideoCodecKind>>,
     pub active_hw_encode: Arc<AtomicBool>,
@@ -216,6 +218,7 @@ impl From<ControlRxArgs> for ControlRxContext {
             encoded_rx_slot: args.encoded_rx_slot,
             injector_for_ctrl: args.injector_for_ctrl,
             abr_for_ctrl: args.abr_for_ctrl,
+            relay_cap_policy_provider: args.relay_cap_policy_provider,
             cfg_for_ctrl: args.cfg_for_ctrl,
             active_codec: args.active_codec,
             active_hw_encode: args.active_hw_encode,
