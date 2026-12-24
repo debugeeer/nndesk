@@ -18,7 +18,7 @@ use crate::{
             render_uac_warning_bar,
         },
         port_forward_modal,
-        telemetry_hud::{self, should_render_telemetry_hud},
+        telemetry_hud::{self, should_render_telemetry_hud_for_layout},
         topbar,
         video_canvas::{self, ViewportGeometry},
     },
@@ -209,9 +209,10 @@ impl Render for RemoteSessionView {
         let viewport = window.viewport_size();
         let phase_overlay = render_phase_overlay(self, theme, cx);
         let show_hud = phase_overlay.is_none()
-            && should_render_telemetry_hud(
+            && should_render_telemetry_hud_for_layout(
                 self.hud_visible,
                 self.has_blocking_overlay(),
+                fullscreen,
                 f32::from(viewport.width),
                 f32::from(viewport.height),
             );

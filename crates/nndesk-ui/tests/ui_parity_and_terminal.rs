@@ -33,6 +33,7 @@ use nndesk_ui::{
         telemetry_hud::{
             FrameDelaySeverity, classify_frame_delay_severity, compute_frame_delay_ms,
             format_hud_resolution_summary, should_render_telemetry_hud,
+            should_render_telemetry_hud_for_layout,
         },
         topbar::{display_tab_label, format_display_tab_title},
         video_canvas::ScaleMode,
@@ -261,6 +262,7 @@ fn slider_release_only_commit_chroma_hdr_exclusivity_and_flyout_state_invariants
     }));
 }
 
+/// 回归验证帧耗时分级、分辨率标签与完整编解码摘要格式。
 #[test]
 fn telemetry_hud_frame_delay_severity_and_resolution_summary_are_accurate() {
     let mut snap = TelemetrySnapshot {
@@ -294,11 +296,41 @@ fn telemetry_hud_frame_delay_severity_and_resolution_summary_are_accurate() {
         format_hud_resolution_summary((3840, 2160), &snap),
         "3840×2160 (4K) · HEVC HW 4:4:4"
     );
+    let full_summary = TelemetrySnapshot {
+        codec: Some(VideoCodecKind::Hevc),
+        host_hw_encode: Some(false),
+        hw_accelerated: true,
+        chroma: Some(ChromaSubsampling::Yuv444),
+        color_depth: Some(ColorDepth::Bit10),
+        ..TelemetrySnapshot::default()
+    };
+    assert_eq!(
+        format_hud_resolution_summary((3840, 2160), &full_summary),
+        "3840×2160 (4K) · HEVC SW/HW 4:4:4 HDR10"
+    );
+
     snap.chroma = Some(ChromaSubsampling::Yuv420);
     assert_eq!(
         format_hud_resolution_summary((2560, 1440), &snap),
         "2560×1440 (2K) · HEVC HW"
     );
+}
+
+/// 回归验证全屏控制中心居中时，窄窗口 HUD 会因水平碰撞而隐藏。
+#[test]
+fn fullscreen_telemetry_hud_avoids_centered_control_center() {
+    assert!(!should_render_telemetry_hud_for_layout(
+        true, true, true, 800.0, 600.0
+    ));
+    assert!(!should_render_telemetry_hud_for_layout(
+        true, true, true, 900.0, 600.0
+    ));
+    assert!(should_render_telemetry_hud_for_layout(
+        true, true, true, 1280.0, 720.0
+    ));
+    assert!(should_render_telemetry_hud_for_layout(
+        true, false, true, 800.0, 600.0
+    ));
 }
 
 #[test]

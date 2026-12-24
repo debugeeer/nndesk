@@ -135,23 +135,17 @@ fn telemetry_hud_tokens_meet_composited_contrast_targets_in_both_themes() {
                 ("foreground", tokens.telemetry_hud_foreground),
                 ("warning", tokens.telemetry_hud_warning),
                 ("danger", tokens.telemetry_hud_danger),
+                ("secondary", tokens.telemetry_hud_secondary),
             ] {
                 let ratio = contrast_ratio(foreground, composited_surface);
-                assert!(
-                    ratio >= 4.5,
-                    "{mode}: telemetry_hud_{token_label} on {background_label} composited surface contrast {ratio:.4} < 4.5"
-                );
-            }
-            if background_label == "white" || background_label == "black" {
-                let ratio = contrast_ratio(tokens.telemetry_hud_secondary, composited_surface);
-                let minimum = if background_label == "white" {
-                    3.8
-                } else {
+                let minimum = if token_label == "secondary" && background_label == "black" {
                     10.0
+                } else {
+                    4.5
                 };
                 assert!(
                     ratio >= minimum,
-                    "{mode}: telemetry_hud_secondary on {background_label} composited surface contrast {ratio:.4} < {minimum:.1}"
+                    "{mode}: telemetry_hud_{token_label} on {background_label} composited surface contrast {ratio:.4} < {minimum:.1}"
                 );
             }
         }
