@@ -3,6 +3,8 @@
 ; - 统一以 PrivilegesRequired=admin 安装至 {autopf}\nnDesk（C:\Program Files\nnDesk）并写入 HKLM；
 ; - 通过 AppMutex=Global\nnDesk_Running_Mutex,Local\nnDesk_PerUser_Running_Mutex 兼容感知新版管理员实例与仍在托盘运行的旧版每用户实例；
 ; - 支持内置虚拟显示器驱动（MttVDD）组件及本机 Steam 官方 WHQL 虚拟声卡按需一键启用；
+; - 静默安装（/SILENT、/VERYSILENT）默认延后可选驱动安装；显式 /RUNDRIVERSETUP 可在静默安装期启用，
+;   /SKIPDRIVERSETUP 始终最高优先级，卸载清理策略不受静默安装策略影响；
 ; - 自动平滑迁移并清理历史 HKCU 每用户安装、旧目录与旧自启项，升级前后优雅启停 NNDeskHostService；
 ; - 正常安装及静默升级（/RELAUNCH）均严格通过 runasoriginaluser 以普通用户权限启动 nnDesk.exe，避免 UIPI 破坏拖放。
 
@@ -92,7 +94,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Components]
 Name: "main"; Description: "nnDesk Application & Host Service (Required)"; Types: full compact custom; Flags: fixed
 #ifdef HasBundledVdd
-Name: "vdd"; Description: "Virtual Display Driver (MttVDD, Recommended)"; Types: full
+Name: "vdd"; Description: "Install Virtual Display Driver (MttVDD, Recommended)"; Types: full
 #endif
 Name: "steam_audio"; Description: "Enable Steam WHQL Virtual Audio Driver (Virtual Microphone)"; Types: full; Check: HasSteamAudioDriverInf
 
@@ -105,7 +107,7 @@ Source: "{#SourceDir}\{#MyHostExeName}"; DestDir: "{app}"; Components: main; Fla
 Source: "{#SourceDir}\LICENSE.txt"; DestDir: "{app}"; Components: main; Flags: ignoreversion
 Source: "{#SourceDir}\README.md"; DestDir: "{app}"; Components: main; Flags: ignoreversion
 #ifdef HasBundledVdd
-Source: "{#SourceDir}\drivers\vdd\*"; DestDir: "{app}\drivers\vdd"; Components: vdd; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#SourceDir}\drivers\vdd\*"; DestDir: "{app}\drivers\vdd"; Components: main; Flags: ignoreversion recursesubdirs createallsubdirs
 #endif
 
 [Icons]
@@ -199,6 +201,15 @@ begin
   Result := HasCommandLineSwitch('/SKIPDRIVERSETUP');
 end;
 
+// 静默安装默认延后可选驱动安装，避免系统驱动安全确认阻塞 WinGet 等无人值守部署；
+// 显式传入 /RUNDRIVERSETUP 时允许执行（仍尊重组件选择），且 /SKIPDRIVERSETUP 始终最高优先级。
+// 与卸载共用的 ShouldSkipDriverSetup 保持隔离，避免静默卸载跳过清理用户后续在应用内安装的托管 VDD。
+function ShouldAllowDriverSetupDuringInstall(): Boolean;
+begin
+  Result := (not ShouldSkipDriverSetup()) and
+    ((not WizardSilent()) or HasCommandLineSwitch('/RUNDRIVERSETUP'));
+end;
+
 // 判断命令行是否传入 /SKIPHOSTSERVICE（供自动化冒烟测试跳过向宿主机 SCM 注册或卸载系统服务）。
 function ShouldSkipHostService(): Boolean;
 begin
@@ -236,14 +247,13 @@ begin
 end;
 
 #ifdef HasBundledVdd
-// 校验安装目录内确实落地了至少一个虚拟屏驱动 .inf 文件且未跳过驱动安装，避免无载荷时误触发。
+// 校验安装目录内确实落地了至少一个虚拟屏驱动 .inf 文件，并应用安装阶段驱动策略，避免无载荷或静默默认误触发。
 function ShouldRunVddSetup(): Boolean;
 var
   FindRec: TFindRec;
 begin
   Result := False;
-  if ShouldSkipDriverSetup() then
-    Exit;
+  if not ShouldAllowDriverSetupDuringInstall() then Exit;
 
   if FindFirst(ExpandConstant('{app}\drivers\vdd\*.inf'), FindRec) then
   begin
@@ -256,10 +266,10 @@ begin
 end;
 #endif
 
-// 校验满足 Steam WHQL 虚拟声卡激活条件且未跳过驱动安装。
+// 校验满足 Steam WHQL 虚拟声卡激活条件，并应用与 VDD 一致的安装阶段驱动策略。
 function ShouldRunSteamAudioSetup(): Boolean;
 begin
-  Result := (not ShouldSkipDriverSetup()) and HasSteamAudioDriverInf();
+  Result := ShouldAllowDriverSetupDuringInstall() and HasSteamAudioDriverInf();
 end;
 
 // 规范化目录路径用于比较（去引号与非根尾反斜杠），防止迁移清理误删当前目标安装目录。

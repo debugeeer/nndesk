@@ -1130,6 +1130,209 @@ fn inno_setup_defers_host_binary_changes_until_install_after_service_stop() {
     );
 }
 
+/// 提取顶格 `end;` 结尾的 Inno Pascal 函数体，保留嵌套缩进，避免把内层 `end;` 误认为函数结束。
+fn inno_function_body<'a>(code: &'a str, signature: &str) -> &'a str {
+    code.split_once(signature)
+        .expect("missing Inno function signature")
+        .1
+        .split_once("\nend;")
+        .expect("missing Inno function end")
+        .0
+}
+
+/// 锁定可选驱动“载荷常驻、执行延后”的安装契约，同时防止静默卸载误复用安装阶段的延后策略。
+#[test]
+fn inno_setup_defers_optional_driver_execution_without_dropping_payload() {
+    let script = include_str!("../../../resources/windows/nndesk.iss");
+    let code = script
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or(line))
+        .filter(|line| !line.trim_start().starts_with(';'))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(code.contains(
+        "Name: \"vdd\"; Description: \"Install Virtual Display Driver (MttVDD, Recommended)\"; Types: full"
+    ));
+    let files = code
+        .split_once("[Files]")
+        .expect("Files section")
+        .1
+        .split_once("[Icons]")
+        .expect("end of Files section")
+        .0;
+    let vdd_payload = files
+        .lines()
+        .find(|line| line.contains("Source: \"{#SourceDir}\\drivers\\vdd\\*\""))
+        .expect("bundled VDD payload entry");
+    assert!(vdd_payload.contains("DestDir: \"{app}\\drivers\\vdd\""));
+    assert!(vdd_payload.contains("Components: main"));
+    assert!(!vdd_payload.contains("Components: vdd"));
+
+    let run = code
+        .split_once("[Run]")
+        .expect("Run section")
+        .1
+        .split_once("[Code]")
+        .expect("end of Run section")
+        .0;
+    let vdd_run = run
+        .lines()
+        .find(|line| line.contains("Parameters: \"--setup-vdd\""))
+        .expect("VDD run entry");
+    assert!(vdd_run.contains("Components: vdd"));
+    assert!(vdd_run.contains("Check: ShouldRunVddSetup"));
+
+    let skip_body = inno_function_body(&code, "function ShouldSkipDriverSetup(): Boolean;");
+    assert_eq!(
+        skip_body.split_whitespace().collect::<Vec<_>>(),
+        [
+            "begin",
+            "Result",
+            ":=",
+            "HasCommandLineSwitch('/SKIPDRIVERSETUP');"
+        ],
+        "卸载共用谓词只能检查 /SKIPDRIVERSETUP，绝不能混入 WizardSilent 或安装阶段开关"
+    );
+    assert!(!skip_body.contains("WizardSilent"));
+
+    let allow_signature = "function ShouldAllowDriverSetupDuringInstall(): Boolean;";
+    let allow_body = inno_function_body(&code, allow_signature);
+    for required in [
+        "not ShouldSkipDriverSetup()",
+        "not WizardSilent()",
+        "HasCommandLineSwitch('/RUNDRIVERSETUP')",
+    ] {
+        assert!(
+            allow_body.contains(required),
+            "install driver policy missing `{required}`"
+        );
+    }
+
+    // 跟踪所有预处理条件栈，确保新策略不意外位于任何 HasBundledVdd 条件编译块中。
+    let mut conditional_stack = Vec::new();
+    let mut allow_inside_bundled_vdd = None;
+    for line in code.lines() {
+        let directive = line.trim();
+        if directive.starts_with("#if ")
+            || directive.starts_with("#ifdef ")
+            || directive.starts_with("#ifndef ")
+        {
+            conditional_stack.push(directive);
+        } else if directive == "#endif" {
+            conditional_stack.pop().expect("balanced Inno conditionals");
+        } else if directive == allow_signature {
+            allow_inside_bundled_vdd = Some(conditional_stack.contains(&"#ifdef HasBundledVdd"));
+        }
+    }
+    assert!(conditional_stack.is_empty(), "unclosed Inno conditional");
+    assert_eq!(
+        allow_inside_bundled_vdd,
+        Some(false),
+        "安装阶段策略必须在 #ifdef HasBundledVdd 外部定义"
+    );
+
+    let vdd_body = inno_function_body(&code, "function ShouldRunVddSetup(): Boolean;");
+    assert!(
+        vdd_body.contains("if not ShouldAllowDriverSetupDuringInstall() then Exit;"),
+        "VDD 必须先应用安装阶段策略"
+    );
+    assert!(vdd_body.contains("FindFirst(ExpandConstant('{app}\\drivers\\vdd\\*.inf'), FindRec)"));
+    let steam_body = inno_function_body(&code, "function ShouldRunSteamAudioSetup(): Boolean;");
+    assert_eq!(
+        steam_body.split_whitespace().collect::<Vec<_>>(),
+        [
+            "begin",
+            "Result",
+            ":=",
+            "ShouldAllowDriverSetupDuringInstall()",
+            "and",
+            "HasSteamAudioDriverInf();"
+        ]
+    );
+}
+
+/// 锁定 Windows 冒烟脚本的驱动开关优先级、互斥校验及静默默认值观测点，防止测试自身绕过真实路径。
+#[test]
+fn windows_installer_smoke_locks_silent_driver_switch_contract() {
+    let script = include_str!("../../../scripts/smoke-windows-installer.ps1").replace("\r\n", "\n");
+    for required in [
+        "[switch]$VerifySilentDefaults",
+        "[switch]$ExpectBundledVdd",
+        "if ($VerifySilentDefaults -and $RunDriverSetup)",
+        "throw '-VerifySilentDefaults and -RunDriverSetup are mutually exclusive",
+        "$hadManagedVddMarker = Test-Path -LiteralPath $managedVddMarkerPath",
+        "/LOG=",
+        "Join-Path $InstallDir 'drivers\\vdd'",
+        "-Filter '*.inf'",
+        "Running Exec parameters:|Exec:",
+        "^\\d{4}-\\d{2}-\\d{2}",
+    ] {
+        assert!(
+            script.contains(required),
+            "smoke script missing required contract: {required}"
+        );
+    }
+    assert_eq!(
+        script
+            .matches("Assert-SilentInstallDefaults -LogPath $installLog")
+            .count(),
+        2,
+        "首次安装与覆盖重装都必须读取独立的 Inno 日志"
+    );
+
+    let install_branch = script
+        .split_once("if ($RunDriverSetup) {")
+        .expect("install driver switch branch")
+        .1
+        .split_once("if (-not $RunHostServiceSetup)")
+        .expect("end of install driver switch branch")
+        .0;
+    assert!(install_branch.contains("$installArguments += '/RUNDRIVERSETUP'"));
+    assert!(install_branch.contains("elseif (-not $VerifySilentDefaults)"));
+    assert!(install_branch.contains("$installArguments += '/SKIPDRIVERSETUP'"));
+
+    let uninstall_branch = script
+        .split_once("$uninstallArgs = @(")
+        .expect("uninstall arguments")
+        .1
+        .split_once("Invoke-HiddenProcess -FilePath $uninstaller")
+        .expect("end of uninstall arguments")
+        .0;
+    assert!(
+        uninstall_branch.contains("if ((-not $RunDriverSetup) -and (-not $VerifySilentDefaults))")
+    );
+    assert!(uninstall_branch.contains("$uninstallArgs += '/SKIPDRIVERSETUP'"));
+    assert!(!uninstall_branch.contains("/RUNDRIVERSETUP"));
+    assert_eq!(
+        script.matches("'/RUNDRIVERSETUP'").count(),
+        1,
+        "/RUNDRIVERSETUP 只能出现在安装参数分支，不能泄漏到卸载参数或其他分支"
+    );
+}
+
+/// 锁死应用内静默升级的默认策略：必须传入 /SILENT，但不得自动附加 /RUNDRIVERSETUP 唤醒驱动安全确认。
+#[test]
+fn windows_silent_upgrade_never_opts_into_driver_setup() {
+    let script = render_windows_installer_script(
+        4242,
+        Path::new(r"C:\tmp\setup.exe"),
+        Path::new(r"C:\tmp\staging"),
+        Path::new(r"C:\Program Files\nnDesk\nnDesk.exe"),
+        Some(Path::new(r"C:\Program Files\nnDesk\")),
+        None,
+    );
+    let arguments = script
+        .split_once("$setupArgs = (@(")
+        .expect("generated installer argument array")
+        .1
+        .split_once(")) -join ' '")
+        .expect("end of generated installer argument array")
+        .0;
+    assert!(arguments.contains("'/SILENT'"));
+    assert!(!arguments.contains("'/RUNDRIVERSETUP'"));
+}
+
 /// 验证四平台清单独立摘要与严格字段校验：防止 macOS Intel 与 Apple Silicon 串包，
 /// 并锁死未知字段、错误格式与缺失平台均会被拒绝。
 #[test]
