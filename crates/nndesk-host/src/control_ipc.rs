@@ -1075,15 +1075,17 @@ async fn kick_incoming_session(
         .await;
     }
     let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(3));
-    let _ = host
+    let revoke_result = host
         .orchestrator
         .revoke_session(session_id, "被控端用户主动断开远控连接", deadline)
         .await;
+    // 无论编排器撤权是否回报错误，都必须回收已创建的采集编码泵与防休眠引用，
+    // 再向上传播真实失败，避免控制台把未完成的撤权误报为成功。
     host.reclaim_session(session_id).await;
     if requested_session_id != session_id {
         host.reclaim_session(requested_session_id).await;
     }
-    Ok(())
+    revoke_result.map(|_| ()).map_err(|err| err.to_string())
 }
 
 async fn kick_all_incoming_sessions(host: &HeadlessHostRuntime) -> Result<(), String> {
@@ -1094,10 +1096,19 @@ async fn kick_all_incoming_sessions(host: &HeadlessHostRuntime) -> Result<(), St
         .filter(|rec| rec.owns_interactive_slot())
         .map(|rec| rec.session_id)
         .collect();
+    // 逐路尝试并保留全部失败摘要，不能因前一路失败跳过其余会话，
+    // 并由 IPC 把汇总错误交给 Desktop 如实展示而非假报「已断开全部」。
+    let mut errors = Vec::new();
     for sid in ids {
-        let _ = kick_incoming_session(host, sid).await;
+        if let Err(err) = kick_incoming_session(host, sid).await {
+            errors.push(err);
+        }
     }
-    Ok(())
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("断开全部入站远控连接失败：{}", errors.join("；")))
+    }
 }
 
 async fn refresh_drivers_and_broadcast(host: &HeadlessHostRuntime) {

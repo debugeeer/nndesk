@@ -268,6 +268,7 @@ pub(super) fn spawn_hardware_codec_toggle_op(ctx: Arc<ControlRxContext>, enabled
             display_id,
             None,
             None,
+            enabled,
         )
         .await
         {
@@ -517,6 +518,7 @@ pub(super) fn spawn_hot_profile_update_op(
                 clamped.display_id,
                 cursor_change_requested.then_some(profile.cursor_mode),
                 Some(update.clone()),
+                false,
             )
             .await
             {
@@ -641,6 +643,7 @@ async fn rebuild_desktop_media_runner(
     display_id: u16,
     cursor_mode: Option<CursorMode>,
     profile_fence: Option<HostProfileUpdate>,
+    require_hardware_admission: bool,
 ) -> Result<nndesk_application::StreamNegotiation, AppError> {
     let prefer_hw = resolve_runtime_hardware_encoder_preference(
         ctx.prefer_hardware_codec.load(Ordering::SeqCst),
@@ -660,6 +663,7 @@ async fn rebuild_desktop_media_runner(
         false,
         cursor_mode,
         profile_fence,
+        require_hardware_admission,
     )
     .await
 }
@@ -673,6 +677,7 @@ async fn rebuild_desktop_media_runner_with_request(
     runtime_recovered: bool,
     cursor_mode: Option<CursorMode>,
     profile_fence: Option<HostProfileUpdate>,
+    require_hardware_admission: bool,
 ) -> Result<nndesk_application::StreamNegotiation, AppError> {
     // 先构建替代运行器，失败时保留原健康媒体管线可直接继续出帧；
     // carry_seq 仅读取旧运行器当前序列，真正切换前不关闭旧编码器。
@@ -738,6 +743,20 @@ async fn rebuild_desktop_media_runner_with_request(
         return Err(AppError::Cancelled(
             "会话已断开，回收刚创建的媒体管线".to_owned(),
         ));
+    }
+    // 显式开启硬编时必须在提交新运行器与权威偏好前核验最终启动边界准入：
+    // 若首次检查后策略/能力翻转导致运行器实际未获硬编准入，立即回收候选并拒绝，
+    // 保留原健康运行器与旧偏好；真实准入后仅编码器构造失败仍按既有软编回退语义继续。
+    if require_hardware_admission && !started.effective_hw_allowed {
+        let stop_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = started.runner.shutdown(stop_deadline);
+        })
+        .await;
+        let reason = nndesk_media::hardware_codec_block_reason().unwrap_or_else(|| {
+            "被控端硬件编码准入在启动边界已失效，已保留原有编码配置".to_string()
+        });
+        return Err(AppError::Media(reason));
     }
     // 在任何共享 runner、Profile 或 cursor 状态变化前提交权威流配置；失败只回收候选。
     let record = if profile_fence.is_some() {
@@ -963,6 +982,7 @@ pub(crate) fn spawn_primary_encoder_recovery_watcher(
                     true,
                     None,
                     None,
+                    false,
                 )
                 .await
                 {

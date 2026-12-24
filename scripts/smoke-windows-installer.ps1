@@ -9,7 +9,9 @@
     需要连带实测驱动安装时可显式传入 -RunDriverSetup。
     -VerifySilentDefaults 不传任何驱动开关，通过首次安装与覆盖重装的 Inno Exec 日志验证静默默认延后驱动安装；
     可搭配 -ExpectBundledVdd 要求离线 INF 载荷落地，并检查原本无托管标记时安装不会创建标记。
-    该模式也不向卸载器传 /SKIPDRIVERSETUP，以覆盖无标记 VDD 的静默卸载路径；与 -RunDriverSetup 互斥。
+    测试前无托管 VDD 标记时，卸载器不传 /SKIPDRIVERSETUP 以覆盖真实静默卸载路径；
+    若测试前已存在托管 VDD 标记，卸载显式追加 /SKIPDRIVERSETUP 并输出日志以保护宿主机预存托管驱动。
+    与 -RunDriverSetup 互斥。
 #>
 
 [CmdletBinding()]
@@ -205,7 +207,10 @@ try {
 
     $uninstaller = Join-Path $installDir 'unins000.exe'
     $uninstallArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
-    if ((-not $RunDriverSetup) -and (-not $VerifySilentDefaults)) {
+    if ((-not $RunDriverSetup) -and ((-not $VerifySilentDefaults) -or $hadManagedVddMarker)) {
+        if ($VerifySilentDefaults -and $hadManagedVddMarker) {
+            Write-Host '检测到测试前已存在的托管 VDD 标记：静默卸载追加 /SKIPDRIVERSETUP，跳过驱动清理以保护宿主机预存托管驱动。'
+        }
         $uninstallArgs += '/SKIPDRIVERSETUP'
     }
     if (-not $RunHostServiceSetup) {

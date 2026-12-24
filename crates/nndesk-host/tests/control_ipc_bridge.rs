@@ -3,6 +3,8 @@
 //!
 //! @author kongweiguang
 
+#[path = "suites/control_ipc_kick_sessions.rs"]
+mod control_ipc_kick_sessions;
 mod control_ipc_wire;
 #[path = "suites/host_cloud_account_regressions.rs"]
 mod host_cloud_account_regressions;

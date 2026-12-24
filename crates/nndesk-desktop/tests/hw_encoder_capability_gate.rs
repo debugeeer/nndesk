@@ -1182,6 +1182,198 @@ async fn hardware_codec_toggle_failure_preserves_orchestrator_state() {
     h.teardown().await;
 }
 
+/// 验证显式开启硬编时若启动边界最终准入翻转为拒绝，必须回收候选运行器、拒绝 ACK 并保持原软编状态。
+///
+/// 确定性触发方式：在硬编候选构造回调内关闭用户硬编开关，使外层首次能力检查通过后，
+/// 底层启动边界最终采样到 `effective_hw_allowed == false`，覆盖真实竞态窗口而不依赖 sleep。
+#[cfg(any(windows, target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_hw_enable_rejects_final_admission_flip_without_pref_pollution() {
+    let _lock = HW_GATE_TEST_LOCK.lock().await;
+    let _reset = GuardResetOnDrop;
+    set_hardware_codec_driver_fault(None);
+    set_hardware_codec_disabled_by_cli(false);
+    set_hardware_codec_user_enabled(true);
+    clear_hardware_codec_probe_unavailable();
+    set_guard_state_snapshot(HardwareCodecGuardState::Active {
+        hw_encoder: true,
+        hw_decoder: true,
+    });
+
+    let flip_user_disabled = Arc::new(AtomicBool::new(false));
+    let flip_ctor = Arc::clone(&flip_user_disabled);
+    let encoder_override: EncoderSelectionOverride =
+        Arc::new(move |candidate| match candidate.backend {
+            EncoderBackendChoice::Hardware => {
+                if flip_ctor.swap(false, Ordering::SeqCst) {
+                    set_hardware_codec_user_enabled(false);
+                }
+                let (_, inner) = EncoderFactory::create_software_h264(candidate.config.clone())?;
+                Ok((
+                    CodecBackendKind::MfGenericHardware,
+                    Box::new(FakeHardwareFlagEncoder { inner }),
+                ))
+            }
+            EncoderBackendChoice::OpenH264Software => {
+                EncoderFactory::create_software_h264(candidate.config.clone())
+            }
+        });
+
+    let h = LoopbackHarness::start(Some(encoder_override), h264_caps()).await;
+    h.wait_for_primary_frame().await;
+    h.wait_for_host_hw_encode(true).await;
+    let sid = h
+        .host_orch
+        .active_sessions()
+        .into_iter()
+        .next()
+        .expect("active host session")
+        .session_id;
+
+    // 先切到软编并固定旧运行态，确保拒绝路径必须保持该权威偏好与协商结果不变。
+    h.bridge
+        .set_hardware_codec(false)
+        .expect("switch to software before final admission flip");
+    let ack_off = h.wait_for_ack(SystemControlKind::HardwareCodec).await;
+    assert!(ack_off.accepted, "切换到软编应成功");
+    h.wait_for_host_hw_encode(false).await;
+    let before_pref = h.host_orch.session_prefers_hardware_codec(sid);
+    let before_fallback = h.host_orch.session_effective_fallback(sid);
+    let before_neg = h
+        .host_orch
+        .active_sessions()
+        .into_iter()
+        .find(|record| record.session_id == sid)
+        .expect("session before final admission flip")
+        .negotiated;
+    assert_eq!(before_pref, Some(false));
+
+    flip_user_disabled.store(true, Ordering::SeqCst);
+    h.bridge
+        .set_hardware_codec(true)
+        .expect("send SetHardwareCodec(true) with final admission flip");
+    let ack_on = h.wait_for_ack(SystemControlKind::HardwareCodec).await;
+    assert!(
+        !ack_on.accepted,
+        "最终硬编准入被拒时绝不能向主控端发送成功 ACK：{ack_on:?}"
+    );
+    let detail = ack_on.detail.expect("拒绝 ACK 必须携带明确原因");
+    assert!(
+        detail.contains("关闭硬件编解码加速"),
+        "拒绝原因应说明最终准入被拒，实际：{detail}"
+    );
+    assert_eq!(
+        h.host_orch.session_prefers_hardware_codec(sid),
+        before_pref,
+        "最终准入被拒不得污染权威 prefer_hardware_codec"
+    );
+    assert_eq!(
+        h.host_orch.session_effective_fallback(sid),
+        before_fallback,
+        "最终准入被拒不得清空或改写既有 effective_fallback"
+    );
+    let after_neg = h
+        .host_orch
+        .active_sessions()
+        .into_iter()
+        .find(|record| record.session_id == sid)
+        .expect("session after final admission flip")
+        .negotiated;
+    assert_eq!(
+        after_neg, before_neg,
+        "最终准入被拒不得提交候选运行器的协商结果"
+    );
+    assert_eq!(h.viewer.snapshot().telemetry.host_hw_encode, Some(false));
+    h.wait_for_primary_frame().await;
+
+    h.teardown().await;
+}
+
+/// 验证真实硬编准入通过但编码器构造失败时，显式开启硬编仍保留既有软编回退与降级诊断语义。
+#[cfg(any(windows, target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_hw_enable_with_admitted_ctor_failure_keeps_software_fallback() {
+    let _lock = HW_GATE_TEST_LOCK.lock().await;
+    let _reset = GuardResetOnDrop;
+    set_hardware_codec_driver_fault(None);
+    set_hardware_codec_disabled_by_cli(false);
+    set_hardware_codec_user_enabled(true);
+    clear_hardware_codec_probe_unavailable();
+    set_guard_state_snapshot(HardwareCodecGuardState::Active {
+        hw_encoder: true,
+        hw_decoder: true,
+    });
+
+    let hw_attempted = Arc::new(AtomicBool::new(false));
+    let hw_attempted_ctor = Arc::clone(&hw_attempted);
+    let encoder_override: EncoderSelectionOverride =
+        Arc::new(move |candidate| match candidate.backend {
+            EncoderBackendChoice::Hardware => {
+                hw_attempted_ctor.store(true, Ordering::SeqCst);
+                Err(AppError::Media(
+                    "simulated admitted hw ctor failure".to_string(),
+                ))
+            }
+            EncoderBackendChoice::OpenH264Software => {
+                EncoderFactory::create_software_h264(candidate.config.clone())
+            }
+        });
+
+    let h = LoopbackHarness::start(Some(encoder_override), h264_caps()).await;
+    h.wait_for_primary_frame().await;
+    h.wait_for_host_hw_encode(false).await;
+    let sid = h
+        .host_orch
+        .active_sessions()
+        .into_iter()
+        .next()
+        .expect("active host session")
+        .session_id;
+
+    h.bridge
+        .set_hardware_codec(false)
+        .expect("switch to software before admitted failure check");
+    let ack_off = h.wait_for_ack(SystemControlKind::HardwareCodec).await;
+    assert!(ack_off.accepted);
+    h.wait_for_host_hw_encode(false).await;
+    assert_eq!(h.host_orch.session_prefers_hardware_codec(sid), Some(false));
+
+    hw_attempted.store(false, Ordering::SeqCst);
+    h.bridge
+        .set_hardware_codec(true)
+        .expect("send SetHardwareCodec(true) with admitted ctor failure");
+    let ack_on = h.wait_for_ack(SystemControlKind::HardwareCodec).await;
+    assert!(
+        ack_on.accepted,
+        "硬件已真实准入时构造失败应保留软编回退并接受偏好，不得误报准入被拒：{ack_on:?}"
+    );
+    assert!(
+        hw_attempted.load(Ordering::SeqCst),
+        "显式开启硬编必须真实尝试 Hardware 候选"
+    );
+    assert_eq!(h.host_orch.session_prefers_hardware_codec(sid), Some(true));
+    h.wait_for_host_hw_encode(false).await;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let neg = h.viewer.snapshot().negotiated.expect("negotiated");
+        if neg
+            .adjustment_reasons
+            .iter()
+            .any(|reason| reason.contains("硬件编码暂不可用"))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "真实准入后硬编构造失败必须保留降级诊断，实际={:?}",
+            neg.adjustment_reasons
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    h.teardown().await;
+}
+
 /// 合成 HEVC 硬件编码器夹具：产出包含 VPS/SPS/PPS/IDR 的最小 Annex-B 帧以通过宿主启动验证门，
 /// 用于并发交叠测试验证 `HEVC` 协商与重建，完全不依赖物理 GPU。
 #[cfg(any(windows, target_os = "macos"))]

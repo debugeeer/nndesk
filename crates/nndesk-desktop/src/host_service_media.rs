@@ -63,6 +63,9 @@ pub(crate) async fn start_host_media_runner_with_meta(
 }
 
 /// 按完整候选请求（含运行期 `resume_after` 恢复）启动被控端媒体运行器。
+///
+/// 设计约束：编码器构造在阻塞线程中执行，期间实时策略或护盾仍可能变化；返回前必须重新采样
+/// 结构化 `effective_hw_allowed`，让调用方按最终启动边界准入裁决而非陈旧快照提交状态。
 pub(crate) async fn start_host_media_runner_with_request(
     deps: &HostRuntimeDeps,
     mut request: EncoderSelectionRequest,
@@ -96,7 +99,7 @@ pub(crate) async fn start_host_media_runner_with_request(
         &h264_profile_hint,
     );
     let capturer_builder = Arc::clone(&deps.capturer_builder);
-    tokio::task::spawn_blocking(move || {
+    let mut started = tokio::task::spawn_blocking(move || -> Result<StartedHostMedia, AppError> {
         #[cfg(windows)]
         if prefer_vram
             && prefer_hw
@@ -317,5 +320,12 @@ pub(crate) async fn start_host_media_runner_with_request(
         }
     })
     .await
-    .map_err(|err| AppError::Internal(format!("后台启动被控端媒体管线任务异常终止：{err}")))?
+    .map_err(|err| AppError::Internal(format!("后台启动被控端媒体管线任务异常终止：{err}")))??;
+    // 阻塞线程内完成候选构造与运行器启动后再采样最终准入，
+    // 避免首次检查通过后本机关闭硬编却仍把软编运行器登记为已准入。
+    started.effective_hw_allowed = super::resolve_runtime_hardware_encoder_preference(
+        started.effective_hw_allowed,
+        has_encoder_override,
+    );
+    Ok(started)
 }

@@ -1299,10 +1299,14 @@ fn windows_installer_smoke_locks_silent_driver_switch_contract() {
         .split_once("Invoke-HiddenProcess -FilePath $uninstaller")
         .expect("end of uninstall arguments")
         .0;
-    assert!(
-        uninstall_branch.contains("if ((-not $RunDriverSetup) -and (-not $VerifySilentDefaults))")
-    );
+    assert!(uninstall_branch.contains(
+        "if ((-not $RunDriverSetup) -and ((-not $VerifySilentDefaults) -or $hadManagedVddMarker))"
+    ));
     assert!(uninstall_branch.contains("$uninstallArgs += '/SKIPDRIVERSETUP'"));
+    assert!(
+        uninstall_branch.contains("跳过驱动清理以保护宿主机预存托管驱动"),
+        "预存托管 VDD 标记场景必须显式输出跳过驱动清理的保护日志"
+    );
     assert!(!uninstall_branch.contains("/RUNDRIVERSETUP"));
     assert_eq!(
         script.matches("'/RUNDRIVERSETUP'").count(),
