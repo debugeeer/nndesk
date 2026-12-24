@@ -2,7 +2,7 @@
 //!
 //! @author kongweiguang
 
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 
 use nndesk_domain::RegistrationError;
 use nndesk_ui::{AccountSessionSnapshot, RegistrationMode, ServerProbeResult};
@@ -45,9 +45,16 @@ impl AccountSyncManager {
         password: &str,
     ) -> Result<AccountSessionSnapshot, String> {
         let normalized_url = ServerApiClient::normalize_base_url(server_url)?;
+        let attempt_gen = self.session_generation.load(Ordering::SeqCst);
         let auth = self.api.login(&normalized_url, username, password).await?;
-        self.finish_auth_session(normalized_url, auth.user.username, auth.user.id, auth.token)
-            .await
+        self.finish_auth_session(
+            normalized_url,
+            auth.user.username,
+            auth.user.id,
+            auth.token,
+            attempt_gen,
+        )
+        .await
     }
 
     /// 在自建服务器注册新账号并直接完成登录、设备注册与同步。
@@ -62,12 +69,19 @@ impl AccountSyncManager {
         let normalized_url =
             ServerApiClient::normalize_base_url(server_url).map_err(RegistrationError::other)?;
         let normalized_invite = invite_code.map(str::trim).filter(|code| !code.is_empty());
+        let attempt_gen = self.session_generation.load(Ordering::SeqCst);
         let auth = self
             .api
             .register(&normalized_url, username, password, normalized_invite)
             .await?;
-        self.finish_auth_session(normalized_url, auth.user.username, auth.user.id, auth.token)
-            .await
-            .map_err(RegistrationError::other)
+        self.finish_auth_session(
+            normalized_url,
+            auth.user.username,
+            auth.user.id,
+            auth.token,
+            attempt_gen,
+        )
+        .await
+        .map_err(RegistrationError::other)
     }
 }

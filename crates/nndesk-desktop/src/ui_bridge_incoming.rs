@@ -271,6 +271,9 @@ impl DesktopUiBridge {
             {
                 return self.toggle_favorite_impl(existing.id).map(Some);
             }
+            if self.runtime.account_sync.active_account_scope().is_some() {
+                return Err("目标设备不在当前账号的设备范围内，请先同步账号设备后重试".to_owned());
+            }
             let mut created = Device::new(preferred_name, ep.clone(), preferred_os, Utc::now())
                 .map_err(|e| e.to_string())?;
             created.favorite = true;
@@ -300,6 +303,7 @@ impl DesktopUiBridge {
                         .set_device_provenance(target_dev.id, LocalDeviceProvenance::ExplicitLocal)
                         .await;
                 }
+                rt.bump_devices_data_version();
                 let _ = rt.refresh_devices_cache_from_source().await;
             });
             return Ok(Some(created));
@@ -310,29 +314,28 @@ impl DesktopUiBridge {
             &self.runtime.runtime_handle,
             Duration::from_secs(8),
             async move {
-                let existing = rt
-                    .device_repo
-                    .find_by_endpoint(&ep)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let saved_dev = match existing {
-                    Some(existing) => {
-                        let scoped = match rt.account_sync.active_account_scope() {
-                            Some(scope) => rt
-                                .device_repo
-                                .is_device_in_account_scope(&scope, &existing.endpoint_id)
-                                .await
-                                .map_err(|e| e.to_string())?,
-                            None => false,
-                        };
-                        if scoped {
-                            rt.account_sync
-                                .set_synced_device_favorite(
-                                    &existing.endpoint_id,
-                                    !existing.favorite,
-                                )
-                                .await?
-                        } else {
+                let saved_dev = if let Some(scope) = rt.account_sync.active_account_scope() {
+                    let existing = rt
+                        .device_repo
+                        .list_account_devices(&scope)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .into_iter()
+                        .find(|d| d.endpoint_id == ep)
+                        .ok_or_else(|| {
+                            "目标设备不在当前账号的设备范围内，无法切换收藏".to_owned()
+                        })?;
+                    rt.account_sync
+                        .set_synced_device_favorite(&existing.endpoint_id, !existing.favorite)
+                        .await?
+                } else {
+                    let existing = rt
+                        .device_repo
+                        .find_by_endpoint(&ep)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let updated = match existing {
+                        Some(existing) => {
                             let updated = rt
                                 .directory
                                 .set_favorite(existing.id, !existing.favorite)
@@ -347,23 +350,28 @@ impl DesktopUiBridge {
                                 .await;
                             updated
                         }
-                    }
-                    None => {
-                        let mut created =
-                            Device::new(preferred_name, ep.clone(), preferred_os, Utc::now())
+                        None => {
+                            let mut created =
+                                Device::new(preferred_name, ep.clone(), preferred_os, Utc::now())
+                                    .map_err(|e| e.to_string())?;
+                            created.favorite = true;
+                            created.lan_addresses = direct_addrs;
+                            rt.device_repo
+                                .save_device(&created)
+                                .await
                                 .map_err(|e| e.to_string())?;
-                        created.favorite = true;
-                        created.lan_addresses = direct_addrs;
-                        rt.device_repo
-                            .save_device(&created)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        let _ = rt
-                            .device_repo
-                            .set_device_provenance(created.id, LocalDeviceProvenance::ExplicitLocal)
-                            .await;
-                        created
-                    }
+                            let _ = rt
+                                .device_repo
+                                .set_device_provenance(
+                                    created.id,
+                                    LocalDeviceProvenance::ExplicitLocal,
+                                )
+                                .await;
+                            created
+                        }
+                    };
+                    rt.bump_devices_data_version();
+                    updated
                 };
                 let _ = rt.refresh_devices_cache_from_source().await;
                 Ok(Some(saved_dev))

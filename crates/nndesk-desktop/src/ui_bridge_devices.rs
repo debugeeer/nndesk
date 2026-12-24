@@ -352,6 +352,7 @@ impl DesktopUiBridge {
                         .device_repo
                         .set_device_provenance(device_id, LocalDeviceProvenance::ExplicitLocal)
                         .await;
+                    rt.bump_devices_data_version();
                     updated
                 };
                 rt.refresh_devices_cache_from_source().await?;
@@ -386,6 +387,7 @@ impl DesktopUiBridge {
                         .device_repo
                         .set_device_provenance(device_id, LocalDeviceProvenance::ExplicitLocal)
                         .await;
+                    rt.bump_devices_data_version();
                     updated
                 };
                 rt.refresh_devices_cache_from_source().await?;
@@ -426,6 +428,7 @@ impl DesktopUiBridge {
                         .delete_device(device_id)
                         .await
                         .map_err(|e| e.to_string())?;
+                    rt.bump_devices_data_version();
                 }
                 rt.refresh_devices_cache_from_source().await?;
                 Ok(())
@@ -462,6 +465,7 @@ impl DesktopUiBridge {
                         .device_repo
                         .set_device_provenance(device_id, LocalDeviceProvenance::ExplicitLocal)
                         .await;
+                    rt.bump_devices_data_version();
                     updated
                 };
                 rt.refresh_devices_cache_from_source().await?;
@@ -476,9 +480,10 @@ impl DesktopUiBridge {
             return Err("重新绑定本机需在后台执行器中运行，请稍后重试".to_owned());
         }
         let rt = Arc::clone(&self.runtime);
+        // 必须严格大于系统服务 IPC 的 15s 重绑定预算，避免桌面端先于服务端真实确认超时。
         await_off_gui(
             &self.runtime.runtime_handle,
-            Duration::from_secs(10),
+            Duration::from_secs(20),
             async move { rt.account_sync.rebind_local_host().await },
         )
     }
@@ -521,6 +526,7 @@ impl DesktopUiBridge {
                     .upsert_quick_launch_preset(device_id, preset)
                     .await
                     .map_err(|e| e.to_string())?;
+                rt.bump_devices_data_version();
                 rt.refresh_devices_cache_from_source().await?;
                 Ok(updated)
             },

@@ -48,6 +48,8 @@ struct SyncMockState {
     fail_register: bool,
     canonical_patch_name: Option<String>,
     devices_override: Option<Vec<Value>>,
+    list_gate: Option<(tokio::sync::oneshot::Sender<()>, Arc<tokio::sync::Notify>)>,
+    login_gate: Option<(tokio::sync::oneshot::Sender<()>, Arc<tokio::sync::Notify>)>,
 }
 
 async fn spawn_sync_mock() -> (
@@ -116,6 +118,27 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<Mutex<SyncMockState>>) {
     let body: Value =
         serde_json::from_slice(&buf[body_start..(body_start + content_len).min(buf.len())])
             .unwrap_or(Value::Null);
+    if method == "GET" && path.starts_with("/api/v1/devices") {
+        let gate = state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .list_gate
+            .take();
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            release.notified().await;
+        }
+    } else if method == "POST" && path == "/api/v1/auth/login" {
+        let gate = state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .login_gate
+            .take();
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            release.notified().await;
+        }
+    }
     let (status, resp) = route(&method, &path, bearer.as_deref(), &body, &state);
     let payload = serde_json::to_vec(&resp).unwrap_or_default();
     let header = format!(
@@ -1163,8 +1186,14 @@ fn stale_generation_device_cache_write_is_rejected_after_logout_and_login() {
     let gen_out = desktop.account_sync.current_session_generation();
     assert!(scope_out.is_none());
     assert!(gen_out > gen_a);
+    let current_version = desktop.devices_data_version();
     assert!(
-        !desktop.set_cached_devices_if_matches(Some(scope_a.clone()), gen_a, vec![marker.clone()]),
+        !desktop.set_cached_devices_if_matches(
+            Some(scope_a.clone()),
+            gen_a,
+            current_version,
+            vec![marker.clone()],
+        ),
         "登出后旧账号代次缓存写入必须被拒绝"
     );
     assert!(desktop.cached_devices().is_empty());
@@ -1178,10 +1207,26 @@ fn stale_generation_device_cache_write_is_rejected_after_logout_and_login() {
         .expect("scope B");
     let gen_b = desktop.account_sync.current_session_generation();
     assert!(gen_b > gen_out);
-    assert!(!desktop.set_cached_devices_if_matches(Some(scope_a), gen_a, vec![marker.clone()]));
-    assert!(!desktop.set_cached_devices_if_matches(None, gen_out, vec![marker.clone()]));
+    let current_version = desktop.devices_data_version();
+    assert!(!desktop.set_cached_devices_if_matches(
+        Some(scope_a),
+        gen_a,
+        current_version,
+        vec![marker.clone()],
+    ));
+    assert!(!desktop.set_cached_devices_if_matches(
+        None,
+        gen_out,
+        current_version,
+        vec![marker.clone()],
+    ));
     assert!(desktop.cached_devices().iter().all(|d| d.id != marker.id));
-    assert!(desktop.set_cached_devices_if_matches(Some(scope_b), gen_b, vec![marker.clone()]));
+    assert!(desktop.set_cached_devices_if_matches(
+        Some(scope_b),
+        gen_b,
+        current_version,
+        vec![marker.clone()],
+    ));
     assert!(desktop.cached_devices().iter().any(|d| d.id == marker.id));
 
     rt_handle
@@ -1311,6 +1356,756 @@ fn device_actions_use_account_projection_when_signed_in() {
         "账号 WoL 变更不得把本地设备行旧配置覆盖或删除"
     );
 
+    rt_handle
+        .block_on(desktop.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(3))))
+        .expect("shutdown");
+    task.abort();
+}
+
+#[test]
+fn recent_quick_assist_favorite_toggle_uses_account_scope_value() {
+    let rt_handle = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (url, server, task) = rt_handle.block_on(spawn_sync_mock());
+    let remote_ep = EndpointIdentity::parse("b".repeat(64)).expect("remote ep");
+    insert_host(&server, &remote_ep, "Remote-Account-Host");
+    let dir = TempDir::new().expect("dir");
+    let layout = DataDirLayout::from_root(dir.path()).expect("layout");
+    let desktop = rt_handle
+        .block_on(DesktopRuntime::start(
+            rt_handle.handle().clone(),
+            layout,
+            true,
+        ))
+        .expect("desktop");
+    let bridge = desktop.ui_bridge();
+
+    let local_row = Device::new(
+        "Local-View",
+        remote_ep.clone(),
+        DeviceOs::Windows,
+        Utc::now(),
+    )
+    .expect("local row");
+    assert!(!local_row.favorite);
+    let local_row_id = local_row.id;
+    rt_handle
+        .block_on(desktop.device_repo.save_device(&local_row))
+        .expect("save local row");
+
+    bridge
+        .register_account(&url, "alice", "pass-123", None)
+        .expect("register");
+    let scope = desktop.account_sync.active_account_scope().expect("scope");
+    let account_view = rt_handle
+        .block_on(desktop.device_repo.get_account_device(&scope, local_row_id))
+        .expect("query account device")
+        .expect("account row exists");
+    assert!(account_view.favorite, "服务端账号行初始应为已收藏");
+
+    // 本地行 favorite=false、账号行 favorite=true：切换必须发送 false，绝不能读全局本地行。
+    let toggled = bridge
+        .toggle_recent_target_favorite(remote_ep.as_str())
+        .expect("toggle recent favorite")
+        .expect("device returned");
+    assert!(!toggled.favorite);
+    {
+        let guard = server.lock().unwrap_or_else(|p| p.into_inner());
+        let (ep, body) = guard.patch_requests.last().expect("favorite patch");
+        assert_eq!(ep, remote_ep.as_str());
+        assert_eq!(body, &json!({ "favorite": false }));
+    }
+    let local_row_after = rt_handle
+        .block_on(desktop.device_repo.get_device(local_row_id))
+        .expect("query local row")
+        .expect("local row retained");
+    assert!(
+        !local_row_after.favorite,
+        "本地行收藏状态不应被账号切换污染"
+    );
+
+    // 账号已登录时，不在当前账号范围内的端点必须明确报错而不是回退修改全局本地行。
+    let outside_ep = EndpointIdentity::parse("9".repeat(64)).expect("outside ep");
+    let outside_row = Device::new(
+        "Outside-Local",
+        outside_ep.clone(),
+        DeviceOs::Windows,
+        Utc::now(),
+    )
+    .expect("outside row");
+    let outside_id = outside_row.id;
+    rt_handle
+        .block_on(desktop.device_repo.save_device(&outside_row))
+        .expect("save outside local row");
+    let err = bridge
+        .toggle_recent_target_favorite(outside_ep.as_str())
+        .expect_err("outside account scope must fail");
+    assert!(err.contains("不在当前账号"), "err={err}");
+    let outside_after = rt_handle
+        .block_on(desktop.device_repo.get_device(outside_id))
+        .expect("query outside row")
+        .expect("outside row retained");
+    assert!(!outside_after.favorite);
+
+    rt_handle
+        .block_on(desktop.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(3))))
+        .expect("shutdown");
+    task.abort();
+}
+
+#[test]
+fn stale_same_account_refresh_rejected_after_devices_data_version_advances() {
+    let rt_handle = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (url, server, task) = rt_handle.block_on(spawn_sync_mock());
+    let remote_ep = EndpointIdentity::parse("b".repeat(64)).expect("remote ep");
+    insert_host(&server, &remote_ep, "Remote-Versioned");
+    let dir = TempDir::new().expect("dir");
+    let layout = DataDirLayout::from_root(dir.path()).expect("layout");
+    let desktop = rt_handle
+        .block_on(DesktopRuntime::start(
+            rt_handle.handle().clone(),
+            layout,
+            true,
+        ))
+        .expect("desktop");
+    let bridge = desktop.ui_bridge();
+    bridge
+        .register_account(&url, "alice", "pass-123", None)
+        .expect("register");
+    let remote = bridge
+        .devices()
+        .into_iter()
+        .find(|d| d.endpoint_id == remote_ep)
+        .expect("remote visible");
+    let scope = desktop.account_sync.active_account_scope().expect("scope");
+    let generation = desktop.account_sync.current_session_generation();
+    let read_version = desktop.devices_data_version();
+
+    let toggled = bridge.toggle_favorite(remote.id).expect("toggle favorite");
+    assert!(!toggled.favorite);
+    let after_version = desktop.devices_data_version();
+    assert!(
+        after_version > read_version,
+        "确认收藏变更必须推进 devices_data_version：before={read_version}, after={after_version}"
+    );
+
+    let stale_ep = EndpointIdentity::parse("f".repeat(64)).expect("stale ep");
+    let stale_device = Device::new(
+        "Stale-Refresh-Snapshot",
+        stale_ep,
+        DeviceOs::Windows,
+        Utc::now(),
+    )
+    .expect("stale device");
+    assert!(
+        !desktop.set_cached_devices_if_matches(
+            Some(scope.clone()),
+            generation,
+            read_version,
+            vec![stale_device.clone()],
+        ),
+        "同一账号下旧数据修订号的后台刷新必须被拒绝"
+    );
+    assert!(
+        desktop
+            .cached_devices()
+            .iter()
+            .all(|d| d.id != stale_device.id)
+    );
+    assert!(
+        desktop
+            .cached_devices()
+            .iter()
+            .find(|d| d.id == remote.id)
+            .is_some_and(|d| !d.favorite)
+    );
+
+    // 无条件提交同样推进修订号，使此前捕获的刷新版本立即过期。
+    let before_direct = desktop.devices_data_version();
+    desktop.set_cached_devices(desktop.cached_devices());
+    assert!(desktop.devices_data_version() > before_direct);
+    assert!(!desktop.set_cached_devices_if_matches(
+        Some(scope),
+        generation,
+        after_version,
+        vec![stale_device],
+    ));
+
+    rt_handle
+        .block_on(desktop.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(3))))
+        .expect("shutdown");
+    task.abort();
+}
+
+#[test]
+fn queued_local_rename_after_logout_returns_error_without_touching_local_settings() {
+    let rt_handle = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (url, server, task) = rt_handle.block_on(spawn_sync_mock());
+    let dir = TempDir::new().expect("dir");
+    let layout = DataDirLayout::from_root(dir.path()).expect("layout");
+    let desktop = rt_handle
+        .block_on(DesktopRuntime::start(
+            rt_handle.handle().clone(),
+            layout,
+            true,
+        ))
+        .expect("desktop");
+    let bridge = desktop.ui_bridge();
+    bridge
+        .register_account(&url, "alice", "pass-123", None)
+        .expect("register");
+    let before = bridge.settings();
+    let disk_before = rt_handle
+        .block_on(desktop.settings_store.load())
+        .expect("load initial disk settings");
+    let patches_before = server
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .patch_requests
+        .len();
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let release = Arc::new(tokio::sync::Notify::new());
+    server.lock().unwrap_or_else(|p| p.into_inner()).list_gate =
+        Some((entered_tx, Arc::clone(&release)));
+
+    let bridge_sync = Arc::clone(&bridge);
+    let sync_handle = std::thread::spawn(move || bridge_sync.sync_account_devices());
+    rt_handle.block_on(async {
+        tokio::time::timeout(Duration::from_secs(4), entered_rx)
+            .await
+            .expect("等待在途同步到达设备列表请求超时")
+            .expect("list gate signal");
+    });
+
+    let bridge_rename = Arc::clone(&bridge);
+    let rename_handle =
+        std::thread::spawn(move || bridge_rename.rename_local_device("Queued-Rename".to_string()));
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        !rename_handle.is_finished(),
+        "改名应排队等待在途同步释放 sync_lock"
+    );
+
+    bridge.logout_account().expect("logout while rename queued");
+    release.notify_one();
+    let _ = sync_handle.join().expect("sync thread join");
+    let rename_res = rename_handle.join().expect("rename thread join");
+    let err = rename_res.expect_err("logout 后排队改名必须失败");
+    assert!(err.contains("账号会话已切换"), "err={err}");
+
+    let after = bridge.settings();
+    assert_eq!(after.device_name, before.device_name);
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(desktop.cached_settings().device_name, before.device_name);
+    assert_eq!(desktop.host_orchestrator.host_name(), before.device_name);
+    let disk = rt_handle
+        .block_on(desktop.settings_store.load())
+        .expect("load disk settings");
+    assert_eq!(disk.device_name, disk_before.device_name);
+    assert_eq!(disk.revision, disk_before.revision);
+    assert_eq!(
+        server
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .patch_requests
+            .len(),
+        patches_before,
+        "登出后旧改名不得再向服务端发送 PATCH"
+    );
+
+    rt_handle
+        .block_on(desktop.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(3))))
+        .expect("shutdown");
+    task.abort();
+}
+
+#[test]
+fn queued_local_rename_after_account_switch_returns_error_without_touching_new_account() {
+    let rt_handle = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (url_a, server_a, task_a) = rt_handle.block_on(spawn_sync_mock());
+    let (url_b, server_b, task_b) = rt_handle.block_on(spawn_sync_mock());
+    let dir = TempDir::new().expect("dir");
+    let layout = DataDirLayout::from_root(dir.path()).expect("layout");
+    let desktop = rt_handle
+        .block_on(DesktopRuntime::start(
+            rt_handle.handle().clone(),
+            layout,
+            true,
+        ))
+        .expect("desktop");
+    let bridge = desktop.ui_bridge();
+    bridge
+        .register_account(&url_a, "alice", "pass-123", None)
+        .expect("register A");
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let release = Arc::new(tokio::sync::Notify::new());
+    server_a.lock().unwrap_or_else(|p| p.into_inner()).list_gate =
+        Some((entered_tx, Arc::clone(&release)));
+
+    let bridge_sync = Arc::clone(&bridge);
+    let sync_handle = std::thread::spawn(move || bridge_sync.sync_account_devices());
+    rt_handle.block_on(async {
+        tokio::time::timeout(Duration::from_secs(4), entered_rx)
+            .await
+            .expect("等待账号 A 在途同步到达列表请求超时")
+            .expect("list gate signal");
+    });
+
+    let bridge_rename = Arc::clone(&bridge);
+    let rename_handle =
+        std::thread::spawn(move || bridge_rename.rename_local_device("Queued-Rename".to_string()));
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(!rename_handle.is_finished(), "改名应排队等待在途同步");
+
+    let bridge_login = Arc::clone(&bridge);
+    let url_b_for_thread = url_b.clone();
+    let login_handle =
+        std::thread::spawn(move || bridge_login.login_account(&url_b_for_thread, "bob", "pass-b"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        if desktop
+            .account_sync
+            .active_account_scope()
+            .is_some_and(|scope| scope.user_id == "u-bob")
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "等待新账号 B 会话提交超时"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    release.notify_one();
+    let _ = sync_handle.join().expect("sync thread join");
+    let login_res = login_handle
+        .join()
+        .expect("login thread join")
+        .expect("newer login B should succeed");
+    assert!(login_res.signed_in);
+    let rename_res = rename_handle.join().expect("rename thread join");
+    let err = rename_res.expect_err("账号切换后旧排队改名必须失败");
+    assert!(err.contains("账号会话已切换"), "err={err}");
+
+    assert!(
+        server_a
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .patch_requests
+            .is_empty(),
+        "旧账号不得收到排队改名 PATCH"
+    );
+    assert!(
+        server_b
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .patch_requests
+            .is_empty(),
+        "新账号不得收到旧排队改名 PATCH"
+    );
+    let settings_b = bridge.settings();
+    assert_ne!(settings_b.device_name, "Queued-Rename");
+    let disk_b = rt_handle
+        .block_on(desktop.settings_store.load())
+        .expect("load B settings");
+    assert_ne!(disk_b.device_name, "Queued-Rename");
+    assert_eq!(disk_b.revision, settings_b.revision);
+    assert_eq!(
+        desktop.cached_settings().device_name,
+        settings_b.device_name
+    );
+    assert_eq!(
+        desktop.host_orchestrator.host_name(),
+        settings_b.device_name
+    );
+
+    rt_handle
+        .block_on(desktop.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(3))))
+        .expect("shutdown");
+    task_a.abort();
+    task_b.abort();
+}
+
+#[test]
+fn slow_login_superseded_by_logout_is_discarded_before_any_writes() {
+    let rt_handle = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (url, server, task) = rt_handle.block_on(spawn_sync_mock());
+    server
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .users
+        .insert("alice".to_string(), "pass-123".to_string());
+    let dir = TempDir::new().expect("dir");
+    let layout = DataDirLayout::from_root(dir.path()).expect("layout");
+    let desktop = rt_handle
+        .block_on(DesktopRuntime::start(
+            rt_handle.handle().clone(),
+            layout,
+            true,
+        ))
+        .expect("desktop");
+    let bridge = desktop.ui_bridge();
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let release = Arc::new(tokio::sync::Notify::new());
+    server.lock().unwrap_or_else(|p| p.into_inner()).login_gate =
+        Some((entered_tx, Arc::clone(&release)));
+
+    let bridge_login = Arc::clone(&bridge);
+    let url_for_thread = url.clone();
+    let login_handle = std::thread::spawn(move || {
+        bridge_login.login_account(&url_for_thread, "alice", "pass-123")
+    });
+    rt_handle.block_on(async {
+        tokio::time::timeout(Duration::from_secs(4), entered_rx)
+            .await
+            .expect("等待慢登录请求到达超时")
+            .expect("login gate signal");
+    });
+
+    bridge.logout_account().expect("logout while login pending");
+    release.notify_one();
+    let login_res = login_handle.join().expect("login thread join");
+    let err = login_res.expect_err("被登出替代的慢登录必须失败");
+    assert!(err.contains("账号会话已被替代"), "err={err}");
+
+    assert!(!desktop.account_sync.snapshot().signed_in);
+    assert!(
+        rt_handle
+            .block_on(desktop.vault.load_secret("nndesk/account/session/v1"))
+            .expect("load vault")
+            .is_none(),
+        "被替代的登录不得写入 Vault"
+    );
+    assert!(
+        server
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .register_requests
+            .is_empty(),
+        "被替代的登录不得发送设备注册请求"
+    );
+    let scope_alice = nndesk_domain::AccountScope::new(&url, "u-alice");
+    assert!(
+        rt_handle
+            .block_on(desktop.device_repo.list_account_devices(&scope_alice))
+            .expect("list alice account devices")
+            .is_empty(),
+        "被替代的登录不得写入账号设备关联"
+    );
+    assert!(desktop.cached_devices().is_empty());
+
+    rt_handle
+        .block_on(desktop.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(3))))
+        .expect("shutdown");
+    task.abort();
+}
+
+#[test]
+fn slow_login_superseded_by_newer_login_is_discarded_before_any_writes() {
+    let rt_handle = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (url, server, task) = rt_handle.block_on(spawn_sync_mock());
+    {
+        let mut guard = server.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .users
+            .insert("alice".to_string(), "pass-123".to_string());
+        guard
+            .users
+            .insert("bob".to_string(), "pass-456".to_string());
+    }
+    let dir = TempDir::new().expect("dir");
+    let layout = DataDirLayout::from_root(dir.path()).expect("layout");
+    let desktop = rt_handle
+        .block_on(DesktopRuntime::start(
+            rt_handle.handle().clone(),
+            layout,
+            true,
+        ))
+        .expect("desktop");
+    let bridge = desktop.ui_bridge();
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let release = Arc::new(tokio::sync::Notify::new());
+    server.lock().unwrap_or_else(|p| p.into_inner()).login_gate =
+        Some((entered_tx, Arc::clone(&release)));
+
+    let bridge_login = Arc::clone(&bridge);
+    let url_for_thread = url.clone();
+    let slow_login = std::thread::spawn(move || {
+        bridge_login.login_account(&url_for_thread, "alice", "pass-123")
+    });
+    rt_handle.block_on(async {
+        tokio::time::timeout(Duration::from_secs(4), entered_rx)
+            .await
+            .expect("等待慢登录请求到达超时")
+            .expect("login gate signal");
+    });
+
+    let newer = bridge
+        .login_account(&url, "bob", "pass-456")
+        .expect("newer login B should succeed");
+    assert!(newer.signed_in);
+    let regs_after_b = server
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .register_requests
+        .len();
+    assert_eq!(regs_after_b, 1, "只有新登录 B 应执行设备注册");
+
+    release.notify_one();
+    let slow_res = slow_login.join().expect("slow login thread join");
+    let err = slow_res.expect_err("被新登录替代的慢登录必须失败");
+    assert!(err.contains("账号会话已被替代"), "err={err}");
+    assert_eq!(
+        server
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .register_requests
+            .len(),
+        regs_after_b,
+        "被替代的慢登录不得再触发设备注册"
+    );
+
+    assert!(desktop.account_sync.snapshot().signed_in);
+    assert_eq!(
+        desktop
+            .account_sync
+            .active_account_scope()
+            .expect("active scope")
+            .user_id,
+        "u-bob"
+    );
+    let raw = rt_handle
+        .block_on(desktop.vault.load_secret("nndesk/account/session/v1"))
+        .expect("load vault")
+        .expect("vault session present");
+    let stored: Value = serde_json::from_slice(&raw).expect("parse stored session");
+    assert_eq!(stored["username"], json!("bob"));
+    let scope_alice = nndesk_domain::AccountScope::new(&url, "u-alice");
+    assert!(
+        rt_handle
+            .block_on(desktop.device_repo.list_account_devices(&scope_alice))
+            .expect("list alice account devices")
+            .is_empty(),
+        "被替代的慢登录不得写入 alice 的账号设备关联"
+    );
+
+    rt_handle
+        .block_on(desktop.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(3))))
+        .expect("shutdown");
+    task.abort();
+}
+
+#[cfg(windows)]
+fn test_service_snapshot(
+    host_ep: &EndpointIdentity,
+    binding: Option<nndesk_infrastructure::HostCloudBindingStateDto>,
+) -> HostServiceSnapshot {
+    HostServiceSnapshot {
+        config_revision: None,
+        endpoint_id: host_ep.clone(),
+        direct_addrs: Vec::new(),
+        relay_url: None,
+        relay_connected: false,
+        observed_public_addrs: 0,
+        relay_last_error: None,
+        host_name: "Service-Host".to_string(),
+        current_pin: "123456".to_string(),
+        allow_incoming: true,
+        allow_file_transfer: true,
+        identity_adopted: true,
+        incoming_controllers: Vec::new(),
+        hardware_codec: None,
+        assist_auth_mode: None,
+        allow_same_account: None,
+        unattended_password_configured: None,
+        local_host_binding_state: binding,
+    }
+}
+
+#[cfg(windows)]
+fn spawn_service_pipe_responder<F>(
+    pipe_name: String,
+    handler: F,
+) -> (
+    tokio_util::sync::CancellationToken,
+    tokio::task::JoinHandle<()>,
+)
+where
+    F: Fn(
+            nndesk_infrastructure::HostServiceRequest,
+        ) -> Option<nndesk_infrastructure::HostServiceResponse>
+        + Send
+        + Sync
+        + 'static,
+{
+    use nndesk_infrastructure::{
+        HostServiceRequest, create_host_control_pipe_server, read_host_ipc_frame,
+        verify_host_control_pipe_client, write_host_ipc_frame,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    let cancel = CancellationToken::new();
+    let cancel_loop = cancel.clone();
+    let handler = Arc::new(handler);
+    let first_server =
+        create_host_control_pipe_server(&pipe_name, true).expect("create test pipe server");
+    let join = tokio::spawn(async move {
+        let mut pending_server = Some(first_server);
+        loop {
+            if cancel_loop.is_cancelled() {
+                break;
+            }
+            let mut server = match pending_server.take() {
+                Some(server) => server,
+                None => match create_host_control_pipe_server(&pipe_name, false) {
+                    Ok(server) => server,
+                    Err(_) => {
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                },
+            };
+            tokio::select! {
+                _ = cancel_loop.cancelled() => break,
+                result = server.connect() => {
+                    if result.is_err() {
+                        continue;
+                    }
+                }
+            }
+            if verify_host_control_pipe_client(&server, true).is_err() {
+                continue;
+            }
+            let Ok(Some(request)) = read_host_ipc_frame::<_, HostServiceRequest>(&mut server).await
+            else {
+                continue;
+            };
+            let handler = Arc::clone(&handler);
+            if let Some(response) = handler(request) {
+                let _ = write_host_ipc_frame(&mut server, &response).await;
+            }
+        }
+    });
+    (cancel, join)
+}
+
+#[cfg(windows)]
+#[test]
+fn delegated_rebind_requires_service_confirmed_bound_snapshot() {
+    use nndesk_infrastructure::{
+        HostCloudBindingStateDto, HostServiceRequest, HostServiceResponse,
+    };
+
+    let rt_handle = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (url, server, task) = rt_handle.block_on(spawn_sync_mock());
+    let host_ep = EndpointIdentity::parse("c".repeat(64)).expect("host ep");
+    let pipe_name = format!(r"\\.\pipe\nndesk-test-delegated-rebind-{}", Uuid::new_v4());
+    let binding_state = Arc::new(Mutex::new(None::<HostCloudBindingStateDto>));
+    let binding_for_handler = Arc::clone(&binding_state);
+    let host_ep_for_handler = host_ep.clone();
+    let (cancel, pipe_join) = rt_handle.block_on(async {
+        spawn_service_pipe_responder(pipe_name.clone(), move |request| {
+            let binding = *binding_for_handler
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match request {
+                HostServiceRequest::RebindLocalHost { .. }
+                | HostServiceRequest::GetSnapshot
+                | HostServiceRequest::UpdateConfig(_) => Some(HostServiceResponse::Snapshot(
+                    Box::new(test_service_snapshot(&host_ep_for_handler, binding)),
+                )),
+                _ => Some(HostServiceResponse::Ok),
+            }
+        })
+    });
+    let (tx, _rx) = unbounded();
+    let client = ServiceHostClient::from_test_snapshot(
+        pipe_name.clone(),
+        rt_handle.handle().clone(),
+        test_service_snapshot(&host_ep, None),
+        tx,
+    );
+    let dir = TempDir::new().expect("dir");
+    let layout = DataDirLayout::from_root(dir.path()).expect("layout");
+    let desktop = rt_handle
+        .block_on(DesktopRuntime::start_with_service_host(
+            rt_handle.handle().clone(),
+            layout,
+            true,
+            Some(client),
+        ))
+        .expect("desktop delegated");
+    let bridge = desktop.ui_bridge();
+    bridge
+        .register_account(&url, "alice", "pass-123", None)
+        .expect("register delegated account");
+    let regs_before = server
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .register_requests
+        .len();
+
+    *binding_state.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    let err = bridge
+        .rebind_local_host()
+        .expect_err("None binding state must be rejected");
+    assert!(
+        err.contains("尚未确认") || err.contains("绑定"),
+        "err={err}"
+    );
+
+    *binding_state.lock().unwrap_or_else(|p| p.into_inner()) =
+        Some(HostCloudBindingStateDto::Unbound);
+    let err = bridge
+        .rebind_local_host()
+        .expect_err("Unbound binding state must be rejected");
+    assert!(
+        err.contains("尚未确认") || err.contains("绑定"),
+        "err={err}"
+    );
+    assert_eq!(
+        server
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .register_requests
+            .len(),
+        regs_before,
+        "未确认 Bound 前不得继续桌面注册同步"
+    );
+
+    *binding_state.lock().unwrap_or_else(|p| p.into_inner()) =
+        Some(HostCloudBindingStateDto::Bound);
+    bridge
+        .rebind_local_host()
+        .expect("Bound snapshot must be accepted");
+
+    cancel.cancel();
+    let _ =
+        rt_handle.block_on(async { tokio::time::timeout(Duration::from_secs(2), pipe_join).await });
     rt_handle
         .block_on(desktop.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(3))))
         .expect("shutdown");

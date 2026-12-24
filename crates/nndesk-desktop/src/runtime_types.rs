@@ -829,6 +829,7 @@ impl DesktopRuntime {
                     dev.os = os;
                 }
                 if rt.device_repo.save_device_details(&dev).await.is_ok() {
+                    rt.bump_devices_data_version();
                     let _ = rt.refresh_devices_cache_from_source().await;
                     let _ = rt
                         .window_cmd_tx
@@ -838,32 +839,53 @@ impl DesktopRuntime {
         });
     }
 
-    /// 从账号范围或本地来源重读可操作设备并以发起查询时的账号代次门禁刷新缓存。
+    /// 返回当前设备数据修订号，供测试与诊断核验权威变更后的缓存门禁。
+    pub fn devices_data_version(&self) -> u64 {
+        self.devices_data_version.load(Ordering::SeqCst)
+    }
+
+    /// 标记权威设备数据已在 SQLite 侧发生变更，使此前开始的后台刷新在提交时被拒绝。
+    pub(crate) fn bump_devices_data_version(&self) {
+        self.devices_data_version.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// 从账号范围或本地来源重读可操作设备，并在提交前同时核对账号范围、代次与数据修订号。
     pub(crate) async fn refresh_devices_cache_from_source(&self) -> Result<Vec<Device>, String> {
         let (expected_scope, expected_gen) = self.account_sync.current_scope_and_generation();
+        let read_version = self.devices_data_version.load(Ordering::SeqCst);
         let fresh = self.account_sync.load_actionable_devices().await?;
         let filtered = self.filter_out_self_devices(fresh);
-        if self.set_cached_devices_if_matches(expected_scope, expected_gen, filtered.clone()) {
+        if self.set_cached_devices_if_matches(
+            expected_scope,
+            expected_gen,
+            read_version,
+            filtered.clone(),
+        ) {
             let _ = self
                 .window_cmd_tx
                 .send(WindowCommand::RefreshConsoleSnapshots);
             Ok(filtered)
         } else {
-            // 查询期间账号已切换或登出：丢弃旧账号结果，返回当前新会话缓存。
+            // 查询期间账号已切换、登出或权威设备数据已变更：丢弃过期结果，返回当前缓存。
             Ok(self.cached_devices())
         }
     }
 
-    /// 仅在当前活跃账号范围与会话代次仍等于期望值时原子替换设备缓存，返回是否提交成功。
+    /// 仅在账号范围、会话代次与设备数据修订号仍等于期望值时原子替换设备缓存；
+    /// 只用于后台读取结果提交，不推进数据修订号，避免并发刷新互相误判。
     pub fn set_cached_devices_if_matches(
         &self,
         expected_scope: Option<AccountScope>,
         expected_gen: u64,
+        expected_data_version: u64,
         devices: Vec<Device>,
     ) -> bool {
         let filtered = self.filter_out_self_devices(devices);
         let (current_scope, current_gen) = self.account_sync.current_scope_and_generation();
-        if current_scope != expected_scope || current_gen != expected_gen {
+        if current_scope != expected_scope
+            || current_gen != expected_gen
+            || self.devices_data_version.load(Ordering::SeqCst) != expected_data_version
+        {
             return false;
         }
         let mut cache = self
@@ -871,7 +893,10 @@ impl DesktopRuntime {
             .write()
             .unwrap_or_else(|p| p.into_inner());
         let (current_scope, current_gen) = self.account_sync.current_scope_and_generation();
-        if current_scope != expected_scope || current_gen != expected_gen {
+        if current_scope != expected_scope
+            || current_gen != expected_gen
+            || self.devices_data_version.load(Ordering::SeqCst) != expected_data_version
+        {
             return false;
         }
         *cache = AccountDeviceCacheSnapshot {
@@ -887,18 +912,53 @@ impl DesktopRuntime {
         true
     }
 
-    /// 用最新合并设备列表原子刷新内存缓存（自动剔除本机自身节点）并写入当前会话戳记。
+    /// 提交已确认的权威设备变更（改名、收藏、WoL、删除、对账）：
+    /// 在缓存写锁内核对账号范围与代次、写入新设备列表并推进数据修订号，
+    /// 使此前发起但尚未完成的后台刷新在提交时被拒绝。
+    pub(crate) fn set_cached_devices_for_current_session(
+        &self,
+        expected_scope: Option<AccountScope>,
+        expected_gen: u64,
+        devices: Vec<Device>,
+    ) -> bool {
+        let filtered = self.filter_out_self_devices(devices);
+        let mut cache = self
+            .cached_devices
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let (current_scope, current_gen) = self.account_sync.current_scope_and_generation();
+        if current_scope != expected_scope || current_gen != expected_gen {
+            return false;
+        }
+        *cache = AccountDeviceCacheSnapshot {
+            scope: expected_scope,
+            generation: expected_gen,
+            devices: filtered,
+        };
+        self.devices_data_version.fetch_add(1, Ordering::SeqCst);
+        drop(cache);
+        *self
+            .devices_refreshed_at
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Instant::now();
+        true
+    }
+
+    /// 用最新合并设备列表原子刷新内存缓存（自动剔除本机自身节点）、写入当前会话戳记并推进数据修订号。
     pub fn set_cached_devices(&self, devices: Vec<Device>) {
         let filtered = self.filter_out_self_devices(devices);
         let (scope, generation) = self.account_sync.current_scope_and_generation();
-        *self
+        let mut cache = self
             .cached_devices
             .write()
-            .unwrap_or_else(|p| p.into_inner()) = AccountDeviceCacheSnapshot {
+            .unwrap_or_else(|p| p.into_inner());
+        *cache = AccountDeviceCacheSnapshot {
             scope,
             generation,
             devices: filtered,
         };
+        self.devices_data_version.fetch_add(1, Ordering::SeqCst);
+        drop(cache);
         *self
             .devices_refreshed_at
             .lock()
@@ -937,13 +997,19 @@ impl DesktopRuntime {
         self.runtime_handle.spawn(async move {
             let _guard = rt.app_edit_lock.lock().await;
             let (expected_scope, expected_gen) = rt.account_sync.current_scope_and_generation();
+            let read_version = rt.devices_data_version.load(Ordering::SeqCst);
             if let Ok(raw_fresh) = rt.account_sync.load_actionable_devices().await {
                 let fresh = rt.filter_out_self_devices(raw_fresh);
                 let changed = {
                     let prev = rt.cached_devices.read().unwrap_or_else(|p| p.into_inner());
                     prev.devices != fresh
                 };
-                if rt.set_cached_devices_if_matches(expected_scope, expected_gen, fresh) && changed
+                if rt.set_cached_devices_if_matches(
+                    expected_scope,
+                    expected_gen,
+                    read_version,
+                    fresh,
+                ) && changed
                 {
                     let _ = rt
                         .window_cmd_tx

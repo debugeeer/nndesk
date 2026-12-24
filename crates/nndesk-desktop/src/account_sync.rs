@@ -159,7 +159,8 @@ pub struct AccountSyncManager {
     /// 单调递增的登录会话代次；仅在 `session_op_lock` 保护下切换会话或清理时推进，
     /// 防止旧登录/心跳/预检任务收到的延迟 `401 unauthorized` 误清空更新的登录态。
     pub(crate) session_generation: AtomicU64,
-    /// 串行化账号会话 Vault 读写、状态切换与本地清理，与 `sync_lock` 保持零交叉加锁。
+    /// 串行化账号会话 Vault 读写、状态切换与本地清理；
+    /// 统一锁序为 `sync_lock -> session_op_lock -> settings_save_lock`，禁止反向获取。
     pub(crate) session_op_lock: AsyncMutex<()>,
 }
 

@@ -123,7 +123,8 @@ impl AccountSyncManager {
                 .list_account_devices(scope)
                 .await
                 .unwrap_or_else(|_| vec![fallback]);
-            if rt.set_cached_devices_if_matches(Some(scope.clone()), expected_gen, devices) {
+            if rt.set_cached_devices_for_current_session(Some(scope.clone()), expected_gen, devices)
+            {
                 let _ = rt
                     .window_cmd_tx
                     .send(WindowCommand::RefreshConsoleSnapshots);
@@ -260,7 +261,8 @@ impl AccountSyncManager {
                 .list_account_devices(&scope)
                 .await
                 .unwrap_or_default();
-            if rt.set_cached_devices_if_matches(Some(scope.clone()), expected_gen, devices) {
+            if rt.set_cached_devices_for_current_session(Some(scope.clone()), expected_gen, devices)
+            {
                 let _ = rt
                     .window_cmd_tx
                     .send(WindowCommand::RefreshConsoleSnapshots);
@@ -280,13 +282,13 @@ impl AccountSyncManager {
                 .ok_or_else(|| "请先登录自建服务器账号后再重新绑定本机".to_owned())?
         };
         if let Some(svc) = &self.service_host {
-            let snapshot = svc
+            let fresh_snapshot = svc
                 .rebind_local_host(&sess.server_url, sess.user_id.as_deref())
                 .await?;
-            if snapshot.local_host_binding_state
-                == Some(nndesk_infrastructure::HostCloudBindingStateDto::Unbound)
+            if fresh_snapshot.local_host_binding_state
+                != Some(nndesk_infrastructure::HostCloudBindingStateDto::Bound)
             {
-                return Err("系统服务返回本机仍处于账号解绑状态".to_owned());
+                return Err("系统服务尚未确认本机已恢复账号绑定状态，请稍后重试".to_owned());
             }
             self.set_local_host_unbound(false);
             let _ = self.register_local_and_sync_with_rebind(false).await;

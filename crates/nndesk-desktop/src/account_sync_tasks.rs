@@ -8,7 +8,7 @@ use nndesk_application::ports::{
     storage::{DeviceRepository, SecretVault, SettingsStore},
     transport::{RelayPolicy, TransportEndpoint},
 };
-use nndesk_domain::EndpointIdentity;
+use nndesk_domain::{AccountScope, EndpointIdentity};
 use nndesk_infrastructure::cloud::is_device_unbound_error;
 use nndesk_transport::CustomRelayHint;
 use nndesk_ui::AccountSessionSnapshot;
@@ -18,7 +18,6 @@ use tracing::{debug, info, warn};
 use super::{
     ACCOUNT_SESSION_LOGOUT_MARKER_JSON, ACCOUNT_SESSION_VAULT_KEY, AccountSyncManager,
     DiscoveredRelayInfo, HEARTBEAT_INTERVAL, StoredAccountSession, relay::hint_from_health,
-    trust::PreparedCloudSync,
 };
 use crate::{
     server_client::{
@@ -168,11 +167,7 @@ impl AccountSyncManager {
                     }
                     if !delegated && let Ok(endpoint) = EndpointIdentity::parse(&view.endpoint_id) {
                         let _ = self
-                            .apply_server_pulled_host_name(
-                                &endpoint,
-                                &view.name,
-                                Some(expected_gen),
-                            )
+                            .apply_server_pulled_host_name(&endpoint, &view.name, expected_gen)
                             .await;
                     }
                 }
@@ -447,7 +442,7 @@ impl AccountSyncManager {
         }
         if let Some(rt) = runtime
             && let Ok(devices) = self.device_repo.list_local_devices().await
-            && rt.set_cached_devices_if_matches(None, cleared_gen, devices)
+            && rt.set_cached_devices_for_current_session(None, cleared_gen, devices)
         {
             let _ = rt
                 .window_cmd_tx
@@ -458,111 +453,24 @@ impl AccountSyncManager {
         policy_res
     }
 
-    /// 暂存阶段使用候选会话完成桌面节点注册、设备清单拉取与账号范围对账，
-    /// 全程不写入 Vault、不安装 `guard.session`，使失败时桌面端保持未登录。
-    async fn stage_auth_sync_with_candidate(
-        &self,
-        sess: &StoredAccountSession,
-        expected_gen: u64,
-        force_rebind: bool,
-    ) -> Result<(Option<String>, PreparedCloudSync), String> {
-        let delegated = self.service_host.is_some();
-        let local_id = self.endpoint.local_endpoint_id();
-        let local_addr = self.endpoint.local_peer_address().ok();
-        let direct_addrs = local_addr
-            .as_ref()
-            .map(|a| a.direct_addrs.clone())
-            .unwrap_or_default();
-        let relay_url = local_addr
-            .as_ref()
-            .and_then(|a| a.relay_url.clone())
-            .or_else(|| sess.relay_url.clone());
-        let raw_name = self
-            .device_name
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let effective_name = resolve_effective_device_name(&raw_name);
-        let host_endpoint_id = self
-            .service_host
-            .as_ref()
-            .map(|service| service.endpoint_id().as_str().to_owned());
-        let reg_req = RegisterDeviceRequest {
-            endpoint_id: local_id.as_str().to_owned(),
-            name: effective_name,
-            os: device_os_to_api(current_device_os()).to_owned(),
-            role: Some(if delegated {
-                "controller".to_owned()
-            } else {
-                "host".to_owned()
-            }),
-            favorite: None,
-            wol_mac: None,
-            wol_broadcast: None,
-            wol_port: None,
-            host_endpoint_id,
-            client_kind: Some("desktop".to_owned()),
-            rebind: if delegated { false } else { force_rebind },
-            relay_url,
-            direct_addrs,
-        };
-        let registered_host_name = match self
-            .api
-            .register_device(&sess.server_url, &sess.token, &reg_req)
-            .await
-        {
-            Ok(view) => {
-                if self.session_generation.load(Ordering::SeqCst) != expected_gen {
-                    return Err("登录期间账号会话已被替代，已放弃过期登录结果".to_owned());
-                }
-                if !delegated && !nndesk_application::is_placeholder_device_name(&view.name) {
-                    Some(view.name)
-                } else {
-                    None
-                }
-            }
-            Err(err) if is_device_unbound_error(&err) => {
-                if force_rebind {
-                    return Err(format!("本机设备仍被服务端解绑，请重新登录后再试：{err}"));
-                }
-                None
-            }
-            Err(err) => return Err(err),
-        };
-        let cloud_resp = self
-            .api
-            .list_devices_full(&sess.server_url, &sess.token)
-            .await?;
-        let scope = sess
-            .user_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(|user_id| nndesk_domain::AccountScope::new(&sess.server_url, user_id));
-        let Some(prepared) = self
-            .prepare_cloud_sync(&cloud_resp, scope, expected_gen, false)
-            .await?
-        else {
-            return Err("登录期间账号会话已被替代，已放弃过期登录结果".to_owned());
-        };
-        Ok((registered_host_name, prepared))
-    }
-
-    /// 登录/注册成功后的公共落盘、中继发现与自动切换、设备同步与心跳启动流程。
-    /// 设计约束：新会话提交时原子推进代次并清空旧账号动态端点/信任，避免旧账号权限残留到新身份。
+    /// 登录/注册成功后的原子提交：先核验预认证代次并在 `session_op_lock` 内落盘 Vault/安装内存会话，
+    /// 再执行初始注册与同步；同步失败时清理 Vault、内存与本次写入的账号设备关联，避免半登录残留。
     pub(super) async fn finish_auth_session(
         self: &Arc<Self>,
         server_url: String,
         username: String,
         user_id: String,
         token: String,
+        attempt_gen: u64,
     ) -> Result<AccountSessionSnapshot, String> {
-        // 先在 session_op_lock 保护下捕获预提交代次，后续网络阶段绝不安装会话或写入 Vault。
-        let attempt_gen = {
-            let _op_guard = self.session_op_lock.lock().await;
-            self.session_generation.load(Ordering::SeqCst)
-        };
+        let stale_error = || "登录期间账号会话已被替代，已放弃过期登录结果".to_string();
+        if self.session_generation.load(Ordering::SeqCst) != attempt_gen {
+            return Err(stale_error());
+        }
         let health_opt = self.api.health(&server_url).await.ok().map(|(h, _)| h);
+        if self.session_generation.load(Ordering::SeqCst) != attempt_gen {
+            return Err(stale_error());
+        }
         let relay_url = health_opt.as_ref().and_then(|h| h.relay_url.clone());
         let relay_quic_port = health_opt.as_ref().and_then(|h| h.relay_quic_port);
         let relay_quic_cert_pem = health_opt
@@ -582,6 +490,12 @@ impl AccountSyncManager {
             relay_quic_cert_pem,
             nat_discovery: health_opt.as_ref().and_then(|h| h.nat_discovery.clone()),
         };
+        let scope = stored
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|user_id| AccountScope::new(&stored.server_url, user_id));
         let discovered = health_opt
             .as_ref()
             .map(|health| DiscoveredRelayInfo {
@@ -592,21 +506,14 @@ impl AccountSyncManager {
                 nat_discovery: health.nat_discovery.clone(),
             })
             .unwrap_or_default();
-
-        // 初始注册/重绑定、设备列表拉取与账号范围对账全部在暂存态完成；任一失败都不留下登录态。
-        let (registered_host_name, prepared) = self
-            .stage_auth_sync_with_candidate(&stored, attempt_gen, true)
-            .await?;
-        let reconciled_devices = prepared.reconciled_devices.clone();
-        let prepared_scope = prepared.scope.clone();
-        let pulled_host_name = prepared.pulled_host_name.clone().or(registered_host_name);
         let encoded =
             serde_json::to_vec(&stored).map_err(|err| format!("编码账号会话失败：{err}"))?;
 
-        let installed_gen = {
+        // 候选阶段只做网络认证与健康探测；Vault 与内存会话必须在同一把会话锁内原子提交。
+        let (installed_gen, policy_error) = {
             let _op_guard = self.session_op_lock.lock().await;
             if self.session_generation.load(Ordering::SeqCst) != attempt_gen {
-                return Err("登录期间账号会话已被替代，已放弃过期登录结果".to_owned());
+                return Err(stale_error());
             }
             self.vault
                 .store_secret(ACCOUNT_SESSION_VAULT_KEY, &encoded)
@@ -616,39 +523,44 @@ impl AccountSyncManager {
                 let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 guard.session = Some(stored);
                 guard.discovered_relay = discovered;
-                guard.last_synced_at = Some(chrono::Local::now().format("%H:%M:%S").to_string());
-                guard.last_synced_instant = Some(std::time::Instant::now());
-                guard.last_sync_count = prepared.remote_count;
-                guard.peer_hints = prepared.peer_hints;
-                guard.synced_endpoints = prepared.synced_endpoints;
-                guard.controller_endpoints = prepared.controller_endpoints;
+                guard.last_synced_at = None;
+                guard.last_synced_instant = None;
+                guard.last_sync_count = 0;
+                guard.peer_hints.clear();
+                guard.synced_endpoints.clear();
+                guard.controller_endpoints.clear();
                 guard.local_host_unbound = false;
-                guard.more_devices = prepared.more_devices;
+                guard.more_devices.clear();
                 self.session_generation.fetch_add(1, Ordering::SeqCst) + 1
             };
             if let Some(rt) = self.runtime_weak.get().and_then(std::sync::Weak::upgrade) {
                 rt.reset_cached_devices_for_current_session();
             }
-            // 安装/替换会话后立即清除旧账号的动态信任策略，再继续后续中继与应用同步。
-            self.apply_effective_access_policy()?;
-            self.push_current_session_to_service_host();
-            installed_gen
+            let policy_result = self.apply_effective_access_policy();
+            if policy_result.is_ok() {
+                self.push_current_session_to_service_host();
+            }
+            (installed_gen, policy_result.err())
         };
+        if let Some(err) = policy_error {
+            self.rollback_failed_login(installed_gen, &scope).await;
+            return Err(err);
+        }
 
-        if let (Some(devices), Some(scope)) = (reconciled_devices, prepared_scope)
-            && let Some(rt) = self.runtime_weak.get().and_then(std::sync::Weak::upgrade)
-            && rt.set_cached_devices_if_matches(Some(scope), installed_gen, devices)
-        {
-            let _ = rt
-                .window_cmd_tx
-                .send(crate::runtime::WindowCommand::RefreshConsoleSnapshots);
+        // 仅在 Vault 与会话内存提交成功后执行初始注册/设备同步；失败时完整回滚本次提交。
+        match self.register_local_and_sync_with_rebind(true).await {
+            Ok(_) => {
+                if self.session_generation.load(Ordering::SeqCst) != installed_gen {
+                    self.rollback_failed_login(installed_gen, &scope).await;
+                    return Err(stale_error());
+                }
+            }
+            Err(err) => {
+                self.rollback_failed_login(installed_gen, &scope).await;
+                return Err(err);
+            }
         }
-        if let Some(name) = pulled_host_name {
-            let effective_host = self.effective_host_endpoint_id();
-            let _ = self
-                .apply_server_pulled_host_name(&effective_host, &name, Some(installed_gen))
-                .await;
-        }
+
         if let Some(url) = &relay_url {
             self.auto_apply_advertised_relay(url).await;
         }
@@ -656,11 +568,28 @@ impl AccountSyncManager {
         if let Some(health) = &health_opt {
             self.apply_health_hint(health).await;
         }
-
         if self.session_generation.load(Ordering::SeqCst) == installed_gen {
             self.restart_heartbeat_task().await;
         }
         Ok(self.snapshot())
+    }
+
+    /// 登录初始同步失败时撤销本次提交：仅当当前会话仍是本次安装代次时清空 Vault/内存，
+    /// 并在当前活跃范围不属于该账号时清理本次可能写入的账号设备关联，绝不覆盖更新登录。
+    async fn rollback_failed_login(&self, installed_gen: u64, scope: &Option<AccountScope>) {
+        if self.session_generation.load(Ordering::SeqCst) == installed_gen
+            && let Err(err) = self.clear_local_session_if_generation(installed_gen).await
+        {
+            warn!("登录初始同步失败后清理本地会话失败：{err}");
+        }
+        if let Some(scope) = scope {
+            let (current_scope, _) = self.current_scope_and_generation();
+            if current_scope.as_ref() != Some(scope)
+                && let Err(err) = self.device_repo.clear_account_scope(scope).await
+            {
+                warn!("登录初始同步失败后清理账号设备关联失败：{err}");
+            }
+        }
     }
 
     /// 缓存健康检查通告的中继地址、QAD 端口与固定证书 PEM。

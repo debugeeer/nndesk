@@ -152,6 +152,8 @@ pub struct DesktopRuntime {
     pub(crate) cached_host_service_status: Mutex<HostServiceStatusSnapshot>,
     pub(crate) host_service_status_refreshed_at: Mutex<Instant>,
     pub(crate) cached_devices: RwLock<types::AccountDeviceCacheSnapshot>,
+    /// 设备数据修订号：每次权威设备变更提交后单调递增，供后台读取拒绝过期快照。
+    pub(crate) devices_data_version: AtomicU64,
     pub(crate) app_edit_lock: tokio::sync::Mutex<()>,
     pub(crate) app_resources: crate::app_catalog::AppResources,
     pub(crate) devices_refreshed_at: Mutex<Instant>,
@@ -561,6 +563,7 @@ impl DesktopRuntime {
             cached_host_service_status: Mutex::new(initial_host_service_status),
             host_service_status_refreshed_at: Mutex::new(Instant::now()),
             cached_devices: RwLock::new(types::AccountDeviceCacheSnapshot::default()),
+            devices_data_version: AtomicU64::new(0),
             app_edit_lock: tokio::sync::Mutex::new(()),
             app_resources: Default::default(),
             devices_refreshed_at: Mutex::new(Instant::now()),

@@ -555,6 +555,16 @@ impl HostCloudSyncManager {
         &self,
         force_rebind: bool,
     ) -> Result<usize, String> {
+        self.register_and_sync_once_with_rebind_at_generation(force_rebind)
+            .await
+            .map(|(count, _)| count)
+    }
+
+    /// 注册/同步并返回本次校验通过的会话代次，供显式重绑定在重启心跳前复核是否发生账号切换。
+    async fn register_and_sync_once_with_rebind_at_generation(
+        &self,
+        force_rebind: bool,
+    ) -> Result<(usize, u64), String> {
         let _guard = self.sync_lock.lock().await;
         let (expected_gen, sess, local_unbound) = {
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -607,23 +617,37 @@ impl HostCloudSyncManager {
                 .await
             {
                 Ok(view) => {
-                    if self.session_generation.load(Ordering::SeqCst) != expected_gen {
-                        return Ok(0);
-                    }
-                    if force_rebind {
+                    let committed = {
                         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                        if self.session_generation.load(Ordering::SeqCst) == expected_gen {
+                        let current = self.session_generation.load(Ordering::SeqCst)
+                            == expected_gen
+                            && guard.session.is_some();
+                        if current && force_rebind {
                             guard.local_host_unbound = false;
                         }
+                        current
+                    };
+                    if !committed {
+                        if force_rebind {
+                            return Err("账号会话已切换，操作已取消".to_owned());
+                        }
+                        return Ok((0, expected_gen));
                     }
-                    self.apply_pulled_host_name(&view.name);
+                    self.apply_pulled_host_name_if_generation(&view.name, expected_gen);
                 }
                 Err(err) if is_device_unbound_error(&err) => {
-                    if self.session_generation.load(Ordering::SeqCst) == expected_gen {
+                    let still_current = {
                         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                        if self.session_generation.load(Ordering::SeqCst) == expected_gen {
+                        let current = self.session_generation.load(Ordering::SeqCst)
+                            == expected_gen
+                            && guard.session.is_some();
+                        if current {
                             guard.local_host_unbound = true;
                         }
+                        current
+                    };
+                    if !still_current && force_rebind {
+                        return Err("账号会话已切换，操作已取消".to_owned());
                     }
                     if force_rebind {
                         return Err(format!("服务本机仍被账号解绑：{err}"));
@@ -653,25 +677,52 @@ impl HostCloudSyncManager {
             }
         };
         if !self.update_cloud_endpoints_if_generation(expected_gen, &list) {
-            return Ok(0);
+            if force_rebind {
+                return Err("账号会话已切换，操作已取消".to_owned());
+            }
+            return Ok((0, expected_gen));
         }
         if self.session_generation.load(Ordering::SeqCst) == expected_gen {
             self.apply_effective_access_policy()?;
         }
-        Ok(list.devices.len())
+        Ok((list.devices.len(), expected_gen))
+    }
+
+    /// 核验当前登录会话仍存在且代次等于 `expected_gen`，避免旧账号响应污染新会话。
+    fn session_generation_matches(&self, expected_gen: u64) -> bool {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        self.session_generation.load(Ordering::SeqCst) == expected_gen && guard.session.is_some()
     }
 
     /// 将服务端对本机主机的权威名称应用到本地展示与被控编排器，不触发任何写回。
-    fn apply_pulled_host_name(&self, server_name: &str) {
+    /// 设计约束：在状态锁内原子核验会话代次与登录态并更新内存名称，释放全部锁后再回调编排器，
+    /// 既关闭账号切换竞态覆盖新账号名称的窗口，也避免持锁回调形成锁序倒置。
+    fn apply_pulled_host_name_if_generation(&self, server_name: &str, expected_gen: u64) -> bool {
         let trimmed = server_name.trim();
         if trimmed.is_empty() || nndesk_application::is_placeholder_device_name(trimmed) {
-            return;
+            return false;
         }
         let clean: String = trimmed.chars().take(64).collect();
-        let mut guard = self.device_name.lock().unwrap_or_else(|p| p.into_inner());
-        if *guard != clean {
-            *guard = clean.clone();
+        let committed = {
+            let state_guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if self.session_generation.load(Ordering::SeqCst) != expected_gen
+                || state_guard.session.is_none()
+            {
+                return false;
+            }
+            let mut name_guard = self.device_name.lock().unwrap_or_else(|p| p.into_inner());
+            if *name_guard == clean {
+                None
+            } else {
+                *name_guard = clean.clone();
+                Some(clean)
+            }
+        };
+        if let Some(clean) = committed {
             self.orchestrator.update_host_name(&clean);
+            true
+        } else {
+            false
         }
     }
 
@@ -682,7 +733,18 @@ impl HostCloudSyncManager {
         operation_id: impl Into<String>,
     ) -> Result<(), String> {
         let operation_id = operation_id.into();
-        if let Err(err) = self.register_and_sync_once_with_rebind(true).await {
+        let (_, expected_gen) = match self
+            .register_and_sync_once_with_rebind_at_generation(true)
+            .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                warn!(%operation_id, "系统服务显式重新绑定本机失败：{err}");
+                return Err(err);
+            }
+        };
+        if !self.session_generation_matches(expected_gen) {
+            let err = "账号会话已切换，操作已取消".to_string();
             warn!(%operation_id, "系统服务显式重新绑定本机失败：{err}");
             return Err(err);
         }
@@ -852,7 +914,7 @@ impl HostCloudSyncManager {
             guard.last_synced_instant = Some(Instant::now());
         }
         if let Some(name) = pulled_host_name {
-            self.apply_pulled_host_name(&name);
+            self.apply_pulled_host_name_if_generation(&name, expected_gen);
         }
         true
     }

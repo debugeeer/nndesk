@@ -2,29 +2,44 @@
 //!
 //! 设计约束：回拉只更新本地设置、被控编排器与服务/mDNS 展示，绝不反向触发注册或 `PATCH`
 //! 写回循环；显式改名先在 `sync_lock` 下等待服务端确认，再应用服务端规范化名称。
+//! 锁序固定为 `sync_lock -> session_op_lock -> settings_save_lock`，会话切换/登出与设置落盘互斥，
+//! 避免改名排队期间跨账号或登出后误写本地设置。
 
 use std::sync::{Arc, atomic::Ordering};
 
 use nndesk_application::ports::storage::{AppSettings, SettingsStore};
+use nndesk_domain::AccountScope;
 use tracing::warn;
 
-use super::AccountSyncManager;
+use super::{AccountSyncManager, account_scope_from_session};
 use crate::{runtime::WindowCommand, server_client::PatchDeviceRequest};
 
 impl AccountSyncManager {
+    /// 核验当前账号范围与会话代次仍与操作开始时一致；切换或登出后拒绝写入旧上下文。
+    fn ensure_session_context_matches(
+        &self,
+        expected_gen: u64,
+        expected_scope: &Option<AccountScope>,
+    ) -> Result<(), String> {
+        let (current_scope, current_gen) = self.current_scope_and_generation();
+        if current_gen != expected_gen || current_scope != *expected_scope {
+            return Err("账号会话已切换，请重试".to_owned());
+        }
+        Ok(())
+    }
+
     /// 将服务端返回的本机权威名称应用到本地设置与运行态，绝不发起任何服务端写回。
     pub(super) async fn apply_server_pulled_host_name(
         &self,
         endpoint: &nndesk_domain::EndpointIdentity,
         server_name: &str,
-        expected_gen: Option<u64>,
+        expected_gen: u64,
     ) -> Result<bool, String> {
         if *endpoint != self.effective_host_endpoint_id() {
             return Ok(false);
         }
-        if let Some(generation) = expected_gen
-            && self.session_generation.load(Ordering::SeqCst) != generation
-        {
+        let (expected_scope, current_gen) = self.current_scope_and_generation();
+        if current_gen != expected_gen {
             return Ok(false);
         }
         let trimmed = server_name.trim();
@@ -41,18 +56,32 @@ impl AccountSyncManager {
             return Ok(false);
         }
 
+        let _op_guard = self.session_op_lock.lock().await;
+        if self
+            .ensure_session_context_matches(expected_gen, &expected_scope)
+            .is_err()
+        {
+            return Ok(false);
+        }
         let _save_guard = match self.settings_save_lock.get() {
             Some(lock) => Some(lock.lock().await),
             None => None,
         };
-        if let Some(generation) = expected_gen
-            && self.session_generation.load(Ordering::SeqCst) != generation
+        if self
+            .ensure_session_context_matches(expected_gen, &expected_scope)
+            .is_err()
         {
             return Ok(false);
         }
         let runtime = self.runtime_weak.get().and_then(std::sync::Weak::upgrade);
         if let Some(rt) = &runtime {
             rt.drain_settings_save_queue_locked().await;
+        }
+        if self
+            .ensure_session_context_matches(expected_gen, &expected_scope)
+            .is_err()
+        {
+            return Ok(false);
         }
         let current_settings = match self.settings_store.load().await {
             Ok(settings) => settings,
@@ -62,21 +91,42 @@ impl AccountSyncManager {
                 .unwrap_or_else(|p| p.into_inner())
                 .clone(),
         };
+        if self
+            .ensure_session_context_matches(expected_gen, &expected_scope)
+            .is_err()
+        {
+            return Ok(false);
+        }
         if current_settings.device_name == clean {
             *self.device_name.lock().unwrap_or_else(|p| p.into_inner()) = clean;
             return Ok(false);
         }
         let mut next = current_settings.clone();
         next.device_name = clean;
+        if self
+            .ensure_session_context_matches(expected_gen, &expected_scope)
+            .is_err()
+        {
+            return Ok(false);
+        }
         let saved = self
             .settings_store
             .save_if_revision_matches(&next, current_settings.revision)
             .await
             .map_err(|err| format!("持久化服务端回拉设备名失败：{err}"))?;
+        if self
+            .ensure_session_context_matches(expected_gen, &expected_scope)
+            .is_err()
+        {
+            return Ok(false);
+        }
         *self.device_name.lock().unwrap_or_else(|p| p.into_inner()) = saved.device_name.clone();
         self.host_orchestrator.update_host_name(&saved.device_name);
         if let Some(rt) = &runtime {
             rt.commit_advertised_relay_settings(saved.clone());
+        }
+        drop(_op_guard);
+        if let Some(rt) = &runtime {
             if let Some(ref svc) = self.service_host {
                 svc.push_config_async(nndesk_infrastructure::HostServiceConfigPatch {
                     device_name: Some(saved.device_name.clone()),
@@ -117,33 +167,38 @@ impl AccountSyncManager {
             return Err("本机名称不能为空".to_owned());
         }
         let clean: String = trimmed.chars().take(64).collect();
-        let _sync_guard = self.sync_lock.lock().await;
-        let (endpoint, sess_opt, expected_gen, scope_opt) = {
+        // 在等待 sync_lock 之前捕获完整上下文，保证排队期间账号切换/登出后不会误用新会话。
+        let (initial_scope, initial_session_opt, initial_endpoint, expected_gen) = {
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let sess = guard.session.clone();
-            let scope = sess.as_ref().and_then(|session| {
-                let user_id = session.user_id.as_deref()?.trim();
-                (!user_id.is_empty())
-                    .then(|| nndesk_domain::AccountScope::new(&session.server_url, user_id))
-            });
-            (
-                self.effective_host_endpoint_id(),
-                sess,
-                self.session_generation.load(Ordering::SeqCst),
-                scope,
-            )
+            let session = guard.session.clone();
+            let scope = session.as_ref().and_then(account_scope_from_session);
+            let endpoint = self.effective_host_endpoint_id();
+            let generation = self.session_generation.load(Ordering::SeqCst);
+            (scope, session, endpoint, generation)
         };
+        let _sync_guard = self.sync_lock.lock().await;
+        self.ensure_session_context_matches(expected_gen, &initial_scope)?;
 
-        let canonical_name = if let (Some(sess), Some(_scope)) = (&sess_opt, &scope_opt) {
+        let canonical_name = if let (Some(sess), Some(_scope)) =
+            (&initial_session_opt, &initial_scope)
+        {
             let req = PatchDeviceRequest {
                 name: Some(clean.clone()),
                 ..PatchDeviceRequest::default()
             };
             let view = self
                 .api
-                .patch_device(&sess.server_url, &sess.token, endpoint.as_str(), &req)
+                .patch_device(
+                    &sess.server_url,
+                    &sess.token,
+                    initial_endpoint.as_str(),
+                    &req,
+                )
                 .await?;
-            if self.session_generation.load(Ordering::SeqCst) != expected_gen {
+            if self
+                .ensure_session_context_matches(expected_gen, &initial_scope)
+                .is_err()
+            {
                 return Err("账号会话已切换，服务端已接受本机名称更新但未写入本地设置".to_owned());
             }
             let canonical = view.name.trim();
@@ -156,34 +211,30 @@ impl AccountSyncManager {
             clean
         };
 
-        self.persist_authoritative_host_name(&canonical_name, Some(expected_gen))
+        self.persist_authoritative_host_name(&canonical_name, expected_gen, &initial_scope)
             .await
     }
 
-    /// 在 `settings_save_lock` 下排空 GUI 队列后原子持久化本机名称，并统一更新缓存、编排器与服务/mDNS。
+    /// 在 `sync_lock -> session_op_lock -> settings_save_lock` 保护下排空 GUI 队列后原子持久化本机名称，
+    /// 并在落盘前后多次核验账号范围与代次，确保不会污染切换后的新账号或已登出的本地设置。
     async fn persist_authoritative_host_name(
         &self,
         clean_name: &str,
-        expected_gen: Option<u64>,
+        expected_gen: u64,
+        expected_scope: &Option<AccountScope>,
     ) -> Result<AppSettings, String> {
+        let _op_guard = self.session_op_lock.lock().await;
+        self.ensure_session_context_matches(expected_gen, expected_scope)?;
         let _save_guard = match self.settings_save_lock.get() {
             Some(lock) => Some(lock.lock().await),
             None => None,
         };
-        if let Some(generation) = expected_gen
-            && self.session_generation.load(Ordering::SeqCst) != generation
-        {
-            return Err("账号会话已切换，已放弃写入本机名称".to_owned());
-        }
+        self.ensure_session_context_matches(expected_gen, expected_scope)?;
         let runtime = self.runtime_weak.get().and_then(std::sync::Weak::upgrade);
         if let Some(rt) = &runtime {
             rt.drain_settings_save_queue_locked().await;
         }
-        if let Some(generation) = expected_gen
-            && self.session_generation.load(Ordering::SeqCst) != generation
-        {
-            return Err("账号会话已切换，已放弃写入本机名称".to_owned());
-        }
+        self.ensure_session_context_matches(expected_gen, expected_scope)?;
         let current = match self.settings_store.load().await {
             Ok(settings) => settings,
             Err(_) => self
@@ -192,20 +243,31 @@ impl AccountSyncManager {
                 .unwrap_or_else(|p| p.into_inner())
                 .clone(),
         };
+        self.ensure_session_context_matches(expected_gen, expected_scope)?;
         let saved = if current.device_name == clean_name {
             current
         } else {
             let mut next = current.clone();
             next.device_name = clean_name.to_owned();
+            self.ensure_session_context_matches(expected_gen, expected_scope)?;
             self.settings_store
                 .save_if_revision_matches(&next, current.revision)
                 .await
                 .map_err(|err| format!("持久化本机名称失败：{err}"))?
         };
+        self.ensure_session_context_matches(expected_gen, expected_scope)?;
         *self.device_name.lock().unwrap_or_else(|p| p.into_inner()) = saved.device_name.clone();
         self.host_orchestrator.update_host_name(&saved.device_name);
         if let Some(rt) = &runtime {
             rt.commit_advertised_relay_settings(saved.clone());
+        } else {
+            *self
+                .cached_settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = saved.clone();
+        }
+        drop(_op_guard);
+        if let Some(rt) = &runtime {
             if let Some(ref svc) = self.service_host {
                 svc.push_config_async(nndesk_infrastructure::HostServiceConfigPatch {
                     device_name: Some(saved.device_name.clone()),
@@ -226,17 +288,11 @@ impl AccountSyncManager {
             let _ = rt
                 .window_cmd_tx
                 .send(WindowCommand::RefreshConsoleSnapshots);
-        } else {
-            *self
-                .cached_settings
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = saved.clone();
-            if let Some(ref svc) = self.service_host {
-                svc.push_config_async(nndesk_infrastructure::HostServiceConfigPatch {
-                    device_name: Some(saved.device_name.clone()),
-                    ..nndesk_infrastructure::HostServiceConfigPatch::default()
-                });
-            }
+        } else if let Some(ref svc) = self.service_host {
+            svc.push_config_async(nndesk_infrastructure::HostServiceConfigPatch {
+                device_name: Some(saved.device_name.clone()),
+                ..nndesk_infrastructure::HostServiceConfigPatch::default()
+            });
         }
         Ok(saved)
     }

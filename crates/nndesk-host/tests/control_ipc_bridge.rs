@@ -1604,6 +1604,10 @@ struct HostCloudMockState {
         tokio::sync::oneshot::Sender<()>,
         std::sync::Arc<tokio::sync::Notify>,
     )>,
+    register_gate: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::Arc<tokio::sync::Notify>,
+    )>,
 }
 
 fn host_cloud_mock(name: &str) -> HostCloudMockState {
@@ -1690,7 +1694,7 @@ async fn spawn_host_cloud_mock(
                 if line.starts_with("POST /api/v1/devices/register") {
                     let request: serde_json::Value =
                         serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
-                    let (unbound, fail, name, endpoint_id, role) = {
+                    let (unbound, fail, name, endpoint_id, role, gate) = {
                         let mut guard = state_conn.lock().unwrap_or_else(|p| p.into_inner());
                         guard.register_requests.push(request.clone());
                         (
@@ -1702,8 +1706,13 @@ async fn spawn_host_cloud_mock(
                                 .unwrap_or_default()
                                 .to_string(),
                             request["role"].as_str().unwrap_or("host").to_string(),
+                            guard.register_gate.take(),
                         )
                     };
+                    if let Some((entered, release)) = gate {
+                        let _ = entered.send(());
+                        release.notified().await;
+                    }
                     if unbound {
                         write_json(
                             &mut stream,
@@ -2167,4 +2176,100 @@ async fn cloud_session_switch_logout_and_stale_list_do_not_leak_binding_or_name(
         .expect("shutdown host");
     task_a.abort();
     task_b.abort();
+}
+
+#[tokio::test]
+async fn stale_generation_rebind_returns_error_and_does_not_apply_old_account_name() {
+    let _lock = CONTROL_IPC_TEST_LOCK.lock().await;
+    use nndesk_domain::AccessPolicy;
+    use nndesk_host::cloud_sync::{HostCloudSyncManager, StoredHostAccountSession};
+    use nndesk_infrastructure::HostCloudBindingStateDto;
+    use std::sync::Arc;
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (url_a, state_a, task_a) = spawn_host_cloud_mock(HostCloudMockState {
+        register_name: "Stale-Host".to_string(),
+        register_gate: Some((entered_tx, Arc::clone(&release))),
+        ..HostCloudMockState::default()
+    })
+    .await;
+    let (_dir, host) = start_cloud_test_host().await;
+    let make_session = |url: &str, username: &str, user_id: &str| StoredHostAccountSession {
+        server_url: url.to_string(),
+        username: username.to_string(),
+        token: format!("token-{username}"),
+        user_id: Some(user_id.to_string()),
+        relay_url: None,
+        relay_quic_port: None,
+        relay_stun_ports: None,
+        relay_quic_cert_pem: None,
+        nat_discovery: None,
+    };
+    let mgr = HostCloudSyncManager::new(
+        tokio::runtime::Handle::current(),
+        Arc::clone(host.vault()),
+        Arc::clone(host.endpoint()),
+        Arc::clone(host.orchestrator()),
+        AccessPolicy::default(),
+        true,
+        "Initial-Host".to_string(),
+    )
+    .expect("create manager");
+    mgr.store_session_without_sync(make_session(&url_a, "user-a", "user-a-id"))
+        .await
+        .expect("store account A");
+
+    let mgr_for_rebind = Arc::clone(&mgr);
+    let rebind_task = tokio::spawn(async move {
+        mgr_for_rebind
+            .rebind_local_host_and_restart_heartbeat("op-stale")
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(4), entered_rx)
+        .await
+        .expect("等待显式重绑定注册请求到达超时")
+        .expect("register gate signal");
+    assert_eq!(mgr.binding_state(), HostCloudBindingStateDto::Bound);
+    assert_eq!(
+        state_a
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .register_requests
+            .last()
+            .and_then(|request| request["rebind"].as_bool()),
+        Some(true),
+        "显式重绑定必须携带 rebind=true"
+    );
+
+    // 注册响应尚未返回时切换账号：旧代次必须返回错误且不得覆盖新账号名称。
+    mgr.store_session_without_sync(make_session("http://127.0.0.1:9", "user-b", "user-b-id"))
+        .await
+        .expect("switch to account B");
+    assert_eq!(mgr.binding_state(), HostCloudBindingStateDto::Bound);
+    release.notify_one();
+
+    let result = tokio::time::timeout(Duration::from_secs(4), rebind_task)
+        .await
+        .expect("等待旧代次重绑定结束超时")
+        .expect("rebind task join");
+    assert!(
+        result.is_err(),
+        "旧代次重绑定必须返回 Err 而不是 Ok，实际为 {result:?}"
+    );
+    let err = result.expect_err("stale rebind must fail");
+    assert!(err.contains("账号会话已切换"), "stale rebind error = {err}");
+    assert_eq!(
+        host.orchestrator().host_name(),
+        "Initial-Host",
+        "旧账号迟到注册响应不得覆盖新账号本机名称"
+    );
+    assert_ne!(host.orchestrator().host_name(), "Stale-Host");
+    assert_eq!(mgr.binding_state(), HostCloudBindingStateDto::Bound);
+
+    mgr.shutdown().await;
+    host.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(4)))
+        .await
+        .expect("shutdown host");
+    task_a.abort();
 }

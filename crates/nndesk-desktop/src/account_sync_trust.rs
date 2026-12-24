@@ -48,7 +48,6 @@ pub(crate) fn strip_dynamic_same_account_trusted_peers(mut policy: AccessPolicy)
 /// 已从云端设备列表解析并完成账号范围数据库对账的待提交状态。
 /// 登录暂存阶段先完成对账，再一次性把该状态提交到新会话，避免失败时遗留已登录内存态。
 pub(super) struct PreparedCloudSync {
-    pub(super) scope: Option<AccountScope>,
     pub(super) peer_hints: HashMap<String, PeerAddress>,
     pub(super) synced_endpoints: Vec<EndpointIdentity>,
     pub(super) controller_endpoints: Vec<EndpointIdentity>,
@@ -191,7 +190,6 @@ impl AccountSyncManager {
             &cloud_controllers,
         );
         Ok(Some(PreparedCloudSync {
-            scope,
             peer_hints,
             synced_endpoints,
             controller_endpoints,
@@ -222,7 +220,7 @@ impl AccountSyncManager {
         if let Some(name) = &prepared.pulled_host_name {
             let effective_host = self.effective_host_endpoint_id();
             let _ = self
-                .apply_server_pulled_host_name(&effective_host, name, Some(expected_gen))
+                .apply_server_pulled_host_name(&effective_host, name, expected_gen)
                 .await;
         }
         if !self.session_generation_matches(expected_gen) {
@@ -244,10 +242,11 @@ impl AccountSyncManager {
             guard.last_synced_at = Some(Local::now().format("%H:%M:%S").to_string());
             guard.last_synced_instant = Some(Instant::now());
         }
-        // 提交后立即绕过 450ms 节流刷新运行期列表并唤醒主控制台，必须按当前代次门禁写入缓存。
+        // 提交后立即绕过 450ms 节流刷新运行期列表并唤醒主控制台；对账提交会推进数据修订号，
+        // 使此前已开始但尚未提交的后台刷新被拒绝。
         if let Some(devices) = reconciled_devices
             && let Some(rt) = self.runtime_weak.get().and_then(std::sync::Weak::upgrade)
-            && rt.set_cached_devices_if_matches(scope, expected_gen, devices)
+            && rt.set_cached_devices_for_current_session(scope, expected_gen, devices)
         {
             let _ = rt
                 .window_cmd_tx
