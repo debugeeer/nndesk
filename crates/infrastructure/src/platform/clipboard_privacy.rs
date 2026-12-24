@@ -79,6 +79,55 @@ pub fn system_clipboard_change_sequence() -> Option<u64> {
     }
 }
 
+/// 按单枚成功值缓存与失败保守阻断原则探测两枚隐私标记格式。
+///
+/// 设计原因与约束：
+/// - 以两个独立 `OnceLock<u32>` 分别缓存每枚格式的合法注册 ID（`id != 0 && id <= u32::from(u16::MAX)`），
+///   防止旧版单个 `OnceLock<Vec<u32>>` 在首次任一或两项注册返回 `0` 时永久固化空或残缺清单导致隐私检测漏判；
+/// - 任一注册失败或返回越界 ID 时记录 `warn!` 诊断且**不写入对应缓存槽**，保证后续调用会自动补注册直至恢复；
+/// - 先解析两枚格式 ID，再逐项查询 `is_available`：任一命中立即返回 `true`（不因另一枚注册失败掩盖命中）；
+/// - 若均未命中但本轮存在注册失败，保守返回 `true`（未知态阻断同步防密码外泄，与 `clipboard_worker` 策略一致）；
+/// - 仅当两枚均已取得合法 ID 且均未命中时才返回 `false`。
+#[doc(hidden)]
+pub fn resolve_privacy_marked_with<FReg, FAvail>(
+    slots: [&std::sync::OnceLock<u32>; 2],
+    names: [&str; 2],
+    mut register: FReg,
+    mut is_available: FAvail,
+) -> bool
+where
+    FReg: FnMut(&str) -> u32,
+    FAvail: FnMut(u32) -> bool,
+{
+    let mut has_registration_failure = false;
+    let mut resolved = [None; 2];
+    for (idx, (slot, name)) in slots.into_iter().zip(names).enumerate() {
+        if let Some(&cached) = slot.get() {
+            resolved[idx] = Some(cached);
+            continue;
+        }
+        let raw = register(name);
+        if raw != 0 && raw <= u32::from(u16::MAX) {
+            let _ = slot.set(raw);
+            // 并发首次注册竞争时优先读取已胜出的缓存槽值，确保本轮查询与后续缓存严格一致。
+            resolved[idx] = Some(slot.get().copied().unwrap_or(raw));
+        } else {
+            tracing::warn!(
+                format = name,
+                raw_id = raw,
+                "RegisterClipboardFormatW 未能返回有效隐私标记格式 ID，本轮保守阻断同步且不缓存失败结果"
+            );
+            has_registration_failure = true;
+        }
+    }
+    for id in resolved.into_iter().flatten() {
+        if is_available(id) {
+            return true;
+        }
+    }
+    has_registration_failure
+}
+
 /// 探测当前系统剪贴板是否带隐私豁免标记（只查询格式存在性，不打开剪贴板、不读取内容）。
 ///
 /// 约束：Windows 上应在已附着到活动输入桌面的剪贴板工作线程内调用，确保与实际读取看到同一剪贴板；
@@ -126,31 +175,29 @@ mod win_probe {
         fn CountClipboardFormats() -> i32;
     }
 
-    /// 惰性注册两枚 Windows 隐私标记格式并缓存其格式 ID（注册是幂等的系统全局原子表操作）。
-    fn marker_format_ids() -> &'static [u32] {
-        static IDS: OnceLock<Vec<u32>> = OnceLock::new();
-        IDS.get_or_init(|| {
+    /// 查询任一隐私标记格式当前是否存在于系统剪贴板（`IsClipboardFormatAvailable` 无需 `OpenClipboard`）。
+    ///
+    /// 设计原因：两枚标记各自持有独立成功值 `OnceLock<u32>`，杜绝单次 `RegisterClipboardFormatW`
+    /// 失败后永久缓存空或残缺列表而漏判密码管理器标记；任意标记注册未就绪时保守返回 `true`。
+    pub(super) fn privacy_marked() -> bool {
+        static EXCLUDE_ID: OnceLock<u32> = OnceLock::new();
+        static IGNORE_ID: OnceLock<u32> = OnceLock::new();
+        super::resolve_privacy_marked_with(
+            [&EXCLUDE_ID, &IGNORE_ID],
             [
                 super::WIN_EXCLUDE_FROM_MONITOR_FORMAT,
                 super::WIN_CLIPBOARD_VIEWER_IGNORE_FORMAT,
-            ]
-            .iter()
-            .filter_map(|name| {
+            ],
+            |name| {
                 let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-                // SAFETY: `wide` 为以 NUL 结尾的 UTF-16 缓冲区，调用期间保持存活；失败返回 0 已过滤。
-                let id = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
-                (id != 0).then_some(id)
-            })
-            .collect()
-        })
-    }
-
-    /// 查询任一隐私标记格式当前是否存在于系统剪贴板（`IsClipboardFormatAvailable` 无需 `OpenClipboard`）。
-    pub(super) fn privacy_marked() -> bool {
-        marker_format_ids().iter().any(|&id| {
-            // SAFETY: 纯查询 API，参数为已注册格式 ID，不持有任何剪贴板锁。
-            unsafe { IsClipboardFormatAvailable(id) != 0 }
-        })
+                // SAFETY: `wide` 为以 NUL 结尾的 UTF-16 缓冲区，调用期间保持存活；返回值交由上层校验范围。
+                unsafe { RegisterClipboardFormatW(wide.as_ptr()) }
+            },
+            |id| {
+                // SAFETY: 纯查询 API，参数为已校验的合法格式 ID，不持有任何剪贴板锁。
+                unsafe { IsClipboardFormatAvailable(id) != 0 }
+            },
+        )
     }
 
     /// 非阻塞查询当前系统剪贴板包含的格式总数是否大于 0（无需 `OpenClipboard`）。
