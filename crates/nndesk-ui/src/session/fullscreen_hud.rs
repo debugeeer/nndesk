@@ -210,6 +210,25 @@ pub fn render(
                     .flex_shrink_0()
                     .bg(theme.popup_border),
             )
+            .when(view.window_input_lock, |bar| {
+                let lock_shortcut = crate::session::input_bridge::format_local_shortcut(
+                    crate::session::input_bridge::LocalShortcutAction::ToggleWindowInputLock,
+                );
+                bar.child(
+                    Button::new("fs-hud-unlock-input")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Lock)
+                        .label(crate::i18n::t("session.topbar.input_lock_tag"))
+                        .tooltip(crate::i18n::tf(
+                            "session.topbar.input_lock_tooltip",
+                            &[("shortcut", lock_shortcut)],
+                        ))
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.toggle_window_input_lock(Some(window), cx);
+                        })),
+                )
+            })
             .child(
                 Button::new("fs-hud-control-center")
                     .ghost()

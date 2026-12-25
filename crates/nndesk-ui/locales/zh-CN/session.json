@@ -634,6 +634,8 @@
   "session.topbar.control_center_tooltip": "控制中心 ({shortcut})",
   "session.topbar.destroy_virtual": "销毁此虚拟屏",
   "session.topbar.display_picker_tooltip": "展开独占虚拟屏与多显示器菜单",
+  "session.topbar.input_lock_tag": "已锁键鼠",
+  "session.topbar.input_lock_tooltip": "已锁定键鼠到远控窗口 · 点击或按 {shortcut} 解锁",
   "session.topbar.intercom_off_tooltip": "语音对讲（已关闭 · 点击开启）",
   "session.topbar.intercom_on_tooltip": "语音对讲（已开启 · 点击关闭）",
   "session.topbar.merge_to_main": "合并回主窗口",

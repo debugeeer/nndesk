@@ -634,6 +634,8 @@
   "session.topbar.control_center_tooltip": "Control Center ({shortcut})",
   "session.topbar.destroy_virtual": "Remove this virtual display",
   "session.topbar.display_picker_tooltip": "Open display & virtual display menu",
+  "session.topbar.input_lock_tag": "Locked",
+  "session.topbar.input_lock_tooltip": "Mouse & keyboard locked to remote window · Click or press {shortcut} to unlock",
   "session.topbar.intercom_off_tooltip": "Voice intercom (Off · click to enable)",
   "session.topbar.intercom_on_tooltip": "Voice intercom (On · click to disable)",
   "session.topbar.merge_to_main": "Merge into main window",

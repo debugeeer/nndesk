@@ -321,12 +321,13 @@ impl RemoteSessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let should_capture = resolve_canvas_capture(CanvasCaptureInput {
-            capture_system_combos: self.capture_system_combos,
-            is_streaming: self.is_streaming(),
-            full_control: self.snapshot.access_mode == AccessMode::FullControl,
-            has_blocking_overlay: self.has_blocking_overlay(),
-        });
+        let should_capture = !self.input_temporarily_released
+            && resolve_canvas_capture(CanvasCaptureInput {
+                capture_system_combos: self.capture_system_combos,
+                is_streaming: self.is_streaming(),
+                full_control: self.snapshot.access_mode == AccessMode::FullControl,
+                has_blocking_overlay: self.has_blocking_overlay(),
+            });
         self.input_bridge.set_capturing(should_capture);
         window.focus(&self.focus_handle, cx);
         self.sync_local_cursor_visibility();

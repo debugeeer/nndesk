@@ -302,7 +302,12 @@ fn render_peripherals_card(
             },
             theme,
             cx.listener(|view, _, window, cx| {
+                let was_locked = view.window_input_lock;
                 view.toggle_window_input_lock(Some(window), cx);
+                // 开启桌面围栏后立即收起控制中心并聚焦画布，避免菜单仍遮挡且围栏延迟生效。
+                if !was_locked && view.window_input_lock {
+                    view.close_control_center_with_focus(window, cx);
+                }
             }),
             Some(Box::new(cx.listener(|view, _, _, cx| {
                 view.show_banner_with_tone(

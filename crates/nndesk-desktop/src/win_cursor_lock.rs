@@ -186,7 +186,7 @@ impl PointerLockHandle {
 
     /// 兼容旧开关接口：映射为 `RelativeRaw` 或 `Off`。
     pub fn set_active(&self, active: bool) {
-        self.set_mode(if active {
+        let _ = self.set_mode(if active {
             PointerLockMode::RelativeRaw
         } else {
             PointerLockMode::Off
@@ -194,7 +194,9 @@ impl PointerLockHandle {
     }
 
     /// 切换当前会话窗口的 OS 级指针约束模式，并在平台能力不满足或激活失败时回落到 `Off` 以保持状态诚实。
-    pub fn set_mode(&self, next: PointerLockMode) {
+    ///
+    /// 返回是否确实处于目标模式，供上层在异步全屏/前台切换尚未落地时诚实重试而非误以为已锁定。
+    pub fn set_mode(&self, next: PointerLockMode) -> bool {
         let _guard = self.mode_guard.lock().unwrap_or_else(|p| p.into_inner());
         let prev = self.current_mode();
         match next {
@@ -226,6 +228,7 @@ impl PointerLockHandle {
                 }
             }
         }
+        self.current_mode() == next
     }
 
     /// 激活当前平台的桌面绝对坐标窗口围栏；非 Windows 平台严格返回 `false`，绝不伪造成功态。
@@ -309,7 +312,7 @@ impl PointerLockHandle {
 impl Drop for PointerLockHandle {
     /// 句柄销毁时无条件解除锁鼠或光标围栏约束并清理窗口槽位映射，防止窗口关闭或异常退出导致系统鼠标被困。
     fn drop(&mut self) {
-        self.set_mode(PointerLockMode::Off);
+        let _ = self.set_mode(PointerLockMode::Off);
         #[cfg(windows)]
         {
             let hwnd = self.win32_hwnd.load(Ordering::Acquire);
@@ -371,7 +374,7 @@ mod win32_raw {
         collections::HashMap,
         sync::{
             Arc, Mutex, OnceLock,
-            atomic::{AtomicU8, Ordering},
+            atomic::{AtomicBool, AtomicU8, Ordering},
         },
     };
 
@@ -386,13 +389,14 @@ mod win32_raw {
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
                 ClipCursor, GetClientRect, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-                IsWindow, SetCursorPos, WA_INACTIVE, WM_ACTIVATE, WM_DISPLAYCHANGE, WM_INPUT,
-                WM_KILLFOCUS, WM_MOVE, WM_NCDESTROY, WM_SIZE,
+                IsWindow, SetCursorPos, WA_INACTIVE, WM_ACTIVATE, WM_DISPLAYCHANGE,
+                WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_INPUT, WM_KILLFOCUS, WM_MOVE, WM_NCDESTROY,
+                WM_SIZE,
             },
         },
     };
 
-    use super::{PointerLockMode, RawMouseDeltaCallback, emit_split_raw_delta};
+    use super::{ACTIVE_RAW_COUNT, PointerLockMode, RawMouseDeltaCallback, emit_split_raw_delta};
 
     const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
     const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
@@ -401,6 +405,8 @@ mod win32_raw {
 
     struct Win32RawSlot {
         mode: AtomicU8,
+        /// 窗口正处于系统拖动或缩放循环中；期间必须暂停围栏以免把拖动本身锁死在旧矩形内。
+        in_size_move: AtomicBool,
         on_delta: Option<RawMouseDeltaCallback>,
     }
 
@@ -470,6 +476,7 @@ mod win32_raw {
                 hwnd_raw,
                 Arc::new(Win32RawSlot {
                     mode: AtomicU8::new(prev_mode),
+                    in_size_move: AtomicBool::new(false),
                     on_delta: merged_cb,
                 }),
             );
@@ -495,6 +502,7 @@ mod win32_raw {
             Arc::clone(guard.entry(hwnd_raw).or_insert_with(|| {
                 Arc::new(Win32RawSlot {
                     mode: AtomicU8::new(PointerLockMode::Off.as_u8()),
+                    in_size_move: AtomicBool::new(false),
                     on_delta: None,
                 })
             }))
@@ -530,6 +538,7 @@ mod win32_raw {
                     });
                 let created = Arc::new(Win32RawSlot {
                     mode: AtomicU8::new(prev_mode),
+                    in_size_move: AtomicBool::new(false),
                     on_delta: Some(on_delta),
                 });
                 guard.insert(hwnd_raw, Arc::clone(&created));
@@ -547,7 +556,14 @@ mod win32_raw {
         let registered = unsafe {
             RegisterRawInputDevices(&rid, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32) != 0
         };
-        if !registered || !recenter_and_clip_hwnd(hwnd) {
+        if !registered {
+            return false;
+        }
+        if !recenter_and_clip_hwnd(hwnd) {
+            // 部分失败回滚：仅当全局没有其他活跃 RawInput 持有者时立即卸载刚注册的设备，避免泄漏。
+            if ACTIVE_RAW_COUNT.load(Ordering::Acquire) == 0 {
+                release_global_raw_only();
+            }
             return false;
         }
         slot.mode
@@ -749,21 +765,47 @@ mod win32_raw {
                     }
                 }
             }
-            WM_SIZE | WM_MOVE | WM_DISPLAYCHANGE => {
+            WM_ENTERSIZEMOVE => {
                 if let Some(slot) = lookup_slot(hwnd_key) {
+                    slot.in_size_move.store(true, Ordering::Release);
+                }
+                unsafe {
+                    let _ = ClipCursor(std::ptr::null());
+                }
+            }
+            WM_EXITSIZEMOVE => {
+                if let Some(slot) = lookup_slot(hwnd_key) {
+                    slot.in_size_move.store(false, Ordering::Release);
                     refresh_clip_for_mode(hwnd, slot.current_mode());
                 }
             }
-            WM_KILLFOCUS => unsafe {
-                let _ = ClipCursor(std::ptr::null());
-            },
+            WM_SIZE | WM_MOVE | WM_DISPLAYCHANGE => {
+                if let Some(slot) = lookup_slot(hwnd_key)
+                    && !slot.in_size_move.load(Ordering::Acquire)
+                {
+                    refresh_clip_for_mode(hwnd, slot.current_mode());
+                }
+            }
+            WM_KILLFOCUS => {
+                if let Some(slot) = lookup_slot(hwnd_key) {
+                    slot.in_size_move.store(false, Ordering::Release);
+                }
+                unsafe {
+                    let _ = ClipCursor(std::ptr::null());
+                }
+            }
             WM_ACTIVATE => {
                 let state = (wparam & 0xFFFF) as u32;
                 if state == WA_INACTIVE {
+                    if let Some(slot) = lookup_slot(hwnd_key) {
+                        slot.in_size_move.store(false, Ordering::Release);
+                    }
                     unsafe {
                         let _ = ClipCursor(std::ptr::null());
                     }
-                } else if let Some(slot) = lookup_slot(hwnd_key) {
+                } else if let Some(slot) = lookup_slot(hwnd_key)
+                    && !slot.in_size_move.load(Ordering::Acquire)
+                {
                     match slot.current_mode() {
                         PointerLockMode::ConfineToWindow => {
                             let _ = clip_hwnd_exact(hwnd);
@@ -776,6 +818,9 @@ mod win32_raw {
                 }
             }
             WM_NCDESTROY => {
+                if let Some(slot) = lookup_slot(hwnd_key) {
+                    slot.in_size_move.store(false, Ordering::Release);
+                }
                 unregister_slot(hwnd_key);
                 unsafe {
                     let _ = ClipCursor(std::ptr::null());
@@ -925,5 +970,16 @@ mod tests {
             (false, true)
         );
         assert_eq!(counts, LockCounts { raw: 0, clip: 0 });
+    }
+
+    #[test]
+    fn set_mode_reports_actual_applied_state() {
+        let handle = super::new_pointer_lock_handle();
+        assert!(handle.set_mode(PointerLockMode::Off));
+        // 未绑定真实前台 HWND 且无 raw 回调时，开启围栏或相对锁鼠必须诚实返回 false 并保持 Off。
+        assert!(!handle.set_mode(PointerLockMode::ConfineToWindow));
+        assert_eq!(handle.current_mode(), PointerLockMode::Off);
+        assert!(!handle.set_mode(PointerLockMode::RelativeRaw));
+        assert_eq!(handle.current_mode(), PointerLockMode::Off);
     }
 }

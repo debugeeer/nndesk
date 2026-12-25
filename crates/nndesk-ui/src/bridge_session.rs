@@ -538,9 +538,11 @@ pub trait SessionCommandBridge: Send + Sync {
         cfg!(windows)
     }
 
-    /// 同步 OS 层指针限制模式；默认退化为旧布尔接口以保持既有测试桩向后兼容。
-    fn set_pointer_lock_mode(&self, mode: SessionPointerLockMode) {
+    /// 同步 OS 层指针限制模式并返回是否实际生效，供上层在异步前台/全屏切换未落地时诚实重试。
+    /// 默认退化为旧布尔接口以保持既有测试桩向后兼容。
+    fn set_pointer_lock_mode(&self, mode: SessionPointerLockMode) -> bool {
         self.set_pointer_lock_active(mode == SessionPointerLockMode::RelativeRaw);
+        true
     }
 
     /// 调节当前远程桌面会话窗口不透明度（`0.4..=1.0`，用于小窗模式半透明悬浮）。

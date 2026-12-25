@@ -77,35 +77,44 @@ impl RemoteSessionView {
             plan.keyboard_hook_active,
             plan.keyboard_capture_system_combos,
         );
+        // 始终无条件对齐 InputBridge 捕获标志，消除去重分支与 OS 钩子状态发生漂移的可能。
+        self.input_bridge
+            .set_capturing(plan.keyboard_hook_active && plan.keyboard_capture_system_combos);
         if self.last_hook_state != Some(hook_state) {
             self.last_hook_state = Some(hook_state);
             self.bridge.set_keyboard_hook_state(
                 plan.keyboard_hook_active,
                 plan.keyboard_capture_system_combos,
             );
-            self.input_bridge
-                .set_capturing(plan.keyboard_hook_active && plan.keyboard_capture_system_combos);
         }
         if self.last_pointer_lock_mode != Some(plan.pointer_lock_mode) {
-            self.last_pointer_lock_mode = Some(plan.pointer_lock_mode);
+            let applied = self.bridge.set_pointer_lock_mode(plan.pointer_lock_mode);
+            let effective_mode = if applied || plan.pointer_lock_mode == SessionPointerLockMode::Off
+            {
+                plan.pointer_lock_mode
+            } else {
+                // 异步前台/全屏切换尚未落地导致激活失败时记录 Off，确保下一帧诚实重试。
+                SessionPointerLockMode::Off
+            };
+            self.last_pointer_lock_mode = Some(effective_mode);
             self.last_pointer_lock_state =
-                Some(plan.pointer_lock_mode == SessionPointerLockMode::RelativeRaw);
-            self.bridge.set_pointer_lock_mode(plan.pointer_lock_mode);
+                Some(effective_mode == SessionPointerLockMode::RelativeRaw);
         }
     }
 
     /// 强制解除底层 OS 系统键盘钩子与指针锁定/围栏（失焦、断线或视图销毁时调用，彻底防止钩子泄漏）。
     pub(crate) fn reset_os_input_hooks(&mut self) {
-        let off_hook = (false, self.capture_system_combos);
+        let off_hook = (false, false);
+        self.input_bridge.set_capturing(false);
         if self.last_hook_state != Some(off_hook) {
             self.last_hook_state = Some(off_hook);
-            self.bridge
-                .set_keyboard_hook_state(false, self.capture_system_combos);
+            self.bridge.set_keyboard_hook_state(false, false);
         }
         if self.last_pointer_lock_mode != Some(SessionPointerLockMode::Off) {
             self.last_pointer_lock_mode = Some(SessionPointerLockMode::Off);
             self.last_pointer_lock_state = Some(false);
-            self.bridge
+            let _ = self
+                .bridge
                 .set_pointer_lock_mode(SessionPointerLockMode::Off);
         }
     }

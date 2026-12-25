@@ -611,7 +611,7 @@ impl SessionCommandBridge for DesktopSessionBridge {
     }
     /// 兼容旧布尔锁鼠入口：统一委托给 `set_pointer_lock_mode`，确保相对位移清理与模式切换保持单一路径。
     fn set_pointer_lock_active(&self, active: bool) {
-        self.set_pointer_lock_mode(if active {
+        let _ = self.set_pointer_lock_mode(if active {
             SessionPointerLockMode::RelativeRaw
         } else {
             SessionPointerLockMode::Off
@@ -687,8 +687,8 @@ impl SessionCommandBridge for DesktopSessionBridge {
     fn supports_window_cursor_confinement(&self) -> bool {
         supports_window_confinement()
     }
-    /// 切换 OS 层指针约束模式；离开 `RelativeRaw` 时清空残留相对位移累加器，防止切回绝对/围栏模式后光标偏移。
-    fn set_pointer_lock_mode(&self, mode: SessionPointerLockMode) {
+    /// 切换 OS 层指针约束模式并返回是否实际生效；离开 `RelativeRaw` 时清空残留相对位移累加器，防止切回绝对/围栏模式后光标偏移。
+    fn set_pointer_lock_mode(&self, mode: SessionPointerLockMode) -> bool {
         let target = match mode {
             SessionPointerLockMode::Off => PointerLockMode::Off,
             SessionPointerLockMode::ConfineToWindow => PointerLockMode::ConfineToWindow,
@@ -697,7 +697,7 @@ impl SessionCommandBridge for DesktopSessionBridge {
         if target != PointerLockMode::RelativeRaw {
             self.mouse_coalescer.clear_pending_relative();
         }
-        self.pointer_lock.set_mode(target);
+        self.pointer_lock.set_mode(target)
     }
     fn set_window_opacity(&self, opacity: f32) -> Result<(), String> {
         self.set_window_opacity_impl(opacity)

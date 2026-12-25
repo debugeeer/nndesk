@@ -371,6 +371,44 @@ pub fn render(
                             .child(format!("{active_pf_count}")),
                     )
                 })
+                .when(view.window_input_lock && !view.mini_window_mode, |right| {
+                    let lock_shortcut =
+                        format_local_shortcut(LocalShortcutAction::ToggleWindowInputLock);
+                    let lock_tip = SharedString::from(crate::i18n::tf(
+                        "session.topbar.input_lock_tooltip",
+                        &[("shortcut", lock_shortcut)],
+                    ));
+                    right.child(
+                        div()
+                            .id("session-topbar-input-lock-badge")
+                            .titlebar_occlude()
+                            .h(px(20.0))
+                            .px(px(6.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(theme.accent)
+                            .bg(theme.accent_soft)
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.accent)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.selected))
+                            .tooltip(move |w, cx| Tooltip::new(lock_tip.clone()).build(w, cx))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.toggle_window_input_lock(Some(window), cx);
+                                cx.stop_propagation();
+                            }))
+                            .child(Icon::new(IconName::Lock).size(px(11.0)))
+                            .when(!compact_bar, |badge| {
+                                badge.child(crate::i18n::t("session.topbar.input_lock_tag"))
+                            }),
+                    )
+                })
                 .when(view_only && !view.mini_window_mode, |right| {
                     right.child(soft_tag(
                         theme,

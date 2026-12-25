@@ -433,6 +433,8 @@ impl RemoteSessionView {
             // 同步真实 OS 窗口激活态，供光标裁决使用（与 FullControl 门控的钩子状态解耦）。
             view.window_active = is_active;
             if !is_active {
+                // 窗口真正失活后临时释放逃生已完成，下次 Alt+Tab 切回 nnDesk 应恢复正常捕获。
+                view.input_temporarily_released = false;
                 if view.fullscreen_hud.is_active() {
                     view.close_control_center(cx);
                     view.fullscreen_hud.reset_interaction();
