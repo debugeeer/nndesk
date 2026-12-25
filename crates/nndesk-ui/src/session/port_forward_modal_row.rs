@@ -76,7 +76,12 @@ pub(super) fn render_session_rule_row(
                                 .truncate()
                                 .child(display_name),
                         )
-                        .when(is_jump, |l| l.child(soft_tag(theme, "内网跳板")))
+                        .when(is_jump, |l| {
+                            l.child(soft_tag(
+                                theme,
+                                crate::i18n::t("session.port_forward.lan_jump_tag"),
+                            ))
+                        })
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -86,7 +91,11 @@ pub(super) fn render_session_rule_row(
                                 } else {
                                     theme.muted
                                 })
-                                .child(if active { "运行中" } else { "已停止" }),
+                                .child(if active {
+                                    crate::i18n::t("session.port_forward.status_running")
+                                } else {
+                                    crate::i18n::t("session.port_forward.status_stopped")
+                                }),
                         ),
                 )
                 .child(
@@ -100,11 +109,14 @@ pub(super) fn render_session_rule_row(
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::Copy)
-                                .label("复制地址")
+                                .label(crate::i18n::t("session.port_forward.copy_address"))
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     match view.bridge.copy_to_clipboard(&local_copy) {
                                         Ok(()) => view.show_banner_note(
-                                            format!("已复制本地映射地址 {local_copy}"),
+                                            crate::i18n::tf(
+                                                "session.port_forward.copied_address_toast",
+                                                &[("addr", &local_copy)],
+                                            ),
                                             cx,
                                         ),
                                         Err(err) => view.show_error_banner(err, cx),

@@ -62,6 +62,7 @@ pub struct FileTransferView {
     pub(crate) notice_generation: u64,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) pending_root_focus: bool,
+    pub(crate) last_locale: crate::i18n::Locale,
     _appearance_sub: Subscription,
     _input_subs: Vec<Subscription>,
 }
@@ -93,10 +94,17 @@ impl FileTransferView {
             .map(|item| item.task.id)
             .collect();
 
-        let local_new_folder_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入新文件夹名称"));
-        let remote_new_folder_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入远端新文件夹名称"));
+        let last_locale = crate::i18n::current_locale();
+        let local_new_folder_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::i18n::t(
+                "tools.file_transfer.placeholder.local_new_folder",
+            ))
+        });
+        let remote_new_folder_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::i18n::t(
+                "tools.file_transfer.placeholder.remote_new_folder",
+            ))
+        });
 
         let local_mkdir_sub = cx.subscribe_in(
             &local_new_folder_input,
@@ -155,6 +163,7 @@ impl FileTransferView {
             notice_generation: 0,
             focus_handle,
             pending_root_focus: false,
+            last_locale,
             _appearance_sub: appearance_sub,
             _input_subs: vec![local_mkdir_sub, remote_mkdir_sub],
         };
@@ -288,7 +297,10 @@ fn render_titlebar(view: &FileTransferView, theme: ThemeTokens, window: &Window)
                         .text_size(px(13.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .child(format!("文件传输 · {}", view.device_name)),
+                        .child(crate::i18n::tf(
+                            "tools.file_transfer.titlebar",
+                            &[("device", &view.device_name)],
+                        )),
                 ),
         )
         .child(
@@ -315,6 +327,24 @@ impl Render for FileTransferView {
         if self.pending_root_focus {
             self.pending_root_focus = false;
             window.focus(&self.focus_handle, cx);
+        }
+        let current_locale = crate::i18n::current_locale();
+        if current_locale != self.last_locale {
+            self.last_locale = current_locale;
+            self.local_new_folder_input.update(cx, |state, cx| {
+                state.set_placeholder(
+                    crate::i18n::t("tools.file_transfer.placeholder.local_new_folder"),
+                    window,
+                    cx,
+                );
+            });
+            self.remote_new_folder_input.update(cx, |state, cx| {
+                state.set_placeholder(
+                    crate::i18n::t("tools.file_transfer.placeholder.remote_new_folder"),
+                    window,
+                    cx,
+                );
+            });
         }
         let theme = ThemeTokens::current(window, cx);
         let quick_jump_open = self.local_quick_jump_open || self.remote_quick_jump_open;

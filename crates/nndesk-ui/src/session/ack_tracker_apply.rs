@@ -18,9 +18,9 @@ use crate::{
 /// 将实际生效防窥模式转换为面向用户的中文标签，用于诚实展示被控端降级后的状态。
 fn privacy_mode_label(mode: PrivacyScreenMode) -> &'static str {
     match mode {
-        PrivacyScreenMode::Off => "防窥模式已关闭",
-        PrivacyScreenMode::BlackoutCurtain => "隐私黑屏",
-        PrivacyScreenMode::MonitorPowerOff => "关闭远端物理屏",
+        PrivacyScreenMode::Off => crate::i18n::t("session.ack.privacy_off"),
+        PrivacyScreenMode::BlackoutCurtain => crate::i18n::t("session.ack.privacy_curtain"),
+        PrivacyScreenMode::MonitorPowerOff => crate::i18n::t("session.ack.privacy_poweroff"),
     }
 }
 
@@ -46,11 +46,17 @@ impl SystemControlAckTracker {
             return AckOutcome::simple(BannerTone::Info, "");
         }
         let label = match action {
-            SystemControlKind::PrivacyScreen => "防窥模式",
-            SystemControlKind::LockRemoteInput => "远端键鼠锁定",
-            _ => "系统控制",
+            SystemControlKind::PrivacyScreen => crate::i18n::t("session.ack.label_privacy"),
+            SystemControlKind::LockRemoteInput => crate::i18n::t("session.ack.label_input_lock"),
+            _ => crate::i18n::t("session.ack.label_system_control"),
         };
-        AckOutcome::simple(BannerTone::Error, format!("{label}指令发送失败：{detail}"))
+        AckOutcome::simple(
+            BannerTone::Error,
+            crate::i18n::tf(
+                "session.ack.send_failed",
+                &[("label", label), ("detail", detail)],
+            ),
+        )
     }
 
     /// 挂载和独占屏共用回执类型。挂载确认后只等拓扑，重复回执或迟到的拔除结果不再改变本次等待。
@@ -79,24 +85,32 @@ impl SystemControlAckTracker {
                 if op.legacy_uncertain_retry {
                     return AckOutcome::simple(
                         BannerTone::Error,
-                        "旧版被控端上一防窥请求已超时，实际状态不确定；已忽略迟到回执，请重新连接对账",
+                        crate::i18n::t("session.ack.legacy_privacy_uncertain"),
                     );
                 }
                 if ack.accepted {
                     self.commit_privacy_mode(op.target);
                     let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                         match op.target {
-                            PrivacyScreenMode::Off => "防窥模式已关闭",
-                            PrivacyScreenMode::BlackoutCurtain => "隐私黑屏已开启",
-                            PrivacyScreenMode::MonitorPowerOff => "已关闭远端物理屏",
+                            PrivacyScreenMode::Off => crate::i18n::t("session.ack.privacy_off"),
+                            PrivacyScreenMode::BlackoutCurtain => {
+                                crate::i18n::t("session.ack.privacy_curtain_on")
+                            }
+                            PrivacyScreenMode::MonitorPowerOff => {
+                                crate::i18n::t("session.ack.privacy_poweroff_on")
+                            }
                         }
                         .to_owned()
                     });
                     AckOutcome::simple(BannerTone::Success, msg)
                 } else {
                     let msg = custom_detail
-                        .map(|d| format!("被控端防窥模式操作失败：{d}"))
-                        .unwrap_or_else(|| "被控端拒绝切换防窥模式".to_owned());
+                        .map(|d| {
+                            crate::i18n::tf("session.ack.privacy_failed_detail", &[("detail", d)])
+                        })
+                        .unwrap_or_else(|| {
+                            crate::i18n::t("session.ack.privacy_rejected").to_owned()
+                        });
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
@@ -114,23 +128,31 @@ impl SystemControlAckTracker {
                 if op.legacy_uncertain_retry {
                     return AckOutcome::simple(
                         BannerTone::Error,
-                        "旧版被控端上一键鼠锁定请求已超时，实际状态不确定；已忽略迟到回执，请重新连接对账",
+                        crate::i18n::t("session.ack.legacy_input_lock_uncertain"),
                     );
                 }
                 if ack.accepted {
                     self.remote_input_locked = op.target;
                     let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                         if op.target {
-                            "已锁定远端键鼠".to_owned()
+                            crate::i18n::t("session.ack.input_locked")
                         } else {
-                            "已解锁远端键鼠".to_owned()
+                            crate::i18n::t("session.ack.input_unlocked")
                         }
+                        .to_owned()
                     });
                     AckOutcome::simple(BannerTone::Success, msg)
                 } else {
                     let msg = custom_detail
-                        .map(|d| format!("锁定远端键鼠失败：{d}"))
-                        .unwrap_or_else(|| "被控端拒绝切换键鼠锁定".to_owned());
+                        .map(|d| {
+                            crate::i18n::tf(
+                                "session.ack.input_lock_failed_detail",
+                                &[("detail", d)],
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            crate::i18n::t("session.ack.input_lock_rejected").to_owned()
+                        });
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
@@ -144,16 +166,21 @@ impl SystemControlAckTracker {
                     self.host_muted = committed;
                     let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                         if committed {
-                            "已静音远端扬声器".to_owned()
+                            crate::i18n::t("session.ack.host_muted")
                         } else {
-                            "已恢复远端扬声器外放".to_owned()
+                            crate::i18n::t("session.ack.host_unmuted")
                         }
+                        .to_owned()
                     });
                     AckOutcome::simple(BannerTone::Success, msg)
                 } else {
                     let msg = custom_detail
-                        .map(|d| format!("被控端静音切换失败：{d}"))
-                        .unwrap_or_else(|| "被控端拒绝切换静音状态".to_owned());
+                        .map(|d| {
+                            crate::i18n::tf("session.ack.host_mute_failed_detail", &[("detail", d)])
+                        })
+                        .unwrap_or_else(|| {
+                            crate::i18n::t("session.ack.host_mute_rejected").to_owned()
+                        });
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
@@ -168,10 +195,11 @@ impl SystemControlAckTracker {
                         }
                         let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                             if committed {
-                                "虚拟麦克风已开启".to_owned()
+                                crate::i18n::t("session.ack.mic_on")
                             } else {
-                                "虚拟麦克风已关闭".to_owned()
+                                crate::i18n::t("session.ack.mic_off")
                             }
+                            .to_owned()
                         });
                         AckOutcome::simple(BannerTone::Success, msg)
                     } else {
@@ -188,15 +216,20 @@ impl SystemControlAckTracker {
                             if d.contains("虚拟麦克风") {
                                 d.to_owned()
                             } else {
-                                format!("虚拟麦克风已中断：{d}")
+                                crate::i18n::tf(
+                                    "session.ack.mic_interrupted_detail",
+                                    &[("detail", d)],
+                                )
                             }
                         })
-                        .unwrap_or_else(|| "虚拟麦克风运行中断，已自动关闭".to_owned());
+                        .unwrap_or_else(|| {
+                            crate::i18n::t("session.ack.mic_interrupted_default").to_owned()
+                        });
                     AckOutcome::simple(BannerTone::Error, msg)
                 } else {
                     let msg = custom_detail
-                        .map(|d| format!("虚拟麦克风切换失败：{d}"))
-                        .unwrap_or_else(|| "被控端未配置虚拟声卡或拒绝开启虚拟麦克风".to_owned());
+                        .map(|d| crate::i18n::tf("session.ack.mic_failed_detail", &[("detail", d)]))
+                        .unwrap_or_else(|| crate::i18n::t("session.ack.mic_rejected").to_owned());
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
@@ -211,10 +244,11 @@ impl SystemControlAckTracker {
                         }
                         let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                             if committed {
-                                "语音对讲已开启".to_owned()
+                                crate::i18n::t("session.ack.intercom_on")
                             } else {
-                                "语音对讲已关闭".to_owned()
+                                crate::i18n::t("session.ack.intercom_off")
                             }
+                            .to_owned()
                         });
                         AckOutcome::simple(BannerTone::Success, msg)
                     } else {
@@ -231,15 +265,24 @@ impl SystemControlAckTracker {
                             if d.contains("语音对讲") {
                                 d.to_owned()
                             } else {
-                                format!("语音对讲已中断：{d}")
+                                crate::i18n::tf(
+                                    "session.ack.intercom_interrupted_detail",
+                                    &[("detail", d)],
+                                )
                             }
                         })
-                        .unwrap_or_else(|| "语音对讲运行中断，已自动关闭".to_owned());
+                        .unwrap_or_else(|| {
+                            crate::i18n::t("session.ack.intercom_interrupted_default").to_owned()
+                        });
                     AckOutcome::simple(BannerTone::Error, msg)
                 } else {
                     let msg = custom_detail
-                        .map(|d| format!("语音对讲切换失败：{d}"))
-                        .unwrap_or_else(|| "被控端不支持或拒绝开启语音对讲".to_owned());
+                        .map(|d| {
+                            crate::i18n::tf("session.ack.intercom_failed_detail", &[("detail", d)])
+                        })
+                        .unwrap_or_else(|| {
+                            crate::i18n::t("session.ack.intercom_rejected").to_owned()
+                        });
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
@@ -253,16 +296,21 @@ impl SystemControlAckTracker {
                     self.hardware_codec_enabled = committed;
                     let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                         if committed {
-                            "本次会话已启用硬件编解码".to_owned()
+                            crate::i18n::t("session.ack.hw_codec_on")
                         } else {
-                            "本次会话已切换为软件编解码".to_owned()
+                            crate::i18n::t("session.ack.hw_codec_off")
                         }
+                        .to_owned()
                     });
                     AckOutcome::simple(BannerTone::Success, msg)
                 } else {
                     let msg = custom_detail
-                        .map(|d| format!("切换硬件编解码失败：{d}"))
-                        .unwrap_or_else(|| "被控端不支持切换硬件编解码".to_owned());
+                        .map(|d| {
+                            crate::i18n::tf("session.ack.hw_codec_failed_detail", &[("detail", d)])
+                        })
+                        .unwrap_or_else(|| {
+                            crate::i18n::t("session.ack.hw_codec_rejected").to_owned()
+                        });
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
@@ -278,7 +326,7 @@ impl SystemControlAckTracker {
                     attach.accepted = true;
                     return AckOutcome {
                         tone: BannerTone::Info,
-                        message: super::WAITING_FOR_VIRTUAL_TOPOLOGY.to_owned(),
+                        message: super::waiting_for_virtual_topology_message().to_owned(),
                         virtual_display_accepted: true,
                         displays_restored: false,
                     };
@@ -287,14 +335,23 @@ impl SystemControlAckTracker {
                 if ack.accepted {
                     AckOutcome {
                         tone: BannerTone::Success,
-                        message: custom_detail.unwrap_or("虚拟显示器已启用").to_owned(),
+                        message: custom_detail
+                            .unwrap_or_else(|| crate::i18n::t("session.ack.virtual_enabled"))
+                            .to_owned(),
                         virtual_display_accepted: true,
                         displays_restored: false,
                     }
                 } else {
                     let msg = custom_detail
-                        .map(|d| format!("启用虚拟屏失败：{d}"))
-                        .unwrap_or_else(|| "被控端不支持或拒绝创建虚拟显示器".to_owned());
+                        .map(|d| {
+                            crate::i18n::tf(
+                                "session.ack.virtual_enable_failed_detail",
+                                &[("detail", d)],
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            crate::i18n::t("session.ack.virtual_enable_rejected").to_owned()
+                        });
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
@@ -306,12 +363,20 @@ impl SystemControlAckTracker {
                 if ack.accepted {
                     AckOutcome::simple(
                         BannerTone::Success,
-                        custom_detail.unwrap_or("已单独销毁选中的虚拟显示器"),
+                        custom_detail
+                            .unwrap_or_else(|| crate::i18n::t("session.ack.virtual_detached")),
                     )
                 } else {
                     let msg = custom_detail
-                        .map(|d| format!("销毁虚拟显示器失败：{d}"))
-                        .unwrap_or_else(|| "被控端未能销毁目标虚拟显示器".to_owned());
+                        .map(|d| {
+                            crate::i18n::tf(
+                                "session.ack.virtual_detach_failed_detail",
+                                &[("detail", d)],
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            crate::i18n::t("session.ack.virtual_detach_failed_default").to_owned()
+                        });
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
@@ -322,14 +387,23 @@ impl SystemControlAckTracker {
                 if ack.accepted {
                     AckOutcome {
                         tone: BannerTone::Success,
-                        message: custom_detail.unwrap_or("已恢复物理显示器拓扑").to_owned(),
+                        message: custom_detail
+                            .unwrap_or_else(|| crate::i18n::t("session.ack.displays_restored"))
+                            .to_owned(),
                         virtual_display_accepted: false,
                         displays_restored: true,
                     }
                 } else {
                     let msg = custom_detail
-                        .map(|d| format!("恢复物理显示器失败：{d}"))
-                        .unwrap_or_else(|| "被控端未能恢复物理显示器拓扑".to_owned());
+                        .map(|d| {
+                            crate::i18n::tf(
+                                "session.ack.displays_restore_failed_detail",
+                                &[("detail", d)],
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            crate::i18n::t("session.ack.displays_restore_failed_default").to_owned()
+                        });
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
@@ -339,10 +413,12 @@ impl SystemControlAckTracker {
                 } else {
                     BannerTone::Error
                 },
-                custom_detail.unwrap_or(if ack.accepted {
-                    "已订阅独立副屏画面流"
-                } else {
-                    "订阅副屏画面流失败"
+                custom_detail.unwrap_or_else(|| {
+                    if ack.accepted {
+                        crate::i18n::t("session.ack.subscribe_display_ok")
+                    } else {
+                        crate::i18n::t("session.ack.subscribe_display_failed")
+                    }
                 }),
             ),
             SystemControlKind::UnsubscribeDisplay => AckOutcome::simple(
@@ -351,10 +427,12 @@ impl SystemControlAckTracker {
                 } else {
                     BannerTone::Error
                 },
-                custom_detail.unwrap_or(if ack.accepted {
-                    "副屏已合并回主窗口"
-                } else {
-                    "取消订阅副屏失败"
+                custom_detail.unwrap_or_else(|| {
+                    if ack.accepted {
+                        crate::i18n::t("session.ack.unsubscribe_display_ok")
+                    } else {
+                        crate::i18n::t("session.ack.unsubscribe_display_failed")
+                    }
                 }),
             ),
             SystemControlKind::DisplayMode => {
@@ -362,12 +440,20 @@ impl SystemControlAckTracker {
                 if ack.accepted {
                     AckOutcome::simple(
                         BannerTone::Success,
-                        custom_detail.unwrap_or("远端显示器分辨率已切换"),
+                        custom_detail
+                            .unwrap_or_else(|| crate::i18n::t("session.ack.display_mode_ok")),
                     )
                 } else {
                     let msg = custom_detail
-                        .map(|d| format!("切换远端分辨率失败：{d}"))
-                        .unwrap_or_else(|| "被控端不支持或拒绝切换目标分辨率".to_owned());
+                        .map(|d| {
+                            crate::i18n::tf(
+                                "session.ack.display_mode_failed_detail",
+                                &[("detail", d)],
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            crate::i18n::t("session.ack.display_mode_rejected").to_owned()
+                        });
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
@@ -376,12 +462,20 @@ impl SystemControlAckTracker {
                 if ack.accepted {
                     AckOutcome::simple(
                         BannerTone::Success,
-                        custom_detail.unwrap_or("远端显示器缩放比例已生效"),
+                        custom_detail
+                            .unwrap_or_else(|| crate::i18n::t("session.ack.display_scale_ok")),
                     )
                 } else {
                     let msg = custom_detail
-                        .map(|d| format!("修改远端缩放失败：{d}"))
-                        .unwrap_or_else(|| "被控端不支持或拒绝修改缩放比例".to_owned());
+                        .map(|d| {
+                            crate::i18n::tf(
+                                "session.ack.display_scale_failed_detail",
+                                &[("detail", d)],
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            crate::i18n::t("session.ack.display_scale_rejected").to_owned()
+                        });
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
@@ -391,10 +485,12 @@ impl SystemControlAckTracker {
                 } else {
                     BannerTone::Error
                 },
-                custom_detail.unwrap_or(if ack.accepted {
-                    "加密中转策略已生效"
-                } else {
-                    "切换加密中转失败"
+                custom_detail.unwrap_or_else(|| {
+                    if ack.accepted {
+                        crate::i18n::t("session.ack.force_relay_ok")
+                    } else {
+                        crate::i18n::t("session.ack.force_relay_failed")
+                    }
                 }),
             ),
             SystemControlKind::SelectAudioOutputDevice => AckOutcome::simple(
@@ -403,10 +499,12 @@ impl SystemControlAckTracker {
                 } else {
                     BannerTone::Error
                 },
-                custom_detail.unwrap_or(if ack.accepted {
-                    "音频输出设备已切换"
-                } else {
-                    "切换音频输出设备失败"
+                custom_detail.unwrap_or_else(|| {
+                    if ack.accepted {
+                        crate::i18n::t("session.ack.audio_output_ok")
+                    } else {
+                        crate::i18n::t("session.ack.audio_output_failed")
+                    }
                 }),
             ),
             SystemControlKind::SelectAudioInputDevice => AckOutcome::simple(
@@ -415,26 +513,36 @@ impl SystemControlAckTracker {
                 } else {
                     BannerTone::Error
                 },
-                custom_detail.unwrap_or(if ack.accepted {
-                    "麦克风输入设备已切换"
-                } else {
-                    "切换麦克风输入设备失败"
+                custom_detail.unwrap_or_else(|| {
+                    if ack.accepted {
+                        crate::i18n::t("session.ack.audio_input_ok")
+                    } else {
+                        crate::i18n::t("session.ack.audio_input_failed")
+                    }
                 }),
             ),
             SystemControlKind::ColorFormatMutualExclusion => AckOutcome::simple(
                 BannerTone::Info,
-                custom_detail.unwrap_or("锐利 4:4:4 与 10-bit HDR 硬件互斥，已自动协调色彩位深"),
+                custom_detail.unwrap_or_else(|| crate::i18n::t("session.ack.color_mutex_note")),
             ),
             SystemControlKind::LaunchApp => {
                 if ack.accepted {
                     AckOutcome::simple(
                         BannerTone::Success,
-                        custom_detail.unwrap_or("已在远端启动应用"),
+                        custom_detail
+                            .unwrap_or_else(|| crate::i18n::t("session.ack.launch_app_ok")),
                     )
                 } else {
                     let msg = custom_detail
-                        .map(|d| format!("远端启动应用失败：{d}"))
-                        .unwrap_or_else(|| "被控端拒绝启动指定应用".to_owned());
+                        .map(|d| {
+                            crate::i18n::tf(
+                                "session.ack.launch_app_failed_detail",
+                                &[("detail", d)],
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            crate::i18n::t("session.ack.launch_app_rejected").to_owned()
+                        });
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
@@ -443,23 +551,36 @@ impl SystemControlAckTracker {
             | SystemControlKind::HostServiceTakeover => self.apply_input_elevation_ack(ack, false),
             SystemControlKind::PowerAction(power) => {
                 let action_label = match power {
-                    RemotePowerAction::LockScreen => "远端锁屏",
-                    RemotePowerAction::SignOut => "注销远端会话",
-                    RemotePowerAction::Restart => "重启远端设备",
-                    RemotePowerAction::Shutdown => "关闭远端设备",
-                    RemotePowerAction::SendCtrlAltDel => "发送 Ctrl+Alt+Del",
+                    RemotePowerAction::LockScreen => crate::i18n::t("session.ack.power_lock"),
+                    RemotePowerAction::SignOut => crate::i18n::t("session.ack.power_signout"),
+                    RemotePowerAction::Restart => crate::i18n::t("session.ack.power_restart"),
+                    RemotePowerAction::Shutdown => crate::i18n::t("session.ack.power_shutdown"),
+                    RemotePowerAction::SendCtrlAltDel => crate::i18n::t("session.ack.power_cad"),
                 };
                 if ack.accepted {
                     AckOutcome::simple(
                         BannerTone::Success,
-                        custom_detail
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| format!("被控端已执行：{action_label}")),
+                        custom_detail.map(str::to_owned).unwrap_or_else(|| {
+                            crate::i18n::tf(
+                                "session.ack.power_executed",
+                                &[("action", action_label)],
+                            )
+                        }),
                     )
                 } else {
                     let msg = custom_detail
-                        .map(|d| format!("{action_label}失败：{d}"))
-                        .unwrap_or_else(|| format!("被控端拒绝执行：{action_label}"));
+                        .map(|d| {
+                            crate::i18n::tf(
+                                "session.ack.power_failed_detail",
+                                &[("action", action_label), ("detail", d)],
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            crate::i18n::tf(
+                                "session.ack.power_rejected",
+                                &[("action", action_label)],
+                            )
+                        });
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
@@ -484,9 +605,9 @@ impl SystemControlAckTracker {
                     self.privacy_outcome_unknown = false;
                     self.privacy_reconcile_seq = None;
                     let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
-                        format!(
-                            "被控端状态已同步：{}",
-                            privacy_mode_label(ack.effective_privacy_mode)
+                        crate::i18n::tf(
+                            "session.ack.privacy_synced",
+                            &[("mode", privacy_mode_label(ack.effective_privacy_mode))],
                         )
                     });
                     return AckOutcome::simple(BannerTone::Info, msg);
@@ -499,9 +620,9 @@ impl SystemControlAckTracker {
                         self.privacy_outcome_unknown = false;
                         self.privacy_reconcile_seq = None;
                         let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
-                            format!(
-                                "防窥状态已重新对账：{}",
-                                privacy_mode_label(ack.effective_privacy_mode)
+                            crate::i18n::tf(
+                                "session.ack.privacy_reconciled",
+                                &[("mode", privacy_mode_label(ack.effective_privacy_mode))],
                             )
                         });
                         return AckOutcome::simple(BannerTone::Info, msg);
@@ -520,23 +641,27 @@ impl SystemControlAckTracker {
                 self.privacy_recovery_pending = ack.recovery_pending;
                 if !ack.accepted {
                     let msg = custom_detail
-                        .map(|d| format!("被控端防窥模式操作失败：{d}"))
-                        .unwrap_or_else(|| "被控端拒绝切换防窥模式".to_owned());
+                        .map(|d| {
+                            crate::i18n::tf("session.ack.privacy_failed_detail", &[("detail", d)])
+                        })
+                        .unwrap_or_else(|| {
+                            crate::i18n::t("session.ack.privacy_rejected").to_owned()
+                        });
                     return AckOutcome::simple(BannerTone::Error, msg);
                 }
                 if ack.recovery_pending {
                     let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
-                        format!(
-                            "被控端已切换为{}，但仍有未完成的恢复责任，请确认资源已回收",
-                            privacy_mode_label(ack.effective_privacy_mode)
+                        crate::i18n::tf(
+                            "session.ack.privacy_recovery_pending",
+                            &[("mode", privacy_mode_label(ack.effective_privacy_mode))],
                         )
                     });
                     return AckOutcome::simple(BannerTone::Error, msg);
                 }
                 let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
-                    format!(
-                        "被控端已生效：{}",
-                        privacy_mode_label(ack.effective_privacy_mode)
+                    crate::i18n::tf(
+                        "session.ack.privacy_effective",
+                        &[("mode", privacy_mode_label(ack.effective_privacy_mode))],
                     )
                 });
                 AckOutcome::simple(BannerTone::Success, msg)
@@ -551,10 +676,11 @@ impl SystemControlAckTracker {
                     self.input_lock_reconcile_seq = None;
                     let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                         if ack.input_locked {
-                            "被控端键鼠锁定状态已同步：已锁定".to_owned()
+                            crate::i18n::t("session.ack.input_lock_synced_locked")
                         } else {
-                            "被控端键鼠锁定状态已同步：已解锁".to_owned()
+                            crate::i18n::t("session.ack.input_lock_synced_unlocked")
                         }
+                        .to_owned()
                     });
                     return AckOutcome::simple(BannerTone::Info, msg);
                 }
@@ -567,10 +693,11 @@ impl SystemControlAckTracker {
                         self.input_lock_reconcile_seq = None;
                         let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                             if ack.input_locked {
-                                "键鼠锁定状态已重新对账：已锁定".to_owned()
+                                crate::i18n::t("session.ack.input_lock_reconciled_locked")
                             } else {
-                                "键鼠锁定状态已重新对账：已解锁".to_owned()
+                                crate::i18n::t("session.ack.input_lock_reconciled_unlocked")
                             }
+                            .to_owned()
                         });
                         return AckOutcome::simple(BannerTone::Info, msg);
                     }
@@ -587,22 +714,30 @@ impl SystemControlAckTracker {
                 self.input_lock_recovery_pending = ack.recovery_pending;
                 if !ack.accepted {
                     let msg = custom_detail
-                        .map(|d| format!("锁定远端键鼠失败：{d}"))
-                        .unwrap_or_else(|| "被控端拒绝切换键鼠锁定".to_owned());
+                        .map(|d| {
+                            crate::i18n::tf(
+                                "session.ack.input_lock_failed_detail",
+                                &[("detail", d)],
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            crate::i18n::t("session.ack.input_lock_rejected").to_owned()
+                        });
                     return AckOutcome::simple(BannerTone::Error, msg);
                 }
                 if ack.recovery_pending {
                     let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
-                        "被控端已受理键鼠锁定请求，但物理输入锁仍存在未释放的恢复责任".to_owned()
+                        crate::i18n::t("session.ack.input_lock_recovery_pending").to_owned()
                     });
                     return AckOutcome::simple(BannerTone::Error, msg);
                 }
                 let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                     if ack.input_locked {
-                        "已锁定远端键鼠".to_owned()
+                        crate::i18n::t("session.ack.input_locked")
                     } else {
-                        "已解锁远端键鼠".to_owned()
+                        crate::i18n::t("session.ack.input_unlocked")
                     }
+                    .to_owned()
                 });
                 AckOutcome::simple(BannerTone::Success, msg)
             }

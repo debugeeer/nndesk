@@ -76,7 +76,9 @@ impl CursorOverlayStore {
         }
         let buffer =
             image::RgbaImage::from_raw(u32::from(update.width), u32::from(update.height), bgra)
-                .ok_or_else(|| "无法从光标 RGBA 载荷构造图像缓冲".to_owned())?;
+                .ok_or_else(|| {
+                    crate::i18n::t("session.video.cursor_rgba_buffer_error").to_owned()
+                })?;
         let next = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
         let painted_flag = Arc::new(AtomicBool::new(false));
         if let Some((previous, was_painted)) = self.current.replace((next, painted_flag))
@@ -168,7 +170,9 @@ impl CursorOverlayStore {
         }
         let buffer =
             image::RgbaImage::from_raw(u32::from(bitmap.width), u32::from(bitmap.height), bgra)
-                .ok_or_else(|| "无法从光标 RGBA 载荷构造图像缓冲".to_owned())?;
+                .ok_or_else(|| {
+                    crate::i18n::t("session.video.cursor_rgba_buffer_error").to_owned()
+                })?;
         let next = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
         let painted_flag = Arc::new(AtomicBool::new(false));
         if let Some((previous, was_painted)) = self.current.replace((next, painted_flag))
@@ -314,7 +318,7 @@ impl VideoFrameStore {
         packed: Vec<u8>,
     ) -> Result<Arc<RenderImage>, String> {
         let buffer = image::RgbaImage::from_raw(width, height, packed)
-            .ok_or_else(|| "无法从 BGRA 缓冲构造图像帧".to_owned())?;
+            .ok_or_else(|| crate::i18n::t("session.video.bgra_frame_buffer_error").to_owned())?;
         let next = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
         let painted_flag = Arc::new(AtomicBool::new(false));
         if let Some((previous, was_painted)) =
@@ -396,29 +400,32 @@ impl VideoFrameStore {
 /// 校验解码后 BGRA8 帧的像素格式、尺寸、行步长与缓冲区边界，返回 `(row_bytes, stride, compact_len)`。
 fn validate_bgra_frame_layout(frame: &DecodedFrame) -> Result<(usize, usize, usize), String> {
     if frame.pixel_format != PixelFormat::Bgra8 {
-        return Err(format!(
-            "Phase 1 画布仅接收 BGRA8 像素帧，收到 {:?}",
-            frame.pixel_format
+        return Err(crate::i18n::tf(
+            "session.video.unsupported_pixel_format",
+            &[("format", &format!("{:?}", frame.pixel_format))],
         ));
     }
     if frame.width == 0 || frame.height == 0 {
-        return Err("解码帧分辨率不能为 0".to_owned());
+        return Err(crate::i18n::t("session.video.zero_resolution").to_owned());
     }
     let row_bytes = (frame.width as usize)
         .checked_mul(4)
-        .ok_or_else(|| "视频帧行字节数计算溢出".to_owned())?;
+        .ok_or_else(|| crate::i18n::t("session.video.row_bytes_overflow").to_owned())?;
     let stride = (frame.stride as usize).max(row_bytes);
     let required_src = stride
         .checked_mul(frame.height as usize)
-        .ok_or_else(|| "视频帧总字节数计算溢出".to_owned())?;
+        .ok_or_else(|| crate::i18n::t("session.video.total_bytes_overflow").to_owned())?;
     if frame.data.len() < required_src {
-        return Err(format!(
-            "BGRA 帧数据不足：期望至少 {required_src} 字节，实际 {} 字节",
-            frame.data.len()
+        return Err(crate::i18n::tf(
+            "session.video.bgra_buffer_too_small",
+            &[
+                ("expected", &required_src.to_string()),
+                ("actual", &frame.data.len().to_string()),
+            ],
         ));
     }
     let compact_len = row_bytes
         .checked_mul(frame.height as usize)
-        .ok_or_else(|| "紧致帧字节数计算溢出".to_owned())?;
+        .ok_or_else(|| crate::i18n::t("session.video.compact_bytes_overflow").to_owned())?;
     Ok((row_bytes, stride, compact_len))
 }

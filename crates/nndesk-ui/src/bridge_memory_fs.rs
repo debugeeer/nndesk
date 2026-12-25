@@ -187,7 +187,7 @@ pub(in crate::bridge) fn list_fs_dir(
     let entries = fs_tree
         .get(&normalized)
         .cloned()
-        .ok_or_else(|| format!("目录不存在：{path}"))?;
+        .ok_or_else(|| crate::i18n::tf("common.memory.err_dir_not_found", &[("path", path)]))?;
     let parent = compute_parent_path(&normalized);
     Ok(FsDirectoryListing {
         path: normalized,
@@ -209,20 +209,26 @@ pub(in crate::bridge) fn create_fs_dir(
         || trimmed.contains('/')
         || trimmed.contains('\\')
     {
-        return Err("文件夹名称不合法，不能包含路径分隔符".to_owned());
+        return Err(crate::i18n::t("common.memory.err_invalid_folder_name").to_owned());
     }
     let normalized_parent = normalize_fs_path(parent_path);
     if normalized_parent.is_empty() {
-        return Err("不能在「此电脑」根视图直接新建文件夹".to_owned());
+        return Err(crate::i18n::t("common.memory.err_mkdir_in_root").to_owned());
     }
-    let children = fs_tree
-        .get_mut(&normalized_parent)
-        .ok_or_else(|| format!("父目录不存在：{parent_path}"))?;
+    let children = fs_tree.get_mut(&normalized_parent).ok_or_else(|| {
+        crate::i18n::tf(
+            "common.memory.err_parent_dir_not_found",
+            &[("path", parent_path)],
+        )
+    })?;
     if children
         .iter()
         .any(|entry| entry.name.eq_ignore_ascii_case(trimmed))
     {
-        return Err(format!("文件夹「{trimmed}」已存在"));
+        return Err(crate::i18n::tf(
+            "common.memory.err_folder_exists",
+            &[("name", trimmed)],
+        ));
     }
     let created_path = join_mock_path(&normalized_parent, trimmed);
     children.push(RemoteFsEntry {
@@ -245,14 +251,14 @@ pub(in crate::bridge) fn enqueue_dir_transfers(
     target_dir: String,
 ) -> Result<Vec<TransferProgressItem>, String> {
     if !state.devices.iter().any(|item| item.id == device_id) {
-        return Err("未找到目标设备".to_owned());
+        return Err(crate::i18n::t("common.memory.err_device_not_found").to_owned());
     }
     if source_paths.is_empty() {
-        return Err("请至少选择一个待传输文件".to_owned());
+        return Err(crate::i18n::t("common.memory.err_select_transfer_file").to_owned());
     }
     let target_trimmed = target_dir.trim();
     if target_trimmed.is_empty() {
-        return Err("目标目录不能为空".to_owned());
+        return Err(crate::i18n::t("common.memory.err_target_dir_empty").to_owned());
     }
     let now = Utc::now();
     let mut created = Vec::new();

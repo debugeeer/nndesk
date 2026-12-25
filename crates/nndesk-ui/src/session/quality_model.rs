@@ -127,13 +127,18 @@ pub fn resolve_chroma_hdr_transition(
                 turned_off_hdr = true;
             }
             let note = match (turned_off_hdr, switched_codec) {
-                (true, _) => "已开启锐利 4:4:4；与 10-bit HDR 硬件互斥，已自动关闭 HDR".to_owned(),
-                (false, true) => "已开启锐利 4:4:4，编码器已自动切换为 HEVC".to_owned(),
-                (false, false) => "已切换为锐利 4:4:4".to_owned(),
+                (true, _) => crate::i18n::t("session.quality.chroma_444_disabled_hdr").to_owned(),
+                (false, true) => {
+                    crate::i18n::t("session.quality.chroma_444_switched_hevc").to_owned()
+                }
+                (false, false) => crate::i18n::t("session.quality.chroma_444_enabled").to_owned(),
             };
             return (next, note);
         }
-        return (next, "已切换为常规 4:2:0".to_owned());
+        return (
+            next,
+            crate::i18n::t("session.quality.chroma_420_enabled").to_owned(),
+        );
     }
 
     if let Some(enable_hdr) = target_hdr {
@@ -143,7 +148,10 @@ pub fn resolve_chroma_hdr_transition(
             ColorDepth::Bit8
         };
         if !enable_hdr {
-            return (next, "已关闭 10-bit HDR".to_owned());
+            return (
+                next,
+                crate::i18n::t("session.quality.hdr_disabled").to_owned(),
+            );
         }
         let mut switched_codec = false;
         let mut downgraded_chroma = false;
@@ -156,16 +164,14 @@ pub fn resolve_chroma_hdr_transition(
             downgraded_chroma = true;
         }
         let note = match (downgraded_chroma, switched_codec) {
-            (true, _) => {
-                "已开启 10-bit HDR；与锐利 4:4:4 硬件互斥，已自动切回常规 4:2:0".to_owned()
-            }
-            (false, true) => "已开启 10-bit HDR，编码器已自动切换为 HEVC".to_owned(),
-            (false, false) => "已开启 10-bit HDR".to_owned(),
+            (true, _) => crate::i18n::t("session.quality.hdr_downgraded_chroma").to_owned(),
+            (false, true) => crate::i18n::t("session.quality.hdr_switched_hevc").to_owned(),
+            (false, false) => crate::i18n::t("session.quality.hdr_enabled").to_owned(),
         };
         return (next, note);
     }
 
-    (next, "画质配置已生效".to_owned())
+    (next, crate::i18n::t("session.quality.applied").to_owned())
 }
 
 /// 关闭「硬件编解码加速」处于软编解码模式时的能力限制统一提示文案。
@@ -188,5 +194,5 @@ pub fn guard_software_codec_profile_change(
         Some(VideoCodecKind::Hevc | VideoCodecKind::Av1)
     ) || target_chroma == Some(ChromaSubsampling::Yuv444)
         || target_hdr == Some(true);
-    disallowed.then_some(SOFTWARE_CODEC_LIMIT_NOTE)
+    disallowed.then(|| crate::i18n::t("session.quality.software_codec_limit_note"))
 }

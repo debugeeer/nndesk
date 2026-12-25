@@ -49,10 +49,10 @@ pub fn render_device_detail(
             .child(empty_state(
                 theme,
                 IconName::Monitor,
-                "尚未选择设备",
-                Some(SharedString::from(
-                    "请在左侧选择一台已配对设备，或前往“快速连接”通过 P2P 票据直连",
-                )),
+                crate::i18n::t("console.device_detail.empty_title"),
+                Some(SharedString::from(crate::i18n::t(
+                    "console.device_detail.empty_desc",
+                ))),
             ))
             .into_any_element();
     };
@@ -136,7 +136,7 @@ pub(crate) fn render_device_context_menu(
                         "dev-menu-refresh",
                         theme,
                         IconName::RefreshCw,
-                        "刷新状态",
+                        crate::i18n::t("console.device_detail.menu_refresh"),
                         None,
                         false,
                         false,
@@ -144,7 +144,11 @@ pub(crate) fn render_device_context_menu(
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.device_menu_open = false;
                         view.refresh_snapshots(cx);
-                        view.show_notice(NoticeKind::Info, "已刷新设备与局域网状态", cx);
+                        view.show_notice(
+                            NoticeKind::Info,
+                            crate::i18n::t("console.device_detail.refreshed_notice"),
+                            cx,
+                        );
                     })),
                 )
                 .child(
@@ -152,7 +156,7 @@ pub(crate) fn render_device_context_menu(
                         "dev-menu-rename",
                         theme,
                         IconName::Pencil,
-                        "重命名",
+                        crate::i18n::t("console.device_detail.menu_rename"),
                         None,
                         false,
                         false,
@@ -170,9 +174,9 @@ pub(crate) fn render_device_context_menu(
                         theme,
                         IconName::Trash,
                         if delete_disabled {
-                            "删除设备（远控中）"
+                            crate::i18n::t("console.device_detail.menu_delete_busy")
                         } else {
-                            "删除设备"
+                            crate::i18n::t("console.device_detail.menu_delete")
                         },
                         None,
                         false,
@@ -185,7 +189,7 @@ pub(crate) fn render_device_context_menu(
                         if delete_disabled {
                             view.show_notice(
                                 NoticeKind::Info,
-                                "该设备正在远控中，请先断开远控后再删除",
+                                crate::i18n::t("console.device_detail.delete_in_session_notice"),
                                 cx,
                             );
                         } else {
@@ -232,9 +236,9 @@ pub(crate) fn render_more_actions_popover(
                         theme,
                         IconName::Wifi,
                         if wake_busy {
-                            "局域网唤醒（发送中…）"
+                            crate::i18n::t("console.device_detail.menu_wol_sending")
                         } else {
-                            "局域网唤醒 (WoL)"
+                            crate::i18n::t("console.device_detail.menu_wol")
                         },
                         None,
                         false,
@@ -250,7 +254,7 @@ pub(crate) fn render_more_actions_popover(
                         if !has_wol {
                             view.show_notice(
                                 NoticeKind::Info,
-                                "该设备尚未配置 Wake-on-LAN MAC 地址",
+                                crate::i18n::t("console.device_detail.wol_unconfigured_notice"),
                                 cx,
                             );
                             return;
@@ -263,7 +267,7 @@ pub(crate) fn render_more_actions_popover(
                         "hero-more-wol-config",
                         theme,
                         IconName::Settings,
-                        "配置局域网唤醒…",
+                        crate::i18n::t("console.device_detail.menu_wol_config"),
                         None,
                         false,
                         false,
@@ -280,7 +284,7 @@ pub(crate) fn render_more_actions_popover(
                         "hero-more-restart",
                         theme,
                         IconName::RotateCw,
-                        "重启远端设备…",
+                        crate::i18n::t("console.device_detail.menu_restart"),
                         None,
                         false,
                         remote_reachable,
@@ -291,7 +295,7 @@ pub(crate) fn render_more_actions_popover(
                         if !remote_reachable {
                             view.show_notice(
                                 NoticeKind::Info,
-                                "设备当前离线，无法下发远程重启指令",
+                                crate::i18n::t("console.device_detail.offline_restart_notice"),
                                 cx,
                             );
                             return;
@@ -312,7 +316,7 @@ pub(crate) fn render_more_actions_popover(
                         "hero-more-shutdown",
                         theme,
                         IconName::Power,
-                        "关闭远端设备…",
+                        crate::i18n::t("console.device_detail.menu_shutdown"),
                         None,
                         false,
                         remote_reachable,
@@ -323,7 +327,7 @@ pub(crate) fn render_more_actions_popover(
                         if !remote_reachable {
                             view.show_notice(
                                 NoticeKind::Info,
-                                "设备当前离线，无法下发远程关机指令",
+                                crate::i18n::t("console.device_detail.offline_shutdown_notice"),
                                 cx,
                             );
                             return;

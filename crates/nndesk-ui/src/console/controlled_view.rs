@@ -129,9 +129,12 @@ pub fn render(
         partition_incoming_controllers(&view.incoming_controllers);
 
     let subtitle_text = if device_count > 0 {
-        format!("当前有 {device_count} 台设备正在控制此电脑")
+        crate::i18n::tf(
+            "console.controlled.subtitle_count",
+            &[("count", &device_count.to_string())],
+        )
     } else {
-        "当前入站远控会话已全部结束".to_owned()
+        crate::i18n::t("console.controlled.subtitle_ended").to_owned()
     };
     let timer_pill = div()
         .px(px(8.0))
@@ -172,7 +175,7 @@ pub fn render(
                             div()
                                 .text_size(theme.text_title)
                                 .font_weight(FontWeight::BOLD)
-                                .child("本机被控中"),
+                                .child(crate::i18n::t("console.controlled.title")),
                         )
                         .child(timer_pill),
                 )
@@ -194,14 +197,14 @@ pub fn render(
                         Button::new("controlled-disconnect-all")
                             .danger()
                             .small()
-                            .label("断开所有远控")
+                            .label(crate::i18n::t("console.controlled.disconnect_all"))
                             .on_click(cx.listener(|view, _, _, cx| {
                                 match view.bridge.disconnect_all_incoming_controllers() {
                                     Ok(()) => {
                                         view.refresh_snapshots(cx);
                                         view.show_notice(
                                             NoticeKind::Info,
-                                            "正在断开全部入站远控连接…",
+                                            crate::i18n::t("console.controlled.disconnecting_all"),
                                             cx,
                                         );
                                     }
@@ -224,7 +227,10 @@ pub fn render(
                         .text_color(theme.primary_foreground)
                         .hover(move |s| s.bg(theme.primary_foreground.opacity(0.26)))
                         .active(move |s| s.bg(theme.primary_foreground.opacity(0.34)))
-                        .tooltip(|window, cx| Tooltip::new("收起被控详情").build(window, cx))
+                        .tooltip(|window, cx| {
+                            Tooltip::new(crate::i18n::t("console.controlled.collapse_tooltip"))
+                                .build(window, cx)
+                        })
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.controlled_view_dismissed = true;
                             let target = view.resolve_fallback_nav();
@@ -258,16 +264,22 @@ pub fn render(
                 .child(empty_state(
                     theme,
                     IconName::Shield,
-                    "当前暂无活跃入站远控连接",
-                    Some(SharedString::from(
-                        "远端控制端断开后，本机屏幕采集与输入注入已立即停止",
-                    )),
+                    crate::i18n::t("console.controlled.empty_title"),
+                    Some(SharedString::from(crate::i18n::t(
+                        "console.controlled.empty_desc",
+                    ))),
                 )),
         );
     } else {
         for (label, group) in [
-            ("本账号设备", &same_account),
-            ("远程协助设备", &remote_assist),
+            (
+                crate::i18n::t("console.controlled.group_same_account"),
+                &same_account,
+            ),
+            (
+                crate::i18n::t("console.controlled.group_remote_assist"),
+                &remote_assist,
+            ),
         ] {
             if !group.is_empty() {
                 content = content.child(render_controller_group(label, group, theme, cx));
@@ -305,21 +317,27 @@ fn render_controller_group(
         let client_name = item.client_name.clone();
         let client_name_notice = client_name.clone();
         let mode_label = if item.access_mode == AccessMode::ViewOnly {
-            "观看模式"
+            crate::i18n::t("console.controlled.mode_view_only")
         } else {
-            "远程控制"
+            crate::i18n::t("console.controlled.mode_full_control")
         };
-        let duration_text = format!("连接时长 {}", format_duration_hms(item.connected_secs));
+        let duration_text = crate::i18n::tf(
+            "console.controlled.duration_label",
+            &[("duration", &format_duration_hms(item.connected_secs))],
+        );
 
         let kick_btn = Button::new(SharedString::from(format!("controlled-kick-{session_id}")))
             .danger()
             .xsmall()
-            .label("断开远控")
+            .label(crate::i18n::t("console.controlled.disconnect_one"))
             .on_click(cx.listener(move |view, _, _, cx| {
                 match view.bridge.disconnect_incoming_controller(session_id) {
                     Ok(()) => {
                         view.refresh_snapshots(cx);
-                        let msg = format!("已断开来自「{client_name_notice}」的远控连接");
+                        let msg = crate::i18n::tf(
+                            "console.controlled.disconnected_one",
+                            &[("name", &client_name_notice)],
+                        );
                         view.show_notice(NoticeKind::Info, msg, cx);
                     }
                     Err(err) => view.show_notice(NoticeKind::Error, err, cx),

@@ -22,9 +22,18 @@ pub(super) fn soft_actions(block: AppWindowInputBlock) -> Vec<(Action, String)> 
 /// 软恢复胶囊文案与按钮标签，保持与 `design.md` §2.3 一致；所有恢复入口只读取此单一真值。
 pub(super) fn soft_recovery_copy(block: AppWindowInputBlock) -> (&'static str, &'static str) {
     match block {
-        AppWindowInputBlock::FocusLost => ("远端窗口未激活", "继续控制"),
-        AppWindowInputBlock::Occluded => ("远端窗口被遮挡", "继续控制"),
-        AppWindowInputBlock::ObstructionPersistent => ("请在远端移开遮挡窗口", "重试"),
+        AppWindowInputBlock::FocusLost => (
+            crate::i18n::t("tools.app_window.soft_recovery.focus_lost"),
+            crate::i18n::t("tools.app_window.action.resume_control"),
+        ),
+        AppWindowInputBlock::Occluded => (
+            crate::i18n::t("tools.app_window.soft_recovery.occluded"),
+            crate::i18n::t("tools.app_window.action.resume_control"),
+        ),
+        AppWindowInputBlock::ObstructionPersistent => (
+            crate::i18n::t("tools.app_window.soft_recovery.obstruction_persistent"),
+            crate::i18n::t("tools.app_window.action.retry"),
+        ),
     }
 }
 
@@ -82,7 +91,10 @@ pub(super) fn soft_pill_copy(
     state: Option<AppWindowInputBlock>,
 ) -> (&'static str, Option<&'static str>) {
     match state {
-        None => ("正在激活…", None),
+        None => (
+            crate::i18n::t("tools.app_window.soft_recovery.activating"),
+            None,
+        ),
         Some(block) => {
             let (message, label) = soft_recovery_copy(block);
             (message, Some(label))
@@ -184,44 +196,73 @@ pub(super) fn actions(status: &Status) -> Vec<(Action, String)> {
         | Status::Reconnecting { .. }
         | Status::Launching {
             can_cancel: true, ..
-        } => (Action::Cancel, "取消"),
+        } => (
+            Action::Cancel,
+            crate::i18n::t("tools.app_window.action.cancel"),
+        ),
         Status::SelectCandidate { candidates, .. } => {
             let mut rows: Vec<_> = candidates
                 .iter()
                 .map(|candidate| {
+                    let id_str = candidate.window_id.to_string();
                     let title = if candidate.title.trim().is_empty() {
-                        format!("窗口 {}", candidate.window_id)
+                        crate::i18n::tf("tools.app_window.candidate.unnamed", &[("id", &id_str)])
                     } else {
-                        format!("{} · 窗口 {}", candidate.title, candidate.window_id)
+                        crate::i18n::tf(
+                            "tools.app_window.candidate.titled",
+                            &[("title", &candidate.title), ("id", &id_str)],
+                        )
                     };
                     (Action::Select(candidate.window_id), title)
                 })
                 .collect();
-            rows.push((Action::Cancel, "取消".into()));
+            rows.push((
+                Action::Cancel,
+                crate::i18n::t("tools.app_window.action.cancel").into(),
+            ));
             return rows;
         }
         Status::Paused {
             reason: Pause::Minimized,
             can_restore: true,
-        } => (Action::Restore, "恢复窗口"),
+        } => (
+            Action::Restore,
+            crate::i18n::t("tools.app_window.action.restore_window"),
+        ),
         Status::Paused {
             reason: Pause::Occluded | Pause::FocusLost,
             ..
-        } => (Action::Focus, "继续控制"),
+        } => (
+            Action::Focus,
+            crate::i18n::t("tools.app_window.action.resume_control"),
+        ),
         Status::Paused {
             reason: Pause::BudgetSuspended,
             ..
-        } => (Action::Focus, "激活画面"),
+        } => (
+            Action::Focus,
+            crate::i18n::t("tools.app_window.action.activate_view"),
+        ),
         Status::Paused {
             reason: Pause::CaptureError,
             ..
         }
-        | Status::Failed { .. } => (Action::Reconnect, "重新连接"),
-        Status::RemoteClosed { .. } => (Action::Relaunch, "重新打开"),
-        Status::LaunchFailed { .. } => (Action::Relaunch, "重试"),
-        Status::Conflict { .. } | Status::UpgradeRequired { .. } | Status::SessionEnded { .. } => {
-            (Action::Close, "关闭此窗口")
-        }
+        | Status::Failed { .. } => (
+            Action::Reconnect,
+            crate::i18n::t("tools.app_window.action.reconnect"),
+        ),
+        Status::RemoteClosed { .. } => (
+            Action::Relaunch,
+            crate::i18n::t("tools.app_window.action.relaunch"),
+        ),
+        Status::LaunchFailed { .. } => (
+            Action::Relaunch,
+            crate::i18n::t("tools.app_window.action.retry"),
+        ),
+        Status::Conflict { .. } | Status::UpgradeRequired { .. } | Status::SessionEnded { .. } => (
+            Action::Close,
+            crate::i18n::t("tools.app_window.action.close_window"),
+        ),
         _ => return Vec::new(),
     };
     vec![(action, label.into())]
@@ -230,19 +271,28 @@ pub(super) fn actions(status: &Status) -> Vec<(Action, String)> {
 /// 区分系统安全边界、资源暂停和可恢复遮挡，不暗示客户端可以解除远端锁定。
 fn message(status: &Status) -> (&'static str, String) {
     match status {
-        Status::Connecting { stage } => ("正在连接", stage.clone()),
-        Status::Launching { app_name, .. } => ("正在打开应用", app_name.clone()),
-        Status::SelectCandidate { app_name, .. } => ("选择要控制的窗口", app_name.clone()),
+        Status::Connecting { stage } => (
+            crate::i18n::t("tools.app_window.status.connecting"),
+            stage.clone(),
+        ),
+        Status::Launching { app_name, .. } => (
+            crate::i18n::t("tools.app_window.status.launching"),
+            app_name.clone(),
+        ),
+        Status::SelectCandidate { app_name, .. } => (
+            crate::i18n::t("tools.app_window.status.select_candidate"),
+            app_name.clone(),
+        ),
         Status::Paused { reason, .. } => (
-            "画面已暂停",
+            crate::i18n::t("tools.app_window.status.paused"),
             match reason {
-                Pause::Minimized => "远端窗口已最小化",
-                Pause::Occluded => "远端窗口被遮挡",
-                Pause::FocusLost => "远端窗口已失去焦点",
-                Pause::BudgetSuspended => "画面因资源限制暂停",
-                Pause::UacOrSecureDesktop => "远端处于安全桌面，请在远端完成确认。",
-                Pause::Locked => "远端设备已锁定，请在远端解锁。",
-                Pause::CaptureError => "无法获取远端窗口画面",
+                Pause::Minimized => crate::i18n::t("tools.app_window.pause.minimized"),
+                Pause::Occluded => crate::i18n::t("tools.app_window.pause.occluded"),
+                Pause::FocusLost => crate::i18n::t("tools.app_window.pause.focus_lost"),
+                Pause::BudgetSuspended => crate::i18n::t("tools.app_window.pause.budget_suspended"),
+                Pause::UacOrSecureDesktop => crate::i18n::t("tools.app_window.pause.uac_or_secure"),
+                Pause::Locked => crate::i18n::t("tools.app_window.pause.locked"),
+                Pause::CaptureError => crate::i18n::t("tools.app_window.pause.capture_error"),
             }
             .into(),
         ),
@@ -250,15 +300,39 @@ fn message(status: &Status) -> (&'static str, String) {
             attempt,
             max_attempts,
         } => (
-            "正在重新连接",
-            format!("第 {attempt} 次，共 {max_attempts} 次"),
+            crate::i18n::t("tools.app_window.status.reconnecting"),
+            crate::i18n::tf(
+                "tools.app_window.status.reconnecting_detail",
+                &[
+                    ("attempt", &attempt.to_string()),
+                    ("max", &max_attempts.to_string()),
+                ],
+            ),
         ),
-        Status::RemoteClosed { app_name } => ("应用已关闭", app_name.clone()),
-        Status::Conflict { message } => ("已有会话正在使用，未抢占连接", message.clone()),
-        Status::UpgradeRequired { message } => ("请先升级远端客户端", message.clone()),
-        Status::SessionEnded { message } => ("会话已结束", message.clone()),
-        Status::LaunchFailed { message } => ("应用打开失败", message.clone()),
-        Status::Failed { message } => ("无法连接应用", message.clone()),
+        Status::RemoteClosed { app_name } => (
+            crate::i18n::t("tools.app_window.status.remote_closed"),
+            app_name.clone(),
+        ),
+        Status::Conflict { message } => (
+            crate::i18n::t("tools.app_window.status.conflict"),
+            message.clone(),
+        ),
+        Status::UpgradeRequired { message } => (
+            crate::i18n::t("tools.app_window.status.upgrade_required"),
+            message.clone(),
+        ),
+        Status::SessionEnded { message } => (
+            crate::i18n::t("tools.app_window.status.session_ended"),
+            message.clone(),
+        ),
+        Status::LaunchFailed { message } => (
+            crate::i18n::t("tools.app_window.status.launch_failed"),
+            message.clone(),
+        ),
+        Status::Failed { message } => (
+            crate::i18n::t("tools.app_window.status.failed"),
+            message.clone(),
+        ),
         Status::Streaming => ("", String::new()),
     }
 }
@@ -271,7 +345,10 @@ pub(super) fn render(
 ) -> AnyElement {
     let waiting = view.waiting_for_frame();
     let (title, detail) = if waiting {
-        ("正在等待画面", String::new())
+        (
+            crate::i18n::t("tools.app_window.status.waiting_frame"),
+            String::new(),
+        )
     } else {
         message(&view.interaction.snapshot.status)
     };

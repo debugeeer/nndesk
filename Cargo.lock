@@ -6116,6 +6116,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sys-locale",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -6288,6 +6289,7 @@ dependencies = [
  "image",
  "nndesk-application",
  "nndesk-domain",
+ "serde_json",
  "tracing",
  "uuid",
 ]

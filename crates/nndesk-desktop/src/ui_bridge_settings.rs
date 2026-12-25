@@ -13,6 +13,7 @@ use nndesk_application::ports::{
     transport::RelayPolicy,
 };
 use nndesk_transport::validate_relay_policy;
+use nndesk_ui::i18n::{t, tf};
 use tracing::warn;
 
 use super::{DesktopUiBridge, await_off_gui};
@@ -39,9 +40,13 @@ impl DesktopUiBridge {
         if !(MIN_CUSTOM_RELAY_CAP_BITRATE_KBPS..=MAX_CUSTOM_RELAY_CAP_BITRATE_KBPS)
             .contains(&draft.custom_relay_cap_bitrate_kbps)
         {
-            return Err(format!(
-                "自建中继码率上限超出允许范围（{MIN_CUSTOM_RELAY_CAP_BITRATE_KBPS}..={MAX_CUSTOM_RELAY_CAP_BITRATE_KBPS} kbps）：{}",
-                draft.custom_relay_cap_bitrate_kbps
+            return Err(tf(
+                "desktop.settings.relay_bitrate_out_of_range",
+                &[
+                    ("min", &MIN_CUSTOM_RELAY_CAP_BITRATE_KBPS.to_string()),
+                    ("max", &MAX_CUSTOM_RELAY_CAP_BITRATE_KBPS.to_string()),
+                    ("value", &draft.custom_relay_cap_bitrate_kbps.to_string()),
+                ],
             ));
         }
         draft
@@ -69,9 +74,12 @@ impl DesktopUiBridge {
                         .lock()
                         .unwrap_or_else(|p| p.into_inner());
                     if cached.revision != expected_revision {
-                        return Err(format!(
-                            "设置修订号冲突：期望 #{expected_revision}，当前 #{}",
-                            cached.revision
+                        return Err(tf(
+                            "desktop.settings.revision_conflict",
+                            &[
+                                ("expected", &expected_revision.to_string()),
+                                ("current", &cached.revision.to_string()),
+                            ],
                         ));
                     }
                     cached.clone()
@@ -126,6 +134,7 @@ impl DesktopUiBridge {
             };
             self.runtime
                 .notify_theme_changed(optimistic.theme, optimistic.reduce_motion);
+            self.runtime.notify_language_changed(optimistic.language);
 
             let rt = Arc::clone(&self.runtime);
             self.runtime.runtime_handle.spawn(async move {
@@ -160,7 +169,12 @@ impl DesktopUiBridge {
                         Ok::<AutoStartMode, String>(actual)
                     })
                     .await
-                    .map_err(|err| format!("后台执行开机自启同步任务异常：{err}"))??;
+                    .map_err(|err| {
+                        tf(
+                            "desktop.settings.autostart_task_error",
+                            &[("error", &err.to_string())],
+                        )
+                    })??;
                     rollback_mode = actual_prev;
                 }
                 let saved = match rt
@@ -176,7 +190,12 @@ impl DesktopUiBridge {
                                 prefs.apply_auto_start_mode(rollback_mode)
                             })
                             .await
-                            .map_err(|e| format!("回滚开机自启同步任务异常：{e}"))
+                            .map_err(|e| {
+                                tf(
+                                    "desktop.settings.autostart_rollback_task_error",
+                                    &[("error", &e.to_string())],
+                                )
+                            })
                             .and_then(|r| r)
                             {
                                 warn!("设置写盘失败后回滚开机自启状态失败：{rollback_err}");
@@ -223,6 +242,7 @@ impl DesktopUiBridge {
                     warn!("更新局域网 mDNS 广播状态失败：{err}");
                 }
                 rt.notify_theme_changed(saved.theme, saved.reduce_motion);
+                rt.notify_language_changed(saved.language);
                 Ok(saved)
             },
         )
@@ -232,11 +252,11 @@ impl DesktopUiBridge {
     /// 待 Wave C 将 UI 调用改为后台异步后再放开。
     pub(super) fn rename_local_device_impl(&self, new_name: String) -> Result<AppSettings, String> {
         if is_real_gui_thread() {
-            return Err("本机名称修改需在后台执行器中运行，请稍后重试".to_owned());
+            return Err(t("desktop.settings.rename_requires_background").to_owned());
         }
         let trimmed = new_name.trim();
         if trimmed.is_empty() {
-            return Err("本机名称不能为空".to_owned());
+            return Err(t("desktop.settings.device_name_empty").to_owned());
         }
         let clean: String = trimmed.chars().take(64).collect();
         let sync = Arc::clone(&self.runtime.account_sync);

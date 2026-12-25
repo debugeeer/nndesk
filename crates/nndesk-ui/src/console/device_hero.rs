@@ -136,16 +136,20 @@ fn render_quick_tools_grid(
         ToolCardSpec {
             id: "hero-act-files",
             icon: IconName::FolderOpen,
-            title: "文件传输",
-            subtitle: "双栏文件管理与高速断点续传",
+            title: crate::i18n::t("console.device_hero.tool_files"),
+            subtitle: crate::i18n::t("console.device_hero.tool_files_desc"),
             active: files_opening,
             dimmed: !reachable,
-            busy_label: files_opening.then_some("打开中…"),
+            busy_label: files_opening.then(|| crate::i18n::t("console.device_hero.opening")),
         },
         theme,
         cx.listener(move |view, _, _, cx| {
             if !reachable {
-                view.show_notice(NoticeKind::Info, OFFLINE_HERO_ACTION_NOTE, cx);
+                view.show_notice(
+                    NoticeKind::Info,
+                    crate::i18n::t("console.device_hero.offline_action_note"),
+                    cx,
+                );
             } else if !files_opening {
                 view.open_file_transfer_for(device_id, cx);
             }
@@ -156,16 +160,20 @@ fn render_quick_tools_grid(
         ToolCardSpec {
             id: "hero-act-terminal",
             icon: IconName::SquareTerminal,
-            title: "远程终端",
-            subtitle: "多标签原生命令行会话",
+            title: crate::i18n::t("console.device_hero.tool_terminal"),
+            subtitle: crate::i18n::t("console.device_hero.tool_terminal_desc"),
             active: reachable && terminal_opening,
             dimmed: !reachable,
-            busy_label: terminal_opening.then_some("打开中…"),
+            busy_label: terminal_opening.then(|| crate::i18n::t("console.device_hero.opening")),
         },
         theme,
         cx.listener(move |view, _, _, cx| {
             if !reachable {
-                view.show_notice(NoticeKind::Info, OFFLINE_HERO_ACTION_NOTE, cx);
+                view.show_notice(
+                    NoticeKind::Info,
+                    crate::i18n::t("console.device_hero.offline_action_note"),
+                    cx,
+                );
             } else if !terminal_opening {
                 view.open_terminal_for(device_id, cx);
             }
@@ -176,11 +184,11 @@ fn render_quick_tools_grid(
         ToolCardSpec {
             id: "hero-act-port-forward",
             icon: IconName::Network,
-            title: "端口映射",
+            title: crate::i18n::t("console.device_hero.tool_port_forward"),
             subtitle: if reachable {
-                "安全转发远端内网服务到本地"
+                crate::i18n::t("console.device_hero.tool_port_forward_desc")
             } else {
-                "支持离线预配远端转发规则"
+                crate::i18n::t("console.device_hero.tool_port_forward_offline_desc")
             },
             active: pf_modal_active,
             dimmed: false,
@@ -200,8 +208,8 @@ fn render_quick_tools_grid(
             ToolCardSpec {
                 id: "hero-act-more",
                 icon: IconName::Power,
-                title: "电源与运维",
-                subtitle: "唤醒、重启或关闭远端设备",
+                title: crate::i18n::t("console.device_hero.tool_power"),
+                subtitle: crate::i18n::t("console.device_hero.tool_power_desc"),
                 active: view.more_actions_open,
                 dimmed: false,
                 busy_label: None,
@@ -247,7 +255,7 @@ fn render_quick_tools_grid(
                 .text_size(theme.text_sm)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)
-                .child("快捷工具"),
+                .child(crate::i18n::t("console.device_hero.quick_tools_title")),
         )
         .child(
             div()

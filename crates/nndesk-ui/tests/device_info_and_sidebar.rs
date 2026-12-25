@@ -180,7 +180,8 @@ fn device_info_view_source_contract_is_strictly_read_only() {
     let source = include_str!("../src/console/device_info_view.rs");
     assert!(source.contains("DEVICE_INFO_READ_ONLY_NOTICE"));
     assert!(source.contains("device-info-copy-endpoint"));
-    assert!(source.contains(".label(\"复制\")"));
+    assert!(source.contains("console.device_info.copy"));
+    assert_eq!(nndesk_ui::i18n::t("console.device_info.copy"), "复制");
     assert_eq!(
         source.matches("Button::new(").count(),
         1,
@@ -212,8 +213,10 @@ fn device_info_view_source_contract_is_strictly_read_only() {
 fn wave3_modal_and_rebind_ui_sources_use_nonblocking_server_first_paths() {
     let modals = include_str!("../src/console/modals.rs");
     assert!(modals.contains("background_executor()"));
-    assert!(modals.contains("保存中…"));
-    assert!(modals.contains("删除中…"));
+    assert!(modals.contains("console.modal.saving"));
+    assert!(modals.contains("console.modal.deleting"));
+    assert_eq!(nndesk_ui::i18n::t("console.modal.saving"), "保存中…");
+    assert_eq!(nndesk_ui::i18n::t("console.modal.deleting"), "删除中…");
     assert!(modals.contains("if self.rename_busy || self.delete_busy"));
     assert!(
         !modals.contains("match self.bridge.rename_device("),
@@ -226,8 +229,13 @@ fn wave3_modal_and_rebind_ui_sources_use_nonblocking_server_first_paths() {
 
     let account = include_str!("../src/console/account_view.rs");
     assert!(account.contains("account-rebind-local-host"));
-    assert!(account.contains("重新绑定本机"));
-    assert!(account.contains("绑定中…"));
+    assert!(account.contains("console.account.rebind_local_host"));
+    assert!(account.contains("console.account.rebinding"));
+    assert_eq!(
+        nndesk_ui::i18n::t("console.account.rebind_local_host"),
+        "重新绑定本机"
+    );
+    assert_eq!(nndesk_ui::i18n::t("console.account.rebinding"), "绑定中…");
     assert!(account.contains("bridge.rebind_local_host()"));
 
     let recent = include_str!("../src/console/quick_assist_recent.rs");

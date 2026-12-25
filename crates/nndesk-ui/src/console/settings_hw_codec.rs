@@ -38,6 +38,7 @@ use crate::{
             SettingStatusTone, setting_row, setting_status_colors, setting_status_indicator,
         },
     },
+    i18n::{t, tf},
     theme::ThemeTokens,
 };
 
@@ -108,9 +109,18 @@ fn busy_presentation(
     user_enabled: bool,
 ) -> HardwareCodecRowPresentation {
     let (status_label, subtitle) = match busy {
-        HardwareCodecBusyKind::Enabling => ("启用中…", "正在启用硬件编解码加速并同步后台服务…"),
-        HardwareCodecBusyKind::Disabling => ("关闭中…", "正在关闭硬件编解码加速并同步后台服务…"),
-        HardwareCodecBusyKind::Reprobing => ("检测中…", "正在检测本机与后台服务的硬件编解码能力…"),
+        HardwareCodecBusyKind::Enabling => (
+            t("settings.hw_codec.busy_enabling"),
+            t("settings.hw_codec.busy_enabling_desc"),
+        ),
+        HardwareCodecBusyKind::Disabling => (
+            t("settings.hw_codec.busy_disabling"),
+            t("settings.hw_codec.busy_disabling_desc"),
+        ),
+        HardwareCodecBusyKind::Reprobing => (
+            t("settings.hw_codec.busy_reprobing"),
+            t("settings.hw_codec.busy_reprobing_desc"),
+        ),
     };
     HardwareCodecRowPresentation {
         subtitle: subtitle.to_owned(),
@@ -129,7 +139,7 @@ fn platform_unsupported_presentation(
 ) -> HardwareCodecRowPresentation {
     HardwareCodecRowPresentation {
         subtitle: platform_unsupported_subtitle(status).to_owned(),
-        status_label: "平台暂不支持",
+        status_label: t("settings.hw_codec.status_platform_unsupported"),
         tone: HardwareCodecTone::Muted,
         switch_checked: user_enabled,
         switch_disabled: true,
@@ -178,9 +188,9 @@ pub fn describe_hardware_codec_setting(
         return HardwareCodecRowPresentation {
             subtitle: external_disable_subtitle(status).to_owned(),
             status_label: if status.mode == HardwareCodecMode::DisabledByPolicy {
-                "策略禁用"
+                t("settings.hw_codec.status_disabled_policy")
             } else {
-                "外部禁用"
+                t("settings.hw_codec.status_disabled_external")
             },
             tone: HardwareCodecTone::Muted,
             switch_checked: false,
@@ -190,13 +200,13 @@ pub fn describe_hardware_codec_setting(
     }
     if status.service_delegated && status.service_legacy_no_codec_dto {
         let subtitle = if status.hw_decoder {
-            "本机硬件解码可用；当前服务版本无法报告硬件编码能力"
+            t("settings.hw_codec.legacy_service_local_dec")
         } else {
-            "当前服务版本无法报告硬件编码能力"
+            t("settings.hw_codec.legacy_service_no_dto")
         };
         return HardwareCodecRowPresentation {
             subtitle: subtitle.to_owned(),
-            status_label: "状态未知",
+            status_label: t("settings.hw_codec.status_unknown"),
             tone: HardwareCodecTone::Muted,
             switch_checked: user_enabled,
             switch_disabled: false,
@@ -205,13 +215,13 @@ pub fn describe_hardware_codec_setting(
     }
     if status.service_delegated && !status.service_connected {
         let subtitle = if status.hw_decoder {
-            "正在同步后台系统服务硬件能力，本机解码已就绪"
+            t("settings.hw_codec.service_connecting_local_dec")
         } else {
-            "正在连接后台系统服务…"
+            t("settings.hw_codec.service_connecting")
         };
         return HardwareCodecRowPresentation {
             subtitle: subtitle.to_owned(),
-            status_label: "服务连接中",
+            status_label: t("settings.hw_codec.status_service_connecting"),
             tone: HardwareCodecTone::Muted,
             switch_checked: user_enabled,
             switch_disabled: false,
@@ -226,8 +236,8 @@ pub fn describe_hardware_codec_setting(
             platform_unsupported_presentation(status, user_enabled)
         }
         HardwareCodecMode::DisabledByUser => HardwareCodecRowPresentation {
-            subtitle: "已手动关闭硬件加速，当前使用 OpenH264 软件编解码".to_owned(),
-            status_label: "软件模式",
+            subtitle: t("settings.hw_codec.disabled_by_user_desc").to_owned(),
+            status_label: t("settings.hw_codec.status_software_mode"),
             tone: HardwareCodecTone::Muted,
             switch_checked: false,
             switch_disabled: false,
@@ -239,35 +249,34 @@ pub fn describe_hardware_codec_setting(
                 .as_deref()
                 .map(str::trim)
                 .filter(|c| !c.is_empty())
-                .map(|c| format!("（{c}）"))
+                .map(|c| tf("settings.hw_codec.fault_code_suffix", &[("code", c)]))
                 .unwrap_or_default();
+            let args = [("code_clause", code_clause.as_str())];
             let subtitle = match (status.service_delegated, status.source, status.hw_decoder) {
-                (true, HardwareCodecSource::HostService, true) => format!(
-                    "后台系统服务检测到显卡驱动异常{code_clause}，已切换软件编码，本机硬件解码可用（软编 / 硬解）"
-                ),
-                (true, HardwareCodecSource::HostService, false) => {
-                    format!("后台系统服务检测到显卡驱动异常{code_clause}，已切换软件编码")
+                (true, HardwareCodecSource::HostService, true) => {
+                    tf("settings.hw_codec.fault_service_local_dec", &args)
                 }
-                (true, HardwareCodecSource::Both, true) => format!(
-                    "本机与后台系统服务均检测到显卡驱动异常{code_clause}，已切换软件编码，本机硬件解码可用（软编 / 硬解）"
-                ),
+                (true, HardwareCodecSource::HostService, false) => {
+                    tf("settings.hw_codec.fault_service_only", &args)
+                }
+                (true, HardwareCodecSource::Both, true) => {
+                    tf("settings.hw_codec.fault_both_local_dec", &args)
+                }
                 (true, HardwareCodecSource::Both, false) => {
-                    format!("本机与后台系统服务均检测到显卡驱动异常{code_clause}，已切换软件编解码")
+                    tf("settings.hw_codec.fault_both_only", &args)
                 }
                 // P2-01：本机驱动故障 + 服务侧临时探测不可用时，source=Local（故障证据仅来自本机），
                 // hw_encoder=false 诚实反映后台编码暂不可用。文案必须区分「本机驱动崩溃」与
                 // 「后台检测未完成」，绝不把服务侧 ProbeUnavailable 升级误报为驱动崩溃。
-                (true, HardwareCodecSource::Local, _) if !status.hw_encoder => format!(
-                    "本机检测到显卡驱动异常{code_clause}，本机解码已保护降级；后台编码暂不可用，可重新检测"
-                ),
-                _ if status.hw_encoder => format!(
-                    "本机检测到显卡驱动异常{code_clause}，本机解码已回退软件；后台硬件编码可用（硬编 / 软解）"
-                ),
-                _ => format!("检测到显卡驱动异常{code_clause}，已切换软件编解码保护"),
+                (true, HardwareCodecSource::Local, _) if !status.hw_encoder => {
+                    tf("settings.hw_codec.fault_local_service_unavailable", &args)
+                }
+                _ if status.hw_encoder => tf("settings.hw_codec.fault_local_service_enc", &args),
+                _ => tf("settings.hw_codec.fault_generic", &args),
             };
             HardwareCodecRowPresentation {
                 subtitle,
-                status_label: "已保护降级",
+                status_label: t("settings.hw_codec.status_fault_fallback"),
                 tone: HardwareCodecTone::Warning,
                 switch_checked: user_enabled,
                 switch_disabled: false,
@@ -275,8 +284,8 @@ pub fn describe_hardware_codec_setting(
             }
         }
         HardwareCodecMode::NoHardwareDetected => HardwareCodecRowPresentation {
-            subtitle: "未检测到可用 GPU 硬件编解码器，当前使用软件编解码".to_owned(),
-            status_label: "软件兜底",
+            subtitle: t("settings.hw_codec.no_hw_detected_desc").to_owned(),
+            status_label: t("settings.hw_codec.status_software_fallback"),
             tone: HardwareCodecTone::Muted,
             switch_checked: user_enabled,
             switch_disabled: false,
@@ -290,20 +299,18 @@ pub fn describe_hardware_codec_setting(
                 );
             let subtitle = if service_side {
                 if status.hw_decoder {
-                    "后台系统服务检测未完成，暂用软件编码；本机硬件解码可用（软编 / 硬解），可重新检测"
-                        .to_owned()
+                    t("settings.hw_codec.probe_unavailable_service_local_dec")
                 } else {
-                    "后台系统服务检测未完成，暂用软件编码；可重新检测".to_owned()
+                    t("settings.hw_codec.probe_unavailable_service")
                 }
             } else if status.hw_encoder {
-                "本机硬件编解码检测未完成，暂用软件解码；后台硬件编码可用（硬编 / 软解），可重新检测"
-                    .to_owned()
+                t("settings.hw_codec.probe_unavailable_local_service_enc")
             } else {
-                "本机硬件编解码检测未完成，暂用软件编解码；可重新检测".to_owned()
+                t("settings.hw_codec.probe_unavailable_local")
             };
             HardwareCodecRowPresentation {
-                subtitle,
-                status_label: "检测未完成",
+                subtitle: subtitle.to_owned(),
+                status_label: t("settings.hw_codec.status_probe_incomplete"),
                 tone: HardwareCodecTone::Warning,
                 switch_checked: user_enabled,
                 switch_disabled: false,
@@ -312,16 +319,16 @@ pub fn describe_hardware_codec_setting(
         }
         HardwareCodecMode::Active => match (status.hw_encoder, status.hw_decoder) {
             (true, true) => HardwareCodecRowPresentation {
-                subtitle: "使用 GPU 硬件加速降低延迟与 CPU 占用（硬编 / 硬解）".to_owned(),
-                status_label: "已就绪",
+                subtitle: t("settings.hw_codec.active_both").to_owned(),
+                status_label: t("settings.hw_codec.status_ready"),
                 tone: HardwareCodecTone::Success,
                 switch_checked: user_enabled,
                 switch_disabled: false,
                 show_reprobe_button: false,
             },
             (true, false) => HardwareCodecRowPresentation {
-                subtitle: "硬件编码可用，主控解码暂用软件回退（硬编 / 软解）".to_owned(),
-                status_label: "部分加速",
+                subtitle: t("settings.hw_codec.active_enc_only").to_owned(),
+                status_label: t("settings.hw_codec.status_partial"),
                 tone: HardwareCodecTone::Success,
                 switch_checked: user_enabled,
                 switch_disabled: false,
@@ -329,19 +336,20 @@ pub fn describe_hardware_codec_setting(
             },
             (false, true) => HardwareCodecRowPresentation {
                 subtitle: if status.service_delegated {
-                    "后台服务暂用软件编码，本机硬件解码可用（软编 / 硬解）".to_owned()
+                    t("settings.hw_codec.active_dec_only_delegated")
                 } else {
-                    "仅本机硬件解码可用（软编 / 硬解）".to_owned()
-                },
-                status_label: "部分加速",
+                    t("settings.hw_codec.active_dec_only_local")
+                }
+                .to_owned(),
+                status_label: t("settings.hw_codec.status_partial"),
                 tone: HardwareCodecTone::Success,
                 switch_checked: user_enabled,
                 switch_disabled: false,
                 show_reprobe_button: user_enabled,
             },
             (false, false) => HardwareCodecRowPresentation {
-                subtitle: "未检测到可用 GPU 硬件编解码器，当前使用软件编解码".to_owned(),
-                status_label: "软件兜底",
+                subtitle: t("settings.hw_codec.no_hw_detected_desc").to_owned(),
+                status_label: t("settings.hw_codec.status_software_fallback"),
                 tone: HardwareCodecTone::Muted,
                 switch_checked: user_enabled,
                 switch_disabled: false,
@@ -364,30 +372,28 @@ pub fn startup_driver_fault_notice_text(status: &HardwareCodecStatusSnapshot) ->
         .as_deref()
         .map(str::trim)
         .filter(|c| !c.is_empty())
-        .map(|c| format!("（{c}）"))
+        .map(|c| tf("settings.hw_codec.fault_code_suffix", &[("code", c)]))
         .unwrap_or_default();
+    let args = [("code_clause", code_clause.as_str())];
     let message = match (status.service_delegated, status.source, status.hw_decoder) {
-        (true, HardwareCodecSource::HostService, true) => format!(
-            "后台系统服务检测到显卡驱动异常{code_clause}，已自动切换软件编码保障稳定运行（本机硬件解码仍可用），可在「设置 → 常规」查看或重新检测"
+        (true, HardwareCodecSource::HostService, true) => {
+            tf("settings.hw_codec.startup_fault_service_local_dec", &args)
+        }
+        (true, HardwareCodecSource::HostService, false) => {
+            tf("settings.hw_codec.startup_fault_service_only", &args)
+        }
+        (true, HardwareCodecSource::Both, true) => {
+            tf("settings.hw_codec.startup_fault_both_local_dec", &args)
+        }
+        (true, HardwareCodecSource::Both, false) => {
+            tf("settings.hw_codec.startup_fault_both_only", &args)
+        }
+        (true, HardwareCodecSource::Local, _) if !status.hw_encoder => tf(
+            "settings.hw_codec.startup_fault_local_service_unavailable",
+            &args,
         ),
-        (true, HardwareCodecSource::HostService, false) => format!(
-            "后台系统服务检测到显卡驱动异常{code_clause}，已自动切换软件编码保障稳定运行，可在「设置 → 常规」查看或重新检测"
-        ),
-        (true, HardwareCodecSource::Both, true) => format!(
-            "本机与后台系统服务均检测到显卡驱动异常{code_clause}，已自动切换软件编码保障稳定运行（本机硬件解码仍可用），可在「设置 → 常规」查看或重新检测"
-        ),
-        (true, HardwareCodecSource::Both, false) => format!(
-            "本机与后台系统服务均检测到显卡驱动异常{code_clause}，已自动切换软件编解码保障稳定运行，可在「设置 → 常规」查看或重新检测"
-        ),
-        (true, HardwareCodecSource::Local, _) if !status.hw_encoder => format!(
-            "本机检测到显卡驱动异常{code_clause}，本机解码已自动切换软件保障稳定启动（后台编码暂不可用），可在「设置 → 常规」查看或重新检测"
-        ),
-        _ if status.hw_encoder => format!(
-            "本机检测到显卡驱动异常{code_clause}，本机解码已自动回退软件保障稳定启动（后台硬件编码仍可用），可在「设置 → 常规」查看或重新检测"
-        ),
-        _ => format!(
-            "检测到显卡驱动异常{code_clause}，已自动切换软件编解码保障稳定启动，可在「设置 → 常规」查看或重新检测"
-        ),
+        _ if status.hw_encoder => tf("settings.hw_codec.startup_fault_local_service_enc", &args),
+        _ => tf("settings.hw_codec.startup_fault_generic", &args),
     };
     Some(message)
 }
@@ -467,16 +473,16 @@ pub(crate) fn render_hardware_codec_row(
         busy,
     );
 
-    let mut controls =
-        div()
-            .flex()
-            .items_center()
-            .gap(theme.metrics.gap)
-            .child(setting_status_indicator(
-                presentation.status_label,
-                to_setting_status_tone(presentation.tone),
-                theme,
-            ));
+    let mut controls = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(theme.metrics.gap)
+        .child(setting_status_indicator(
+            presentation.status_label,
+            to_setting_status_tone(presentation.tone),
+            theme,
+        ));
 
     if presentation.show_reprobe_button {
         controls = controls.child(
@@ -484,7 +490,7 @@ pub(crate) fn render_hardware_codec_row(
                 .ghost()
                 .small()
                 .disabled(busy.is_some())
-                .label("重新检测")
+                .label(t("settings.hw_codec.action_reprobe"))
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.reprobe_hardware_codecs_async(cx);
                 })),
@@ -501,7 +507,7 @@ pub(crate) fn render_hardware_codec_row(
     );
 
     setting_row(
-        "硬件编解码加速",
+        t("settings.hw_codec.title"),
         &presentation.subtitle,
         show_divider,
         theme,

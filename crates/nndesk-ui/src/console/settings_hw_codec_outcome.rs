@@ -5,6 +5,7 @@
 use crate::{
     bridge::{HardwareCodecMode, HardwareCodecSource, HardwareCodecStatusSnapshot},
     console::NoticeKind,
+    i18n::{t, tf},
 };
 
 /// 识别外部禁用来源与健康侧能力，避免把单侧外部禁用误报成两侧全无能力。
@@ -17,18 +18,16 @@ pub(super) fn external_disable_subtitle(status: &HardwareCodecStatusSnapshot) ->
             status.hw_decoder,
         ) {
             (true, HardwareCodecSource::HostService, _, true) => {
-                "本机硬件解码可用，后台编码受策略禁用（只读）"
+                t("settings.hw_codec.policy_disabled_service_local_dec")
             }
             (true, HardwareCodecSource::HostService, _, false) => {
-                "后台编码受策略禁用，当前使用软件编解码"
+                t("settings.hw_codec.policy_disabled_service_only")
             }
             (true, HardwareCodecSource::Local, true, _) => {
-                "本机解码受策略禁用，后台硬件编码可用（只读）"
+                t("settings.hw_codec.policy_disabled_local_service_enc")
             }
-            (true, HardwareCodecSource::Both, _, _) => {
-                "本机与后台系统服务均受策略禁用，当前使用软件编解码"
-            }
-            _ => "硬件编解码已受外部管理策略禁用，当前使用软件编解码",
+            (true, HardwareCodecSource::Both, _, _) => t("settings.hw_codec.policy_disabled_both"),
+            _ => t("settings.hw_codec.policy_disabled_generic"),
         };
     }
     match (
@@ -38,18 +37,16 @@ pub(super) fn external_disable_subtitle(status: &HardwareCodecStatusSnapshot) ->
         status.hw_decoder,
     ) {
         (true, HardwareCodecSource::HostService, _, true) => {
-            "后台系统服务已被外部禁用，本机硬件解码可用（只读）"
+            t("settings.hw_codec.ext_disabled_service_local_dec")
         }
         (true, HardwareCodecSource::HostService, _, false) => {
-            "后台系统服务已被启动参数或环境变量禁用，当前使用软件编解码"
+            t("settings.hw_codec.ext_disabled_service_only")
         }
         (true, HardwareCodecSource::Local, true, _) => {
-            "本机已被启动参数或环境变量禁用，后台硬件编码可用（只读）"
+            t("settings.hw_codec.ext_disabled_local_service_enc")
         }
-        (true, HardwareCodecSource::Both, _, _) => {
-            "本机与后台系统服务均被外部禁用，当前使用软件编解码"
-        }
-        _ => "已由启动参数或环境变量（NNDESK_DISABLE_HW_CODEC）禁用，当前使用软件编解码",
+        (true, HardwareCodecSource::Both, _, _) => t("settings.hw_codec.ext_disabled_both"),
+        _ => t("settings.hw_codec.ext_disabled_generic"),
     }
 }
 
@@ -57,15 +54,15 @@ pub(super) fn external_disable_subtitle(status: &HardwareCodecStatusSnapshot) ->
 pub(super) fn platform_unsupported_subtitle(status: &HardwareCodecStatusSnapshot) -> &'static str {
     match (status.service_delegated, status.source, status.hw_decoder) {
         (true, HardwareCodecSource::HostService, true) => {
-            "后台服务所在平台暂不支持硬件编码，本机硬件解码可用（软编 / 硬解）"
+            t("settings.hw_codec.platform_unsupported_service_local_dec")
         }
         (true, HardwareCodecSource::HostService, false) => {
-            "后台服务所在平台暂不支持硬件编码，当前使用软件编解码"
+            t("settings.hw_codec.platform_unsupported_service_only")
         }
         (true, HardwareCodecSource::Local, _) if status.hw_encoder => {
-            "本机平台暂不支持硬件解码，后台硬件编码可用（硬编 / 软解）"
+            t("settings.hw_codec.platform_unsupported_local_service_enc")
         }
-        _ => "当前平台暂不支持硬件编解码，当前使用软件编解码",
+        _ => t("settings.hw_codec.platform_unsupported_generic"),
     }
 }
 
@@ -82,73 +79,67 @@ pub fn describe_hardware_codec_outcome_notice(
     if status.service_delegated && !status.service_connected {
         return (
             NoticeKind::Info,
-            "本机检测已完成，后台系统服务尚未连接".to_owned(),
+            t("settings.hw_codec.outcome_service_disconnected").to_owned(),
         );
     }
     if status.service_delegated && status.service_legacy_no_codec_dto {
         let text = if status.hw_decoder {
-            "后台系统服务版本无法报告硬件编码能力，本机硬件解码可用"
+            t("settings.hw_codec.outcome_legacy_local_dec")
         } else {
-            "后台系统服务版本无法报告硬件编码能力，本机暂用软件解码"
+            t("settings.hw_codec.outcome_legacy_sw_dec")
         };
         return (NoticeKind::Info, text.to_owned());
     }
     match status.mode {
         HardwareCodecMode::Active => match (status.hw_encoder, status.hw_decoder) {
-            (true, true) => (NoticeKind::Success, "硬件编解码加速已就绪".to_owned()),
+            (true, true) => (
+                NoticeKind::Success,
+                t("settings.hw_codec.outcome_active_both").to_owned(),
+            ),
             (false, true) => (
                 NoticeKind::Info,
                 if status.service_delegated {
-                    "硬件加速部分可用：后台暂用软件编码，本机硬件解码可用"
+                    t("settings.hw_codec.outcome_partial_dec_delegated")
                 } else {
-                    "硬件加速部分可用：本机硬件解码可用，编码暂用软件"
+                    t("settings.hw_codec.outcome_partial_dec_local")
                 }
                 .to_owned(),
             ),
             (true, false) => (
                 NoticeKind::Info,
                 if status.service_delegated {
-                    "硬件加速部分可用：后台硬件编码可用，本机暂用软件解码"
+                    t("settings.hw_codec.outcome_partial_enc_delegated")
                 } else {
-                    "硬件加速部分可用：硬件编码可用，本机暂用软件解码"
+                    t("settings.hw_codec.outcome_partial_enc_local")
                 }
                 .to_owned(),
             ),
             (false, false) => (
                 NoticeKind::Info,
-                "未检测到可用 GPU 硬件编解码器，当前使用软件编解码".to_owned(),
+                t("settings.hw_codec.no_hw_detected_desc").to_owned(),
             ),
         },
         HardwareCodecMode::DriverFaultFallback => {
-            let code = status
+            let code_clause = status
                 .fault_code_hex
                 .as_deref()
-                .map(|c| format!("（{c}）"))
+                .map(|c| tf("settings.hw_codec.fault_code_suffix", &[("code", c)]))
                 .unwrap_or_default();
+            let args = [("code_clause", code_clause.as_str())];
             let text = match status.source {
                 HardwareCodecSource::HostService => {
-                    format!("后台系统服务检测到显卡驱动异常{code}，已切换软件编码防崩溃")
+                    tf("settings.hw_codec.outcome_fault_service", &args)
                 }
-                HardwareCodecSource::Both => {
-                    format!("本机与后台系统服务均检测到显卡驱动异常{code}，已保持软件编解码防崩溃")
-                }
-                HardwareCodecSource::Local => {
-                    format!("显卡驱动仍存在异常{code}，已保持软件编解码防崩溃")
-                }
+                HardwareCodecSource::Both => tf("settings.hw_codec.outcome_fault_both", &args),
+                HardwareCodecSource::Local => tf("settings.hw_codec.outcome_fault_local", &args),
             };
             (NoticeKind::Error, text)
         }
         HardwareCodecMode::ProbeUnavailable => {
             let text = match status.source {
-                HardwareCodecSource::HostService => {
-                    "后台系统服务硬件编解码检测暂时未完成，当前暂用软件编码"
-                }
-                HardwareCodecSource::Both => {
-                    "本机与后台系统服务硬件编解码检测暂时未完成，当前暂用软件编解码"
-                }
-                HardwareCodecSource::Local => {
-                    "硬件编解码检测暂时未完成，当前暂用软件编解码，可稍后重新检测"
-                }
+                HardwareCodecSource::HostService => t("settings.hw_codec.outcome_probe_service"),
+                HardwareCodecSource::Both => t("settings.hw_codec.outcome_probe_both"),
+                HardwareCodecSource::Local => t("settings.hw_codec.outcome_probe_local"),
             };
             (NoticeKind::Info, text.to_owned())
         }
@@ -158,30 +149,31 @@ pub fn describe_hardware_codec_outcome_notice(
         ),
         HardwareCodecMode::NoHardwareDetected => (
             NoticeKind::Info,
-            "未检测到可用 GPU 硬件编解码器，当前使用软件编解码".to_owned(),
+            t("settings.hw_codec.no_hw_detected_desc").to_owned(),
         ),
-        HardwareCodecMode::DisabledByUser => {
-            (NoticeKind::Info, "当前保持软件编解码模式".to_owned())
-        }
+        HardwareCodecMode::DisabledByUser => (
+            NoticeKind::Info,
+            t("settings.hw_codec.outcome_disabled_by_user").to_owned(),
+        ),
         HardwareCodecMode::DisabledByPolicy => {
             let text = if status.service_delegated {
                 match (status.source, status.hw_encoder, status.hw_decoder) {
                     (HardwareCodecSource::HostService, _, true) => {
-                        "硬件加速部分受限：本机硬件解码可用，后台编码受策略禁用"
+                        t("settings.hw_codec.outcome_policy_service_local_dec")
                     }
                     (HardwareCodecSource::Local, true, _) => {
-                        "硬件加速部分受限：本机解码受策略禁用，后台硬件编码可用"
+                        t("settings.hw_codec.outcome_policy_local_service_enc")
                     }
                     (HardwareCodecSource::Both, _, _) => {
-                        "本机与后台系统服务均受策略禁用，当前使用软件编解码"
+                        t("settings.hw_codec.policy_disabled_both")
                     }
                     (HardwareCodecSource::HostService, _, false) => {
-                        "后台编码受策略禁用，当前使用软件编解码"
+                        t("settings.hw_codec.policy_disabled_service_only")
                     }
-                    _ => "硬件编解码已受外部管理策略禁用，当前使用软件编解码",
+                    _ => t("settings.hw_codec.policy_disabled_generic"),
                 }
             } else {
-                "硬件编解码已受外部管理策略禁用，当前使用软件编解码"
+                t("settings.hw_codec.policy_disabled_generic")
             };
             (NoticeKind::Info, text.to_owned())
         }
@@ -189,21 +181,19 @@ pub fn describe_hardware_codec_outcome_notice(
             let text = if status.service_delegated {
                 match (status.source, status.hw_encoder, status.hw_decoder) {
                     (HardwareCodecSource::HostService, _, true) => {
-                        "硬件加速部分受限：后台系统服务已被外部禁用，本机硬件解码可用"
+                        t("settings.hw_codec.outcome_ext_service_local_dec")
                     }
                     (HardwareCodecSource::Local, true, _) => {
-                        "硬件加速部分受限：本机已被外部禁用，后台硬件编码可用"
+                        t("settings.hw_codec.outcome_ext_local_service_enc")
                     }
-                    (HardwareCodecSource::Both, _, _) => {
-                        "本机与后台系统服务均已被外部禁用，当前使用软件编解码"
-                    }
+                    (HardwareCodecSource::Both, _, _) => t("settings.hw_codec.outcome_ext_both"),
                     (HardwareCodecSource::HostService, _, false) => {
-                        "后台系统服务已被外部禁用，当前使用软件编码"
+                        t("settings.hw_codec.outcome_ext_service_only")
                     }
-                    _ => "硬件编解码加速已被启动参数或环境变量禁用，当前使用软件编解码",
+                    _ => t("settings.hw_codec.outcome_ext_generic"),
                 }
             } else {
-                "硬件编解码加速已被启动参数或环境变量禁用，当前使用软件编解码"
+                t("settings.hw_codec.outcome_ext_generic")
             };
             (NoticeKind::Info, text.to_owned())
         }

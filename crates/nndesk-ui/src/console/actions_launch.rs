@@ -33,7 +33,11 @@ impl MainConsoleView {
             .find(|item| item.id == device_id)
             .cloned()
         else {
-            self.show_notice(NoticeKind::Error, "未找到目标设备", cx);
+            self.show_notice(
+                NoticeKind::Error,
+                crate::i18n::t("console.actions.device_not_found"),
+                cx,
+            );
             return;
         };
         self.session_launching_for = Some(device_id);
@@ -49,15 +53,17 @@ impl MainConsoleView {
             Ok(()) => {
                 let count = self.bridge.active_session_count(&device_id);
                 self.active_session_counts.insert(device_id, count);
-                let mode_text = match access_mode {
-                    AccessMode::FullControl => "远控会话",
-                    AccessMode::ViewOnly => "观看模式会话",
+                let notice_text = match access_mode {
+                    AccessMode::FullControl => crate::i18n::tf(
+                        "console.actions.opening_control_session",
+                        &[("name", &device.name)],
+                    ),
+                    AccessMode::ViewOnly => crate::i18n::tf(
+                        "console.actions.opening_view_session",
+                        &[("name", &device.name)],
+                    ),
                 };
-                self.show_notice(
-                    NoticeKind::Success,
-                    format!("正在打开 {} 的{}", device.name, mode_text),
-                    cx,
-                );
+                self.show_notice(NoticeKind::Success, notice_text, cx);
                 cx.spawn(async move |this, cx| {
                     cx.background_executor()
                         .timer(Duration::from_millis(600))
@@ -91,10 +97,13 @@ impl MainConsoleView {
             .iter()
             .find(|d| d.id == device_id)
             .map(|d| d.name.clone())
-            .unwrap_or_else(|| "远端设备".to_owned());
+            .unwrap_or_else(|| crate::i18n::t("console.actions.remote_device_fallback").to_owned());
         self.show_notice(
             NoticeKind::Info,
-            format!("正在连接 {target_name} 的远程持久化终端…"),
+            crate::i18n::tf(
+                "console.actions.connecting_terminal",
+                &[("name", &target_name)],
+            ),
             cx,
         );
 
@@ -109,7 +118,10 @@ impl MainConsoleView {
                 match result {
                     Ok(()) => view.show_notice(
                         NoticeKind::Success,
-                        format!("已打开 {target_name} 的远程终端窗口"),
+                        crate::i18n::tf(
+                            "console.actions.terminal_opened",
+                            &[("name", &target_name)],
+                        ),
                         cx,
                     ),
                     Err(err) => view.show_notice(NoticeKind::Error, err, cx),
@@ -138,7 +150,13 @@ impl MainConsoleView {
                 view.file_transfer_opening_for = None;
                 match result {
                     Ok(()) => cx.notify(),
-                    Err(err) if err.contains("尚未接入独立文件传输窗口") => {
+                    Err(err)
+                        if err
+                            == crate::i18n::t(
+                                "common.bridge.err_file_transfer_window_unavailable",
+                            )
+                            || err.contains("尚未接入独立文件传输窗口") =>
+                    {
                         view.open_file_drawer(device_id, cx);
                     }
                     Err(err) => view.show_notice(NoticeKind::Error, err, cx),

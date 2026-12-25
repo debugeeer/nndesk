@@ -64,13 +64,13 @@ impl ControlCenterTab {
     ];
 
     /// 返回顶部 Segmented Control 展示的简洁中文标签。
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::Quality => "画质",
-            Self::Display => "显示",
-            Self::Audio => "音频",
-            Self::Security => "安全",
-            Self::Tools => "工具",
+            Self::Quality => crate::i18n::t("session.control_center.tab_quality"),
+            Self::Display => crate::i18n::t("session.control_center.tab_display"),
+            Self::Audio => crate::i18n::t("session.control_center.tab_audio"),
+            Self::Security => crate::i18n::t("session.control_center.tab_security"),
+            Self::Tools => crate::i18n::t("session.control_center.tab_tools"),
         }
     }
 
@@ -434,6 +434,7 @@ fn render_pinned_footer(
         .border_color(theme.border)
         .bg(theme.surface_subtle)
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap(px(6.0))
@@ -445,7 +446,7 @@ fn render_pinned_footer(
                 .child(apple_action_button(
                     "cc-footer-next-display",
                     Some(IconName::Monitor),
-                    "切下一屏",
+                    crate::i18n::t("session.control_center.footer_next_display"),
                     false,
                     !multi_display,
                     theme,
@@ -456,7 +457,7 @@ fn render_pinned_footer(
                         } else {
                             view.show_banner_with_tone(
                                 BannerTone::Info,
-                                "远端当前仅探测到单个显示器",
+                                crate::i18n::t("session.actions.single_display_only"),
                                 cx,
                             );
                         }
@@ -469,7 +470,11 @@ fn render_pinned_footer(
                     } else {
                         IconName::Maximize2
                     }),
-                    if fullscreen { "退出全屏" } else { "全屏" },
+                    if fullscreen {
+                        crate::i18n::t("session.control_center.footer_exit_fullscreen")
+                    } else {
+                        crate::i18n::t("session.control_center.footer_fullscreen")
+                    },
                     false,
                     false,
                     theme,
@@ -482,13 +487,13 @@ fn render_pinned_footer(
         .child(apple_action_button(
             "cc-footer-disconnect",
             Some(IconName::LogOut),
-            "结束远控",
+            crate::i18n::t("session.control_center.footer_disconnect"),
             true,
             false,
             theme,
             cx.listener(|view, _, _, cx| {
                 view.close_control_center(cx);
-                view.disconnect_session("用户主动结束远控", cx);
+                view.disconnect_session(crate::i18n::t("session.lifecycle.user_ended_session"), cx);
             }),
         ))
         .into_any_element()

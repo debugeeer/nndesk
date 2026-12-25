@@ -103,9 +103,15 @@ impl RemoteSessionView {
         let mut next = self.snapshot.profile.clone();
         choice.apply_to_profile(&mut next);
         let note = match choice {
-            BitrateChoice::Auto => "码率策略：自动自适应".to_owned(),
-            BitrateChoice::Preset(kbps) => format!("码率策略：{} Mbps", kbps / 1_000),
-            BitrateChoice::Custom(kbps) => format!("自定义码率已生效：{} Mbps", kbps / 1_000),
+            BitrateChoice::Auto => crate::i18n::t("session.actions.bitrate_auto").to_owned(),
+            BitrateChoice::Preset(kbps) => crate::i18n::tf(
+                "session.actions.bitrate_preset",
+                &[("mbps", &(kbps / 1_000).to_string())],
+            ),
+            BitrateChoice::Custom(kbps) => crate::i18n::tf(
+                "session.actions.bitrate_custom",
+                &[("mbps", &(kbps / 1_000).to_string())],
+            ),
         };
         let cursor_changed = self.snapshot.profile.cursor_mode != next.cursor_mode;
         match self.bridge.update_profile(next.clone()) {
@@ -166,9 +172,9 @@ impl RemoteSessionView {
                 self.force_relay_pending = Some(enabled);
                 self.show_banner_note(
                     if enabled {
-                        "正在切换至加密中转…"
+                        crate::i18n::t("session.actions.force_relay_switching")
                     } else {
-                        "正在恢复直连优先模式…"
+                        crate::i18n::t("session.actions.force_relay_restoring")
                     },
                     cx,
                 );
@@ -206,7 +212,7 @@ impl RemoteSessionView {
                         });
                         self.sync_os_input_hooks(window);
                     }
-                    self.show_banner_note("已启用高刷游戏模式（144 fps · 游戏相对锁鼠）", cx);
+                    self.show_banner_note(crate::i18n::t("session.actions.game_mode_enabled"), cx);
                 }
                 Err(err) => self.show_error_banner(err, cx),
             }
@@ -233,7 +239,7 @@ impl RemoteSessionView {
                         });
                         self.sync_os_input_hooks(window);
                     }
-                    self.show_banner_note("已退出高刷游戏模式，恢复常规串流配置", cx);
+                    self.show_banner_note(crate::i18n::t("session.actions.game_mode_disabled"), cx);
                 }
                 Err(err) => self.show_error_banner(err, cx),
             }
@@ -266,9 +272,9 @@ impl RemoteSessionView {
         let decision = self.feature_capability(SessionFeature::SystemAudio);
         if !decision.enabled {
             self.show_error_banner(
-                decision
-                    .disabled_reason
-                    .unwrap_or_else(|| "远端未就绪系统音频采集".to_owned()),
+                decision.disabled_reason.unwrap_or_else(|| {
+                    crate::i18n::t("session.actions.system_audio_unsupported").to_owned()
+                }),
                 cx,
             );
             return;
@@ -278,9 +284,9 @@ impl RemoteSessionView {
         self.apply_profile_with_note(
             next,
             if enabled {
-                "已开启播放被控端声音"
+                crate::i18n::t("session.actions.local_audio_enabled")
             } else {
-                "已静音本地播放"
+                crate::i18n::t("session.actions.local_audio_muted")
             },
             cx,
         );
@@ -363,7 +369,13 @@ impl RemoteSessionView {
         match self.bridge.select_audio_output_device(device_id.clone()) {
             Ok(()) => {
                 self.selected_output_device = device_id;
-                self.show_banner_note(format!("播放输出设备已切换为：{label}"), cx);
+                self.show_banner_note(
+                    crate::i18n::tf(
+                        "session.actions.output_device_switched",
+                        &[("label", label)],
+                    ),
+                    cx,
+                );
             }
             Err(err) => self.show_error_banner(err, cx),
         }
@@ -379,7 +391,10 @@ impl RemoteSessionView {
         match self.bridge.select_audio_input_device(device_id.clone()) {
             Ok(()) => {
                 self.selected_input_device = device_id;
-                self.show_banner_note(format!("麦克风输入设备已切换为：{label}"), cx);
+                self.show_banner_note(
+                    crate::i18n::tf("session.actions.input_device_switched", &[("label", label)]),
+                    cx,
+                );
             }
             Err(err) => self.show_error_banner(err, cx),
         }
@@ -399,7 +414,7 @@ impl RemoteSessionView {
             if !decision.enabled {
                 self.show_error_banner(
                     decision.disabled_reason.unwrap_or_else(|| {
-                        "被控端未配置虚拟麦克风声卡，请在被控端「设置 → 驱动」配置".to_owned()
+                        crate::i18n::t("session.actions.mic_missing_driver").to_owned()
                     }),
                     cx,
                 );
@@ -430,7 +445,7 @@ impl RemoteSessionView {
             if !decision.enabled {
                 self.show_error_banner(
                     decision.disabled_reason.unwrap_or_else(|| {
-                        "被控端未检测到可用扬声器输出设备，暂不支持语音对讲".to_owned()
+                        crate::i18n::t("session.actions.intercom_no_speaker").to_owned()
                     }),
                     cx,
                 );

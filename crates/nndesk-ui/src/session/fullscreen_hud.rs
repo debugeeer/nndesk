@@ -215,7 +215,7 @@ pub fn render(
                     .ghost()
                     .xsmall()
                     .icon(IconName::SlidersHorizontal)
-                    .label("控制中心")
+                    .label(crate::i18n::t("session.fullscreen.control_center"))
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.toggle_control_center(Some(window), cx);
                     })),
@@ -230,9 +230,9 @@ pub fn render(
                         IconName::Pin
                     })
                     .tooltip(if pinned {
-                        "取消固定"
+                        crate::i18n::t("session.fullscreen.unpin")
                     } else {
-                        "固定悬浮栏"
+                        crate::i18n::t("session.fullscreen.pin")
                     })
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.fullscreen_hud.toggle_pinned();
@@ -244,12 +244,15 @@ pub fn render(
                     .secondary()
                     .xsmall()
                     .icon(IconName::Minimize2)
-                    .label("退出全屏")
-                    .tooltip(format!(
-                        "退出全屏 ({} / F11)",
-                        crate::session::input_bridge::format_local_shortcut(
-                            crate::session::input_bridge::LocalShortcutAction::ToggleFullscreen,
-                        )
+                    .label(crate::i18n::t("session.fullscreen.exit"))
+                    .tooltip(crate::i18n::tf(
+                        "session.fullscreen.exit_tooltip",
+                        &[(
+                            "shortcut",
+                            crate::session::input_bridge::format_local_shortcut(
+                                crate::session::input_bridge::LocalShortcutAction::ToggleFullscreen,
+                            ),
+                        )],
                     ))
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.toggle_fullscreen(window, cx);

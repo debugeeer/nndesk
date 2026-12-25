@@ -21,6 +21,7 @@ use crate::{
         MainConsoleView, NoticeKind, SettingsSyncOperation, modals::ConsoleModal,
         settings_host_service::HostServiceActionKind,
     },
+    i18n::{apply_language_preference, t, tf},
     theme::apply_theme_preference,
 };
 
@@ -51,12 +52,14 @@ impl MainConsoleView {
                     window.appearance(),
                     cx,
                 );
+                apply_language_preference(self.settings_draft.language);
                 self.node_status = self.bridge.local_node_status();
                 self.share_ticket = self.bridge.local_share_ticket();
                 self.settings_save_error = None;
-                self.settings_status_note = Some(format!(
-                    "已自动保存（修订号 #{}）",
-                    self.settings_committed_revision
+                let rev = self.settings_committed_revision.to_string();
+                self.settings_status_note = Some(tf(
+                    "settings.status.auto_saved_revision",
+                    &[("rev", rev.as_str())],
                 ));
                 true
             }
@@ -88,7 +91,7 @@ impl MainConsoleView {
             Ok(()) => {
                 self.ui_prefs = self.bridge.ui_preferences();
                 self.settings_save_error = None;
-                self.settings_status_note = Some("已自动保存偏好设置".to_owned());
+                self.settings_status_note = Some(t("settings.status.prefs_auto_saved").to_owned());
                 true
             }
             Err(err) => {
@@ -118,6 +121,7 @@ impl MainConsoleView {
             window.appearance(),
             cx,
         );
+        apply_language_preference(self.settings_draft.language);
         match &self.settings_draft.relay_policy {
             RelayPolicy::Custom(urls) => {
                 self.editing_custom_relay = true;
@@ -156,6 +160,7 @@ impl MainConsoleView {
             }
         }
         self.settings_draft = saved;
+        apply_language_preference(self.settings_draft.language);
         self.node_status = self.bridge.local_node_status();
         self.share_ticket = self.bridge.local_share_ticket();
         self.settings_save_error = None;
@@ -188,13 +193,17 @@ impl MainConsoleView {
                 match result {
                     Ok(saved) => {
                         view.sync_settings_from_saved(saved, window, cx);
-                        view.settings_status_note = Some(format!(
-                            "已切换至自建中继（修订号 #{}）",
-                            view.settings_committed_revision
+                        let rev = view.settings_committed_revision.to_string();
+                        view.settings_status_note = Some(tf(
+                            "settings.network.switched_relay_note",
+                            &[("rev", rev.as_str())],
                         ));
                         view.show_notice(
                             NoticeKind::Success,
-                            format!("已切换并启用自建中继：{trimmed}"),
+                            tf(
+                                "settings.network.switched_relay_notice",
+                                &[("url", trimmed.as_str())],
+                            ),
                             cx,
                         );
                     }
@@ -264,13 +273,14 @@ impl MainConsoleView {
                         HostServiceActionKind::Enable => bridge.enable_host_service(),
                         HostServiceActionKind::Disable => bridge.disable_host_service(),
                         HostServiceActionKind::RetryConnect => {
-                            Err("无效的系统服务切换动作".to_owned())
+                            Err(t("settings.host_service.err_invalid_action").to_owned())
                         }
                     }
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                let restarting = matches!(&result, Ok(msg) if msg.contains("正在重启"));
+                let restarting =
+                    matches!(&result, Ok(msg) if is_host_service_restarting_message(msg));
                 if !restarting {
                     view.host_service_busy = None;
                 }
@@ -283,7 +293,7 @@ impl MainConsoleView {
                         view.settings_status_note = Some(msg.clone());
                         view.show_notice(NoticeKind::Success, msg, cx);
                     }
-                    Err(err) if err.contains("取消") => {
+                    Err(err) if is_user_cancelled_message(&err) => {
                         view.show_notice(NoticeKind::Info, err, cx);
                     }
                     Err(err) => {
@@ -321,16 +331,25 @@ impl MainConsoleView {
                         view.complete_settings_sync_operation(
                             SettingsSyncOperation::RetryHostService,
                         );
-                        view.settings_status_note = Some("已重新连接后台系统服务".to_owned());
-                        view.show_notice(NoticeKind::Success, "已重新连接后台系统服务", cx);
+                        view.settings_status_note =
+                            Some(t("settings.host_service.reconnected_notice").to_owned());
+                        view.show_notice(
+                            NoticeKind::Success,
+                            t("settings.host_service.reconnected_notice"),
+                            cx,
+                        );
                     }
                     Ok(_) => {
                         view.settings_status_note = None;
                         view.set_settings_sync_error_for_operation(
-                            "后台系统服务尚未连接".to_owned(),
+                            t("settings.host_service.not_connected_error").to_owned(),
                             SettingsSyncOperation::RetryHostService,
                         );
-                        view.show_notice(NoticeKind::Info, "后台系统服务尚未连接，请稍后重试", cx);
+                        view.show_notice(
+                            NoticeKind::Info,
+                            t("settings.host_service.not_connected_notice"),
+                            cx,
+                        );
                     }
                     Err(err) => {
                         view.settings_status_note = None;
@@ -371,7 +390,7 @@ impl MainConsoleView {
         }
         let next_name = self.rename_device_input.read(cx).value().trim().to_string();
         if next_name.is_empty() {
-            self.rename_error = Some("本机名称不能为空".to_string());
+            self.rename_error = Some(t("settings.general.rename_empty_error").to_owned());
             cx.notify();
             return;
         }
@@ -400,7 +419,10 @@ impl MainConsoleView {
                         view.refresh_snapshots(cx);
                         view.show_notice(
                             NoticeKind::Success,
-                            format!("本机名称已修改为「{}」", updated.device_name),
+                            tf(
+                                "settings.general.rename_success_notice",
+                                &[("name", updated.device_name.as_str())],
+                            ),
                             cx,
                         );
                     }
@@ -465,7 +487,11 @@ impl MainConsoleView {
             let _ = this.update(cx, |view, cx| match res {
                 Ok(transfers) => {
                     view.transfers = transfers;
-                    view.show_notice(NoticeKind::Info, "已取消文件传输任务", cx);
+                    view.show_notice(
+                        NoticeKind::Info,
+                        t("settings.transfer.cancelled_notice"),
+                        cx,
+                    );
                 }
                 Err(err) => view.show_notice(NoticeKind::Error, err, cx),
             });
@@ -475,7 +501,7 @@ impl MainConsoleView {
 
     /// 在后台线程重试失败或取消的文件传输任务并刷新任务列表。
     pub(crate) fn retry_transfer(&mut self, transfer_id: TransferId, cx: &mut Context<Self>) {
-        self.show_notice(NoticeKind::Info, "正在重试传输…", cx);
+        self.show_notice(NoticeKind::Info, t("settings.transfer.retrying_notice"), cx);
         let bridge = Arc::clone(&self.bridge);
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -489,7 +515,11 @@ impl MainConsoleView {
             let _ = this.update(cx, |view, cx| match res {
                 Ok(transfers) => {
                     view.transfers = transfers;
-                    view.show_notice(NoticeKind::Success, "已重新加入传输队列", cx);
+                    view.show_notice(
+                        NoticeKind::Success,
+                        t("settings.transfer.requeued_notice"),
+                        cx,
+                    );
                 }
                 Err(err) => view.show_notice(NoticeKind::Error, err, cx),
             });
@@ -498,9 +528,25 @@ impl MainConsoleView {
     }
 }
 
-/// 判断错误是否属于委派后台系统服务同步/连接失败而非本地偏好落盘失败。
+/// 判断启用系统服务成功提示是否表明应用正在重启切换至服务模式（兼容中英文）。
+fn is_host_service_restarting_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    msg.contains("正在重启") || lower.contains("restarting")
+}
+
+/// 判断错误文本是否属于用户主动取消 UAC 提权（兼容中英文）。
+fn is_user_cancelled_message(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    err.contains("取消") || lower.contains("cancelled") || lower.contains("canceled")
+}
+
+/// 判断错误是否属于委派后台系统服务同步/连接失败而非本地偏好落盘失败（兼容中英文）。
 fn is_delegated_service_sync_error(err: &str) -> bool {
-    err.contains("系统服务") || err.starts_with("同步「")
+    let lower = err.to_ascii_lowercase();
+    err.contains("系统服务")
+        || err.starts_with("同步「")
+        || lower.contains("system service")
+        || lower.starts_with("failed to sync ")
 }
 
 /// 判断当前中继策略是否已启用指定自建中继地址（忽略首尾空白与末尾斜杠及大小写差异）。

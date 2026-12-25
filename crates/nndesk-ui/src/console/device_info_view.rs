@@ -50,19 +50,27 @@ pub fn platform_label(platform: &str) -> &'static str {
         "linux" => "Linux",
         "android" => "Android",
         "ios" => "iOS",
-        _ => "未知",
+        _ => crate::i18n::t("console.device_info.platform_unknown"),
     }
 }
 
 /// 返回设备只读设备类型的准确中文标签，覆盖全部 `DeviceInfoKind` 变体。
 pub fn kind_label(kind: DeviceInfoKind) -> &'static str {
     match kind {
-        DeviceInfoKind::LocalHost => "本机主机",
-        DeviceInfoKind::LocalController => "本机主控端",
-        DeviceInfoKind::MobileController => "手机主控端",
-        DeviceInfoKind::BrowserController => "浏览器主控端",
-        DeviceInfoKind::DesktopController => "桌面主控端",
-        DeviceInfoKind::UnknownController => "主控端",
+        DeviceInfoKind::LocalHost => crate::i18n::t("console.device_info.kind_local_host"),
+        DeviceInfoKind::LocalController => {
+            crate::i18n::t("console.device_info.kind_local_controller")
+        }
+        DeviceInfoKind::MobileController => {
+            crate::i18n::t("console.device_info.kind_mobile_controller")
+        }
+        DeviceInfoKind::BrowserController => {
+            crate::i18n::t("console.device_info.kind_browser_controller")
+        }
+        DeviceInfoKind::DesktopController => {
+            crate::i18n::t("console.device_info.kind_desktop_controller")
+        }
+        DeviceInfoKind::UnknownController => crate::i18n::t("console.device_info.kind_controller"),
     }
 }
 
@@ -74,23 +82,31 @@ pub fn role_label(item: &DeviceInfoItem) -> &'static str {
             DeviceInfoKind::LocalHost | DeviceInfoKind::LocalController
         )
     {
-        return "本机";
+        return crate::i18n::t("console.device_info.role_local");
     }
     match item.kind {
-        DeviceInfoKind::MobileController => "手机主控端",
-        DeviceInfoKind::BrowserController => "浏览器主控端",
-        DeviceInfoKind::DesktopController => "桌面主控端",
-        DeviceInfoKind::UnknownController => "主控端",
-        DeviceInfoKind::LocalHost | DeviceInfoKind::LocalController => "本机",
+        DeviceInfoKind::MobileController => {
+            crate::i18n::t("console.device_info.kind_mobile_controller")
+        }
+        DeviceInfoKind::BrowserController => {
+            crate::i18n::t("console.device_info.kind_browser_controller")
+        }
+        DeviceInfoKind::DesktopController => {
+            crate::i18n::t("console.device_info.kind_desktop_controller")
+        }
+        DeviceInfoKind::UnknownController => crate::i18n::t("console.device_info.kind_controller"),
+        DeviceInfoKind::LocalHost | DeviceInfoKind::LocalController => {
+            crate::i18n::t("console.device_info.role_local")
+        }
     }
 }
 
 /// 返回在线状态的中文标签，区分在线、离线与未知三态。
 pub fn status_label(online: Option<bool>) -> &'static str {
     match online {
-        Some(true) => "在线",
-        Some(false) => "离线",
-        None => "状态未知",
+        Some(true) => crate::i18n::t("console.device_info.status_online"),
+        Some(false) => crate::i18n::t("console.device_info.status_offline"),
+        None => crate::i18n::t("console.device_info.status_unknown"),
     }
 }
 
@@ -258,7 +274,7 @@ fn render_readonly_notice(theme: ThemeTokens) -> AnyElement {
                 .size(px(14.0))
                 .text_color(theme.accent),
         )
-        .child(DEVICE_INFO_READ_ONLY_NOTICE)
+        .child(crate::i18n::t("console.device_info.read_only_notice"))
         .into_any_element()
 }
 
@@ -324,15 +340,27 @@ fn render_metadata_card(
 ) -> AnyElement {
     let mut specs: Vec<(&'static str, String, bool)> = vec![
         (
-            "平台系统",
+            crate::i18n::t("console.device_info.field_platform"),
             platform_label(&item.platform).to_string(),
             false,
         ),
-        ("设备类型", kind_label(item.kind).to_string(), false),
-        ("在线状态", status_label(item.online).to_string(), false),
+        (
+            crate::i18n::t("console.device_info.field_type"),
+            kind_label(item.kind).to_string(),
+            false,
+        ),
+        (
+            crate::i18n::t("console.device_info.field_status"),
+            status_label(item.online).to_string(),
+            false,
+        ),
     ];
     if let Some(ts) = item.last_seen_at {
-        specs.push(("最近在线时间", format_last_seen(ts), false));
+        specs.push((
+            crate::i18n::t("console.device_info.field_last_seen"),
+            format_last_seen(ts),
+            false,
+        ));
     }
     if let Some(mode) = item
         .service_mode_summary
@@ -340,7 +368,11 @@ fn render_metadata_card(
         .map(str::trim)
         .filter(|mode| !mode.is_empty())
     {
-        specs.push(("运行模式", mode.to_string(), false));
+        specs.push((
+            crate::i18n::t("console.device_info.field_mode"),
+            mode.to_string(),
+            false,
+        ));
     }
 
     let mut rows = div().flex().flex_col();
@@ -373,9 +405,13 @@ fn render_metadata_card(
                         .ghost()
                         .xsmall()
                         .icon(IconName::Copy)
-                        .label("复制")
+                        .label(crate::i18n::t("console.device_info.copy"))
                         .on_click(cx.listener(move |view, _, _, cx| {
-                            view.copy_text(&copy_text, "已复制 EndpointId", cx);
+                            view.copy_text(
+                                &copy_text,
+                                crate::i18n::t("console.device_info.copied_endpoint"),
+                                cx,
+                            );
                         })),
                 ),
         ),
@@ -387,7 +423,13 @@ fn render_metadata_card(
         .map(str::trim)
         .filter(|relay| !relay.is_empty())
     {
-        rows = rows.child(meta_row(theme, "中继地址", relay.to_string(), true, false));
+        rows = rows.child(meta_row(
+            theme,
+            crate::i18n::t("console.device_info.field_relay"),
+            relay.to_string(),
+            true,
+            false,
+        ));
     }
     if !item.direct_addrs.is_empty() {
         let joined = item
@@ -398,7 +440,13 @@ fn render_metadata_card(
             .collect::<Vec<_>>()
             .join(" · ");
         if !joined.is_empty() {
-            rows = rows.child(meta_row(theme, "直连地址", joined, true, false));
+            rows = rows.child(meta_row(
+                theme,
+                crate::i18n::t("console.device_info.field_direct_addrs"),
+                joined,
+                true,
+                false,
+            ));
         }
     }
 
@@ -430,10 +478,10 @@ pub fn render(
         None => div().flex().flex_col().child(empty_state(
             theme,
             IconName::Info,
-            DEVICE_INFO_EMPTY_TITLE,
-            Some(SharedString::from(
-                "设备可能已从账号设备列表移除或已解绑，请在左侧重新选择设备",
-            )),
+            crate::i18n::t("console.device_info.empty_title"),
+            Some(SharedString::from(crate::i18n::t(
+                "console.device_info.empty_desc",
+            ))),
         )),
     };
 

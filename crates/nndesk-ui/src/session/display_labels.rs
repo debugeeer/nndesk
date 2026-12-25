@@ -88,17 +88,24 @@ pub fn format_display_tab_title(
     is_exclusive_virtual: bool,
 ) -> String {
     if is_exclusive_virtual {
-        return "独占虚拟屏".to_owned();
+        return crate::i18n::t("session.display_labels.exclusive_virtual").to_owned();
     }
     if display.is_virtual {
-        return format!("虚拟屏 {}", virtual_ordinal.max(1));
+        return crate::i18n::tf(
+            "session.display_labels.virtual_n",
+            &[("n", &virtual_ordinal.max(1).to_string())],
+        );
     }
     let base = display_tab_label(display);
-    if base.starts_with("显示屏 ") {
+    let prefix = format!("{} ", crate::i18n::t("session.display_labels.display_word"));
+    if base.starts_with(&prefix) {
         return base;
     }
-    let num = list_index.saturating_add(1);
-    format!("显示屏 {num} ({base})")
+    let num = list_index.saturating_add(1).to_string();
+    crate::i18n::tf(
+        "session.display_labels.display_n_model",
+        &[("num", &num), ("model", &base)],
+    )
 }
 
 /// 格式化单块显示器友好标签：虚拟屏默认返回 `独占虚拟屏`，Win32 内核路径 `\\.\DISPLAY<N>` 及通用占位名
@@ -109,10 +116,10 @@ pub fn display_tab_label(display: &DisplayDescriptor) -> String {
         if let Some(rest) = display.name.trim().strip_prefix("虚拟屏") {
             let suffix = rest.trim();
             if !suffix.is_empty() {
-                return format!("虚拟屏 {suffix}");
+                return crate::i18n::tf("session.display_labels.virtual_n", &[("n", suffix)]);
             }
         }
-        return "独占虚拟屏".to_owned();
+        return crate::i18n::t("session.display_labels.exclusive_virtual").to_owned();
     }
     let edid_model = display
         .model_name
@@ -121,9 +128,12 @@ pub fn display_tab_label(display: &DisplayDescriptor) -> String {
     let trimmed = display.name.trim();
     if let Some((num, tail)) = parse_generic_display_name(trimmed, display.id) {
         if let Some(model) = edid_model.or_else(|| extract_clean_model_suffix(tail)) {
-            return format!("显示屏 {num} ({model})");
+            return crate::i18n::tf(
+                "session.display_labels.display_n_model",
+                &[("num", &num), ("model", model)],
+            );
         }
-        return format!("显示屏 {num}");
+        return crate::i18n::tf("session.display_labels.display_n", &[("num", &num)]);
     }
     edid_model.unwrap_or(trimmed).to_owned()
 }

@@ -34,34 +34,38 @@ pub fn parse_wol_form(
 ) -> Result<WakeOnLanConfig, String> {
     let mac_trimmed = mac_raw.trim();
     if mac_trimmed.is_empty() {
-        return Err("请输入 MAC 地址（格式 AA:BB:CC:DD:EE:FF）".to_string());
+        return Err(crate::i18n::t("console.wol.err_mac_empty").to_string());
     }
-    let mac_address =
-        MacAddress::parse(mac_trimmed).map_err(|err| format!("MAC 地址无效：{err}"))?;
+    let mac_address = MacAddress::parse(mac_trimmed).map_err(|err| {
+        crate::i18n::tf("console.wol.err_mac_invalid", &[("err", &err.to_string())])
+    })?;
     let broadcast = broadcast_raw.trim();
     if broadcast.is_empty() {
-        return Err("广播地址不能为空".to_string());
+        return Err(crate::i18n::t("console.wol.err_broadcast_empty").to_string());
     }
     broadcast
         .parse::<Ipv4Addr>()
-        .map_err(|_| "广播地址格式无效，请输入 IPv4 地址（如 255.255.255.255）".to_string())?;
+        .map_err(|_| crate::i18n::t("console.wol.err_broadcast_invalid").to_string())?;
     let port_trimmed = port_raw.trim();
     if port_trimmed.is_empty() {
-        return Err("UDP 端口不能为空".to_string());
+        return Err(crate::i18n::t("console.wol.err_port_empty").to_string());
     }
     let port = port_trimmed
         .parse::<u16>()
         .ok()
         .filter(|port| *port >= 1)
-        .ok_or_else(|| "UDP 端口必须是 1–65535 之间的整数".to_string())?;
+        .ok_or_else(|| crate::i18n::t("console.wol.err_port_invalid").to_string())?;
     let config = WakeOnLanConfig {
         mac_address,
         broadcast_addr: broadcast.to_string(),
         port,
     };
-    config
-        .validate()
-        .map_err(|err| format!("WoL 配置无效：{err}"))?;
+    config.validate().map_err(|err| {
+        crate::i18n::tf(
+            "console.wol.err_config_invalid",
+            &[("err", &err.to_string())],
+        )
+    })?;
     Ok(config)
 }
 
@@ -81,7 +85,7 @@ pub(crate) fn render_wol_modal_card(
         .iter()
         .find(|device| device.id == device_id)
         .map(|device| device.name.clone())
-        .unwrap_or_else(|| "目标设备".to_string());
+        .unwrap_or_else(|| crate::i18n::t("console.wol.target_device_fallback").to_string());
 
     popup_surface(theme, px(420.0))
         .id("console-wol-modal")
@@ -91,7 +95,7 @@ pub(crate) fn render_wol_modal_card(
             theme,
             IconName::Wifi,
             theme.accent,
-            "配置局域网唤醒 (WoL)",
+            crate::i18n::t("console.wol.modal_title"),
             "modal-wol-close",
             busy,
             cx,
@@ -100,8 +104,9 @@ pub(crate) fn render_wol_modal_card(
             div()
                 .text_size(theme.text_xs)
                 .text_color(theme.muted)
-                .child(format!(
-                    "为「{device_name}」配置 MAC 地址、广播地址与 UDP 端口；仅离线时用于发送唤醒魔术包。"
+                .child(crate::i18n::tf(
+                    "console.wol.modal_desc",
+                    &[("name", &device_name)],
                 )),
         )
         .child(
@@ -113,7 +118,7 @@ pub(crate) fn render_wol_modal_card(
                     div()
                         .text_size(theme.text_xs)
                         .text_color(theme.muted)
-                        .child("MAC 地址"),
+                        .child(crate::i18n::t("console.wol.field_mac")),
                 )
                 .child(
                     Input::new(&view.wol_mac_input)
@@ -130,7 +135,7 @@ pub(crate) fn render_wol_modal_card(
                     div()
                         .text_size(theme.text_xs)
                         .text_color(theme.muted)
-                        .child("广播地址"),
+                        .child(crate::i18n::t("console.wol.field_broadcast")),
                 )
                 .child(
                     Input::new(&view.wol_broadcast_input)
@@ -147,7 +152,7 @@ pub(crate) fn render_wol_modal_card(
                     div()
                         .text_size(theme.text_xs)
                         .text_color(theme.muted)
-                        .child("UDP 端口（1–65535）"),
+                        .child(crate::i18n::t("console.wol.field_port")),
                 )
                 .child(
                     Input::new(&view.wol_port_input)
@@ -161,7 +166,11 @@ pub(crate) fn render_wol_modal_card(
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(Icon::new(IconName::CircleAlert).small().text_color(theme.danger))
+                    .child(
+                        Icon::new(IconName::CircleAlert)
+                            .small()
+                            .text_color(theme.danger),
+                    )
                     .child(
                         div()
                             .id("modal-wol-error")
@@ -185,7 +194,7 @@ pub(crate) fn render_wol_modal_card(
                     Button::new("modal-wol-clear")
                         .small()
                         .disabled(busy)
-                        .label("清除 WoL")
+                        .label(crate::i18n::t("console.wol.clear_button"))
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.clear_wol_config(target_id, cx);
                         })),
@@ -199,7 +208,7 @@ pub(crate) fn render_wol_modal_card(
                             Button::new("modal-wol-cancel")
                                 .small()
                                 .disabled(busy)
-                                .label("取消")
+                                .label(crate::i18n::t("console.wol.cancel"))
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.close_modal(cx);
                                 })),
@@ -209,7 +218,11 @@ pub(crate) fn render_wol_modal_card(
                                 .primary()
                                 .small()
                                 .disabled(busy)
-                                .label(if busy { "保存中…" } else { "保存配置" })
+                                .label(if busy {
+                                    crate::i18n::t("console.wol.saving")
+                                } else {
+                                    crate::i18n::t("console.wol.save_button")
+                                })
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     view.submit_wol_config(target_id, cx);
                                 })),

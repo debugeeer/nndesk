@@ -139,7 +139,7 @@ impl InMemoryUiBridge {
         let mut guard = self
             .state
             .lock()
-            .map_err(|_| "内部状态锁不可用".to_owned())?;
+            .map_err(|_| crate::i18n::t("common.memory.err_state_lock_poisoned").to_owned())?;
         f(&mut guard)
     }
 
@@ -159,7 +159,7 @@ impl InMemoryUiBridge {
         let guard = self
             .state
             .lock()
-            .map_err(|_| "内部状态锁不可用".to_owned())?;
+            .map_err(|_| crate::i18n::t("common.memory.err_state_lock_poisoned").to_owned())?;
         f(&guard)
     }
 
@@ -171,7 +171,7 @@ impl InMemoryUiBridge {
                 .iter()
                 .any(|d| d.id == device_id)
                 .then_some(())
-                .ok_or_else(|| "未找到目标设备".to_owned())
+                .ok_or_else(|| crate::i18n::t("common.memory.err_device_not_found").to_owned())
         })
     }
 
@@ -186,13 +186,16 @@ impl InMemoryUiBridge {
                 return Err(err);
             }
             if guard.settings.revision != expected_revision {
-                return Err(format!(
-                    "配置版本冲突（期望 {}，当前 {}），请重试",
-                    expected_revision, guard.settings.revision
+                return Err(crate::i18n::tf(
+                    "common.memory.err_settings_revision_conflict",
+                    &[
+                        ("expected", &expected_revision.to_string()),
+                        ("current", &guard.settings.revision.to_string()),
+                    ],
                 ));
             }
             if matches!(&draft.relay_policy, RelayPolicy::Custom(urls) if urls.is_empty()) {
-                return Err("自定义私有中继列表不能为空".to_owned());
+                return Err(crate::i18n::t("common.memory.err_custom_relay_list_empty").to_owned());
             }
             draft.revision = expected_revision.saturating_add(1);
             guard.settings = draft.clone();
@@ -402,7 +405,7 @@ impl InMemoryUiBridge {
                 .transfers
                 .iter_mut()
                 .find(|entry| entry.task.id == transfer_id)
-                .ok_or_else(|| "未找到目标传输任务".to_owned())?;
+                .ok_or_else(|| crate::i18n::t("common.memory.err_transfer_not_found").to_owned())?;
             let now = Utc::now();
             if item.task.state == TransferState::Queued {
                 item.task
@@ -424,7 +427,7 @@ impl InMemoryUiBridge {
                 .transfers
                 .iter_mut()
                 .find(|entry| entry.task.id == transfer_id)
-                .ok_or_else(|| "未找到目标传输任务".to_owned())?;
+                .ok_or_else(|| crate::i18n::t("common.memory.err_transfer_not_found").to_owned())?;
             let now = Utc::now();
             if item.task.state == TransferState::Queued {
                 item.task

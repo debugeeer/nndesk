@@ -54,7 +54,7 @@ pub trait UiAppBridge: Send + Sync {
         &self,
         _device_id: DeviceId,
     ) -> Result<Vec<RemoteAppCatalogEntry>, String> {
-        Err("远端版本不支持单应用目录，请升级".to_owned())
+        Err(crate::i18n::t("common.bridge.err_remote_app_catalog_unsupported").to_owned())
     }
     /// 旧桥也能提供稳定标识，不能凭空补全窗口或运行状态。
     fn list_remote_apps_v2(
@@ -81,7 +81,7 @@ pub trait UiAppBridge: Send + Sync {
         _mode: QuickAppLaunchMode,
         _apps: Vec<QuickLaunchApp>,
     ) -> Result<Device, String> {
-        Err("当前环境不支持批量添加应用".into())
+        Err(crate::i18n::t("common.bridge.err_batch_add_apps_unsupported").into())
     }
 
     /// 仅传当前模式的行主键，避免覆盖另一模式的并发修改。
@@ -91,7 +91,7 @@ pub trait UiAppBridge: Send + Sync {
         _mode: QuickAppLaunchMode,
         _ordered_ids: Vec<Uuid>,
     ) -> Result<Device, String> {
-        Err("当前环境不支持应用排序".into())
+        Err(crate::i18n::t("common.bridge.err_reorder_apps_unsupported").into())
     }
 
     /// 设备偏好独立于应用列表，空列表也需记忆。
@@ -100,7 +100,7 @@ pub trait UiAppBridge: Send + Sync {
         _device_id: DeviceId,
         _mode: QuickAppLaunchMode,
     ) -> Result<(), String> {
-        Err("当前环境不支持保存应用页签".into())
+        Err(crate::i18n::t("common.bridge.err_save_app_tab_unsupported").into())
     }
 
     /// 单独窗口不可隐式降级成整桌面会话。
@@ -109,7 +109,7 @@ pub trait UiAppBridge: Send + Sync {
         _device_id: DeviceId,
         _app: QuickLaunchApp,
     ) -> Result<(), String> {
-        Err("单独打开尚不可用：未接入独立窗口会话管理器".into())
+        Err(crate::i18n::t("common.bridge.err_standalone_app_unavailable").into())
     }
 
     /// 返回本机节点状态胶囊数据与 `EndpointIdentity`。
@@ -140,7 +140,7 @@ pub trait UiAppBridge: Send + Sync {
     }
     /// 主动断开单个正在远控本机的入站会话。
     fn disconnect_incoming_controller(&self, _session_id: SessionId) -> Result<(), String> {
-        Err("当前无匹配的入站远控会话可断开".to_owned())
+        Err(crate::i18n::t("common.bridge.err_no_matching_incoming_session").to_owned())
     }
     /// 主动断开全部正在远控本机的入站会话。
     fn disconnect_all_incoming_controllers(&self) -> Result<(), String> {
@@ -160,7 +160,7 @@ pub trait UiAppBridge: Send + Sync {
     fn rename_local_device(&self, new_name: String) -> Result<AppSettings, String> {
         let trimmed = new_name.trim();
         if trimmed.is_empty() {
-            return Err("本机名称不能为空".to_owned());
+            return Err(crate::i18n::t("common.bridge.err_local_name_empty").to_owned());
         }
         let mut draft = self.settings();
         let rev = draft.revision;
@@ -197,7 +197,7 @@ pub trait UiAppBridge: Send + Sync {
         _wol: Option<WakeOnLanConfig>,
         _context: DeviceActionContext,
     ) -> Result<Device, String> {
-        Err("当前环境不支持配置 WoL".to_string())
+        Err(crate::i18n::t("common.bridge.err_wol_config_unsupported").to_string())
     }
     /// 新增或更新指定设备的快速启动预设。
     fn upsert_preset(
@@ -225,10 +225,10 @@ pub trait UiAppBridge: Send + Sync {
     fn cancel_transfer(&self, transfer_id: TransferId) -> Result<(), String>;
     /// 暂停/恢复进行中的文件传输任务。
     fn pause_transfer(&self, _transfer_id: TransferId) -> Result<(), String> {
-        Err("当前传输通道暂不支持中途暂停，可先取消后重试".to_owned())
+        Err(crate::i18n::t("common.bridge.err_transfer_pause_unsupported").to_owned())
     }
     fn resume_transfer(&self, _transfer_id: TransferId) -> Result<(), String> {
-        Err("当前传输通道暂不支持恢复暂停任务".to_owned())
+        Err(crate::i18n::t("common.bridge.err_transfer_resume_unsupported").to_owned())
     }
     /// 重试已失败或已取消的文件传输任务。
     fn retry_transfer(&self, transfer_id: TransferId) -> Result<TransferProgressItem, String>;
@@ -238,11 +238,11 @@ pub trait UiAppBridge: Send + Sync {
     }
     /// 聚焦并前置展示指定设备已打开的远控会话窗口。
     fn focus_device_session(&self, _device_id: &DeviceId) -> Result<(), String> {
-        Err("当前未找到该设备的活跃远控窗口".to_owned())
+        Err(crate::i18n::t("common.bridge.err_no_active_device_window").to_owned())
     }
     /// 断开指定设备的全部活跃远控会话并清理窗口与传输资源。
     fn disconnect_device_sessions(&self, _device_id: &DeviceId) -> Result<(), String> {
-        Err("当前无活跃远控会话可断开".to_owned())
+        Err(crate::i18n::t("common.bridge.err_no_active_session_to_disconnect").to_owned())
     }
     /// 读取持久化的最近远程协助目标列表。
     fn recent_assist_targets(&self) -> Vec<String> {
@@ -263,7 +263,7 @@ pub trait UiAppBridge: Send + Sync {
         _username: &str,
         _password: &str,
     ) -> Result<AccountSessionSnapshot, String> {
-        Err("当前尚未接入自建服务器客户端，可先在设置→网络配置服务器或使用 P2P 直连".to_owned())
+        Err(crate::i18n::t("common.bridge.err_server_client_unconfigured_login").to_owned())
     }
     /// 在自建 `nndesk-server` 注册新账号并登录；邀请注册时携带可选邀请码。
     fn register_account(
@@ -273,9 +273,9 @@ pub trait UiAppBridge: Send + Sync {
         _password: &str,
         _invite_code: Option<&str>,
     ) -> Result<AccountSessionSnapshot, RegistrationError> {
-        Err(RegistrationError::other(
-            "当前尚未接入自建服务器客户端，暂无法在线注册账号",
-        ))
+        Err(RegistrationError::other(crate::i18n::t(
+            "common.bridge.err_server_client_unconfigured_register",
+        )))
     }
     /// 退出当前自建服务器账号并清理本地会话令牌。
     fn logout_account(&self) -> Result<(), String> {
@@ -283,11 +283,11 @@ pub trait UiAppBridge: Send + Sync {
     }
     /// 立即向自建服务器同步账号下已绑定设备列表，返回同步到的设备数量。
     fn sync_account_devices(&self) -> Result<usize, String> {
-        Err("请先登录自建服务器账号后再同步设备".to_owned())
+        Err(crate::i18n::t("common.bridge.err_sign_in_before_sync").to_owned())
     }
     /// 探测自建 `nndesk-server` HTTP 连通性、往返延迟与中继节点状态。
     fn test_server_connection(&self, _server_url: &str) -> Result<ServerProbeResult, String> {
-        Err("当前未接入服务器连通性探测服务".to_owned())
+        Err(crate::i18n::t("common.bridge.err_server_probe_unavailable").to_owned())
     }
     /// 只读探测自建 `nndesk-server` 注册策略（`registration_mode`）与内置中继通告；
     /// 严禁修改本地中继偏好、持久化会话或接管证书提示。
@@ -295,7 +295,7 @@ pub trait UiAppBridge: Send + Sync {
         &self,
         _server_url: &str,
     ) -> Result<ServerProbeResult, String> {
-        Err("当前未接入服务器注册策略探测服务".to_owned())
+        Err(crate::i18n::t("common.bridge.err_registration_policy_probe_unavailable").to_owned())
     }
     /// 读取扩展界面偏好配置。
     fn ui_preferences(&self) -> UiExtraPreferences {
@@ -330,7 +330,7 @@ pub trait UiAppBridge: Send + Sync {
     }
     /// 安全写入固定无人值守访问密码。
     fn set_unattended_password(&self, _password: &str) -> Result<(), String> {
-        Err("当前尚未接入加密 Vault 无人值守密码保存服务".to_owned())
+        Err(crate::i18n::t("common.bridge.err_vault_unattended_unavailable").to_owned())
     }
     /// 带操作 ID 提交无人值守密码；返回 `true` 表示已同步完成，`false` 表示等待异步回执。
     /// 默认桥接沿用同步旧接口，桌面端再覆盖为 GUI 异步、测试线程同步的实现。
@@ -378,7 +378,7 @@ pub trait UiAppBridge: Send + Sync {
         _remote_host: String,
         _remote_port: u16,
     ) -> Result<PortForwardRuleView, String> {
-        Err("当前尚未接入端口映射隧道服务".to_owned())
+        Err(crate::i18n::t("common.bridge.err_port_forward_unavailable").to_owned())
     }
 
     /// 新增并立即激活一条可选自定义规则名称的本地到远端 TCP 端口映射规则（默认回退 `add_port_forward_rule`）。
@@ -400,19 +400,19 @@ pub trait UiAppBridge: Send + Sync {
         _rule_id: Uuid,
         _enabled: bool,
     ) -> Result<PortForwardRuleView, String> {
-        Err("当前尚未接入端口映射隧道服务".to_owned())
+        Err(crate::i18n::t("common.bridge.err_port_forward_unavailable").to_owned())
     }
 
     /// 停止并删除指定端口映射规则。
     fn remove_port_forward_rule(&self, _rule_id: Uuid) -> Result<(), String> {
-        Err("当前尚未接入端口映射隧道服务".to_owned())
+        Err(crate::i18n::t("common.bridge.err_port_forward_unavailable").to_owned())
     }
 
     /// 一键切换并持久化应用自建私有中继地址。
     fn apply_custom_relay(&self, relay_url: &str) -> Result<AppSettings, String> {
         let trimmed = relay_url.trim();
         if trimmed.is_empty() {
-            return Err("自建中继地址不能为空".to_owned());
+            return Err(crate::i18n::t("common.bridge.err_custom_relay_empty").to_owned());
         }
         let mut next = self.settings();
         let expected_revision = next.revision;
@@ -434,7 +434,7 @@ pub trait UiAppBridge: Send + Sync {
 
     /// 打开对应权限的操作系统设置面板。
     fn open_permission_settings(&self, _permission: &str) -> Result<(), String> {
-        Err("当前平台尚未接入系统权限设置跳转，请手动在系统设置中授予权限".to_owned())
+        Err(crate::i18n::t("common.bridge.err_permission_settings_unavailable").to_owned())
     }
 
     /// 新增或更新指定设备的快速启动远端应用。
@@ -443,12 +443,12 @@ pub trait UiAppBridge: Send + Sync {
         _device_id: DeviceId,
         _app: QuickLaunchApp,
     ) -> Result<Device, String> {
-        Err("当前尚未接入快速启动应用保存服务".to_owned())
+        Err(crate::i18n::t("common.bridge.err_quick_app_save_unavailable").to_owned())
     }
 
     /// 从设备簿移除指定设备的快速启动远端应用。
     fn remove_quick_app(&self, _device_id: DeviceId, _app_id: Uuid) -> Result<Device, String> {
-        Err("当前尚未接入快速启动应用删除服务".to_owned())
+        Err(crate::i18n::t("common.bridge.err_quick_app_remove_unavailable").to_owned())
     }
 
     /// 查询目标设备已安装的桌面应用列表。
@@ -461,17 +461,17 @@ pub trait UiAppBridge: Send + Sync {
 
     /// 一键连接并在目标设备上启动指定的快速启动应用。
     fn launch_quick_app(&self, _device_id: DeviceId, _app: QuickLaunchApp) -> Result<(), String> {
-        Err("当前尚未接入远程快速启动应用服务".to_owned())
+        Err(crate::i18n::t("common.bridge.err_quick_app_launch_unavailable").to_owned())
     }
 
     /// 打开指定设备的独立双栏文件传输窗口。
     fn open_file_transfer_window(&self, _device_id: DeviceId) -> Result<(), String> {
-        Err("当前尚未接入独立文件传输窗口".to_owned())
+        Err(crate::i18n::t("common.bridge.err_file_transfer_window_unavailable").to_owned())
     }
 
     /// 返回本机主机名。
     fn local_hostname(&self) -> String {
-        "本机".to_owned()
+        crate::i18n::t("common.local_machine").to_owned()
     }
 
     /// 列出本机“此电脑”盘符与常用快捷目录。
@@ -486,12 +486,12 @@ pub trait UiAppBridge: Send + Sync {
 
     /// 在本机指定父目录下新建子文件夹。
     fn create_local_dir(&self, _parent_path: &str, _name: &str) -> Result<String, String> {
-        Err("当前尚未接入本机目录创建服务".to_owned())
+        Err(crate::i18n::t("common.bridge.err_local_mkdir_unavailable").to_owned())
     }
 
     /// 列出远端设备“此电脑”盘符与常用快捷目录。
     fn list_remote_roots(&self, _device_id: DeviceId) -> Result<FsDirectoryListing, String> {
-        Err("当前尚未接入远端文件浏览服务".to_owned())
+        Err(crate::i18n::t("common.bridge.err_remote_fs_browse_unavailable").to_owned())
     }
 
     /// 列出远端设备指定目录下的直接子条目。
@@ -500,7 +500,7 @@ pub trait UiAppBridge: Send + Sync {
         _device_id: DeviceId,
         _path: &str,
     ) -> Result<FsDirectoryListing, String> {
-        Err("当前尚未接入远端文件浏览服务".to_owned())
+        Err(crate::i18n::t("common.bridge.err_remote_fs_browse_unavailable").to_owned())
     }
 
     /// 读取应用内签名自更新状态快照。
@@ -509,11 +509,11 @@ pub trait UiAppBridge: Send + Sync {
     }
     /// 触发一次异步签名更新清单检查。
     fn check_for_updates(&self) -> Result<(), String> {
-        Err("当前构建尚未接入应用内更新服务".to_owned())
+        Err(crate::i18n::t("common.bridge.err_update_service_unavailable").to_owned())
     }
     /// 开始下载并校验最近一次检查命中的更新归档包。
     fn download_update(&self) -> Result<(), String> {
-        Err("当前无待下载的更新版本".to_owned())
+        Err(crate::i18n::t("common.bridge.err_no_update_to_download").to_owned())
     }
     /// 取消进行中的更新包下载。
     fn cancel_update_download(&self) -> Result<(), String> {
@@ -521,11 +521,11 @@ pub trait UiAppBridge: Send + Sync {
     }
     /// 应用已完成验签与解压的更新载荷并重启应用。
     fn install_update_and_restart(&self) -> Result<(), String> {
-        Err("当前无已就绪的更新包可供安装".to_owned())
+        Err(crate::i18n::t("common.bridge.err_no_update_ready_to_install").to_owned())
     }
     /// 在系统默认浏览器中打开官方 GitHub Releases 发布页。
     fn open_releases_page(&self) -> Result<(), String> {
-        Err("当前构建暂不支持直接打开系统浏览器".to_owned())
+        Err(crate::i18n::t("common.bridge.err_open_browser_unsupported").to_owned())
     }
     /// 读取本机虚拟显示器与虚拟麦克风驱动的只读健康状态快照。
     fn peripheral_driver_snapshot(&self) -> PeripheralDriverSnapshot {
@@ -537,15 +537,15 @@ pub trait UiAppBridge: Send + Sync {
     }
     /// 安装或修复随包附带的签名虚拟显示器驱动，返回可读中文结果摘要。
     fn install_virtual_display_driver(&self) -> Result<String, String> {
-        Err("当前构建暂不支持一键安装虚拟显示器驱动".to_owned())
+        Err(crate::i18n::t("common.bridge.err_install_vdd_unsupported").to_owned())
     }
     /// 启用本机已安装的 Steam 官方 WHQL 虚拟音频驱动，返回可读中文结果摘要。
     fn enable_steam_virtual_audio(&self) -> Result<String, String> {
-        Err("当前构建暂不支持启用 Steam 虚拟声卡".to_owned())
+        Err(crate::i18n::t("common.bridge.err_enable_steam_audio_unsupported").to_owned())
     }
     /// 在系统默认浏览器中安全打开受控的外部驱动获取链接（如 VB-Cable 官方页）。
     fn open_external_driver_url(&self, _url: &str) -> Result<(), String> {
-        Err("当前构建暂不支持直接打开外部驱动页面".to_owned())
+        Err(crate::i18n::t("common.bridge.err_open_driver_url_unsupported").to_owned())
     }
     /// 在远端设备指定父目录下新建子文件夹。
     fn create_remote_dir(
@@ -554,7 +554,7 @@ pub trait UiAppBridge: Send + Sync {
         _parent_path: &str,
         _name: &str,
     ) -> Result<String, String> {
-        Err("当前尚未接入远端目录创建服务".to_owned())
+        Err(crate::i18n::t("common.bridge.err_remote_mkdir_unavailable").to_owned())
     }
     /// 将选中的本机文件或文件夹上传到远端指定目录。
     fn start_file_upload_to_dir(
@@ -572,7 +572,7 @@ pub trait UiAppBridge: Send + Sync {
         _remote_paths: Vec<String>,
         _local_dir: String,
     ) -> Result<Vec<TransferProgressItem>, String> {
-        Err("当前尚未接入远端文件下载服务".to_owned())
+        Err(crate::i18n::t("common.bridge.err_remote_download_unavailable").to_owned())
     }
     /// 批量暂停/恢复/取消/清理传输任务。
     fn pause_all_transfers(&self) -> Result<(), String> {
@@ -632,11 +632,11 @@ pub trait UiAppBridge: Send + Sync {
     }
     /// 触发受控 UAC 提权安装并启动 Windows 后台系统服务（完成后自动切换为服务委派模式）。
     fn enable_host_service(&self) -> Result<String, String> {
-        Err("当前平台暂不支持 Windows 后台系统服务".to_owned())
+        Err(crate::i18n::t("common.bridge.err_host_service_unsupported").to_owned())
     }
     /// 触发受控 UAC 提权停用并卸载 Windows 后台系统服务（完成后自动切回普通单进程模式）。
     fn disable_host_service(&self) -> Result<String, String> {
-        Err("当前平台暂不支持 Windows 后台系统服务".to_owned())
+        Err(crate::i18n::t("common.bridge.err_host_service_unsupported").to_owned())
     }
     /// 委派已启用但 IPC 断开时立即触发一次可等待重连与快照刷新（默认直接返回当前状态）。
     fn retry_host_service_connection(&self) -> Result<HostServiceStatusSnapshot, String> {

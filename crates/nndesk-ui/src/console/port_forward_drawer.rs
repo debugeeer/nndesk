@@ -102,7 +102,7 @@ pub(crate) fn render_port_forward_modal_card(
     let target_name = target_device_id
         .and_then(|id| view.devices.iter().find(|item| item.id == id))
         .map(|device| device.name.clone())
-        .unwrap_or_else(|| "当前设备".to_owned());
+        .unwrap_or_else(|| crate::i18n::t("console.file_drawer.current_device").to_owned());
     let card_w = (f32::from(window.viewport_size().width) - 32.0).clamp(340.0, 540.0);
     let max_card_h = (f32::from(window.viewport_size().height) - 32.0).clamp(240.0, 500.0);
 
@@ -116,10 +116,10 @@ pub(crate) fn render_port_forward_modal_card(
         list = list.child(empty_state(
             theme,
             IconName::Network,
-            "暂无端口映射规则",
-            Some(SharedString::from(
-                "点击上方快捷服务模板或填写端口，无需打开远控画面即可经加密 QUIC 隧道转发服务",
-            )),
+            crate::i18n::t("console.port_forward.empty_title"),
+            Some(SharedString::from(crate::i18n::t(
+                "console.port_forward.empty_desc",
+            ))),
         ));
     } else {
         for item in &view.port_forward_rules {
@@ -162,7 +162,10 @@ pub(crate) fn render_port_forward_modal_card(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
                                 .truncate()
-                                .child(format!("端口映射 · {target_name}")),
+                                .child(crate::i18n::tf(
+                                    "console.port_forward.title",
+                                    &[("name", &target_name)],
+                                )),
                         ),
                 )
                 .child(
@@ -200,16 +203,20 @@ pub(crate) fn render_port_forward_modal_card(
                         .ghost()
                         .small()
                         .icon(IconName::RefreshCw)
-                        .label("刷新状态")
+                        .label(crate::i18n::t("console.port_forward.refresh_status"))
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.refresh_port_forward_rules_for(target_device_id);
-                            view.show_notice(NoticeKind::Info, "已刷新端口映射运行状态", cx);
+                            view.show_notice(
+                                NoticeKind::Info,
+                                crate::i18n::t("console.port_forward.refreshed_notice"),
+                                cx,
+                            );
                         })),
                 )
                 .child(
                     Button::new("pf-modal-done")
                         .small()
-                        .label("完成")
+                        .label(crate::i18n::t("console.port_forward.done"))
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.close_modal(cx);
                         })),
@@ -304,9 +311,12 @@ fn render_add_rule_form(
                         .text_size(theme.text_sm)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .child("新建本地→远端转发"),
+                        .child(crate::i18n::t("console.port_forward.new_rule_title")),
                 )
-                .child(soft_tag(theme, "TCP · 支持内网跳板")),
+                .child(soft_tag(
+                    theme,
+                    crate::i18n::t("console.port_forward.tcp_jump_tag"),
+                )),
         )
         .child(templates_row)
         .child(
@@ -321,7 +331,10 @@ fn render_add_rule_form(
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
-                        .child(field_label(theme, "规则名称"))
+                        .child(field_label(
+                            theme,
+                            crate::i18n::t("console.port_forward.field_rule_name"),
+                        ))
                         .child(Input::new(&view.pf_rule_name_input)),
                 )
                 .child(
@@ -331,7 +344,10 @@ fn render_add_rule_form(
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
-                        .child(field_label(theme, "本地端口"))
+                        .child(field_label(
+                            theme,
+                            crate::i18n::t("console.port_forward.field_local_port"),
+                        ))
                         .child(Input::new(&view.pf_local_port_input)),
                 ),
         )
@@ -353,7 +369,10 @@ fn render_add_rule_form(
                                 .items_center()
                                 .justify_between()
                                 .gap(px(6.0))
-                                .child(field_label(theme, "远端主机 / 内网 IP"))
+                                .child(field_label(
+                                    theme,
+                                    crate::i18n::t("console.port_forward.field_remote_host"),
+                                ))
                                 .when(is_lan_jump, |hdr| {
                                     hdr.child(
                                         div()
@@ -362,7 +381,9 @@ fn render_add_rule_form(
                                             .cursor_pointer()
                                             .text_size(px(10.5))
                                             .text_color(theme.accent)
-                                            .child("切回本机")
+                                            .child(crate::i18n::t(
+                                                "console.port_forward.reset_localhost",
+                                            ))
                                             .on_click(cx.listener(|view, _, window, cx| {
                                                 view.pf_remote_host_input.update(cx, |s, cx| {
                                                     s.set_value("127.0.0.1".to_owned(), window, cx);
@@ -381,7 +402,10 @@ fn render_add_rule_form(
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
-                        .child(field_label(theme, "远端端口"))
+                        .child(field_label(
+                            theme,
+                            crate::i18n::t("console.port_forward.field_remote_port"),
+                        ))
                         .child(Input::new(&view.pf_remote_port_input)),
                 ),
         )
@@ -389,7 +413,7 @@ fn render_add_rule_form(
             div()
                 .text_size(px(11.0))
                 .text_color(theme.subtle)
-                .child("远端主机填 127.0.0.1 访问被控端本机服务，也可填远端局域网内其他设备 IP（如 192.168.x.x）作为内网跳板。"),
+                .child(crate::i18n::t("console.port_forward.remote_host_hint")),
         )
         .when_some(conflict, |card, advice| {
             let rec = advice.recommended_port;
@@ -417,7 +441,10 @@ fn render_add_rule_form(
                     .child(
                         Button::new("pf-apply-recommended-port")
                             .xsmall()
-                            .label(format!("改用 {rec}"))
+                            .label(crate::i18n::tf(
+                                "console.port_forward.use_recommended_port",
+                                &[("port", &rec.to_string())],
+                            ))
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.pf_local_port_input.update(cx, |state, cx| {
                                     state.set_value(rec.to_string(), window, cx);
@@ -443,9 +470,9 @@ fn render_add_rule_form(
                 .disabled(busy)
                 .icon(IconName::Plus)
                 .label(if busy {
-                    "正在建立加密映射隧道…"
+                    crate::i18n::t("console.port_forward.adding_tunnel")
                 } else {
-                    "添加并启动映射"
+                    crate::i18n::t("console.port_forward.add_and_start")
                 })
                 .on_click(cx.listener(move |view, _, window, cx| {
                     submit_add_port_forward(view, target_device_id, window, cx);

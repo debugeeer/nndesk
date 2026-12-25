@@ -380,3 +380,23 @@ pub(super) fn refresh_themes(
         }
     }
 }
+
+/// 界面语言切换后触发全部已打开独立应用窗口重绘（远端应用自身标题保持原样）。
+pub(super) fn refresh_language(registry: &Rc<RefCell<WindowRegistry>>, cx: &mut App) {
+    let windows: Vec<_> = registry
+        .borrow()
+        .standalone_windows
+        .values()
+        .map(|entry| (entry.handle, entry.view.clone()))
+        .collect();
+    for (handle, view) in windows {
+        if let Err(error) = handle.update(cx, |_, window, cx| {
+            let _ = view.update(cx, |_, cx| {
+                cx.notify();
+            });
+            window.refresh();
+        }) {
+            warn!(%error, "刷新应用窗口语言失败");
+        }
+    }
+}

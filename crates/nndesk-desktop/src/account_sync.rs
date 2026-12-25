@@ -89,7 +89,12 @@ pub(crate) fn decode_stored_account_session_json(raw: &[u8]) -> Result<Option<St
         return Ok(None);
     }
     let text = std::str::from_utf8(raw)
-        .map_err(|err| format!("加密 Vault 云端会话不是有效 UTF-8：{err}"))?
+        .map_err(|err| {
+            nndesk_ui::i18n::tf(
+                "desktop.account.vault_invalid_utf8",
+                &[("error", &err.to_string())],
+            )
+        })?
         .to_owned();
     if text.trim().is_empty() {
         return Ok(None);
@@ -435,20 +440,25 @@ impl AccountSyncManager {
         match &guard.session {
             Some(sess) => {
                 let local_host_unbound = guard.local_host_unbound || service_unbound;
+                let count_str = guard.last_sync_count.to_string();
                 let mut sync_summary = if guard.controller_endpoints.is_empty() {
-                    format!("已同步 {} 台账号设备 · 30s 在线心跳", guard.last_sync_count)
+                    nndesk_ui::i18n::tf("desktop.account.sync_summary", &[("count", &count_str)])
                 } else {
-                    format!(
-                        "已同步 {} 台账号设备（含 {} 台免密主控端）· 30s 在线心跳",
-                        guard.last_sync_count,
-                        guard.controller_endpoints.len()
+                    let controllers_str = guard.controller_endpoints.len().to_string();
+                    nndesk_ui::i18n::tf(
+                        "desktop.account.sync_summary_with_controllers",
+                        &[("count", &count_str), ("controllers", &controllers_str)],
                     )
                 };
                 if local_host_unbound {
-                    sync_summary.push_str(" · 本机已解绑，请重新绑定");
+                    sync_summary = nndesk_ui::i18n::tf(
+                        "desktop.account.sync_summary_with_unbound",
+                        &[("summary", &sync_summary)],
+                    );
                 }
                 if account_scope_from_session(sess).is_none() {
-                    sync_summary = "账号身份尚未确认，请联网同步后重试".to_string();
+                    sync_summary =
+                        nndesk_ui::i18n::t("desktop.account.identity_unconfirmed").to_owned();
                 }
                 let advertised_relay_url = sess
                     .relay_url
@@ -528,9 +538,12 @@ impl AccountSyncManager {
     ) -> Result<(), String> {
         // 跨进程保存/推送前剥离可重算的动态记录，避免它们被 Host 持久化成静态授权。
         let policy = strip_dynamic_same_account_trusted_peers(policy);
-        policy
-            .validate()
-            .map_err(|err| format!("更新被控端访问策略失败：{err}"))?;
+        policy.validate().map_err(|err| {
+            nndesk_ui::i18n::tf(
+                "desktop.account.access_policy_update_failed",
+                &[("error", &err.to_string())],
+            )
+        })?;
         let effective = resolve_effective_device_name(&device_name);
         {
             let _apply_guard = self
@@ -619,16 +632,21 @@ impl AccountSyncManager {
         let effective_qad_port =
             health.effective_qad_port_for(health.relay_url.as_deref().unwrap_or_default());
         let relay_status = match (&health.relay_url, effective_qad_port) {
-            (Some(url), Some(port)) => format!(
-                "中继可用：{url}（QAD UDP {port} · 注册模式：{}）",
-                health.registration_mode
+            (Some(url), Some(port)) => nndesk_ui::i18n::tf(
+                "desktop.account.probe_relay_available_qad",
+                &[
+                    ("url", url),
+                    ("port", &port.to_string()),
+                    ("mode", &health.registration_mode),
+                ],
             ),
-            (Some(url), None) => {
-                format!("中继可用：{url}（注册模式：{}）", health.registration_mode)
-            }
-            (None, _) => format!(
-                "纯目录/直连模式，未通告内置中继（注册模式：{}）",
-                health.registration_mode
+            (Some(url), None) => nndesk_ui::i18n::tf(
+                "desktop.account.probe_relay_available",
+                &[("url", url), ("mode", &health.registration_mode)],
+            ),
+            (None, _) => nndesk_ui::i18n::tf(
+                "desktop.account.probe_directory_only",
+                &[("mode", &health.registration_mode)],
             ),
         };
         Ok(ServerProbeResult {
@@ -709,7 +727,7 @@ impl AccountSyncManager {
             AccountIdentityState::SignedOut { generation } => Ok((None, generation)),
             AccountIdentityState::Confirmed { scope, generation } => Ok((Some(scope), generation)),
             AccountIdentityState::PendingIdentity { .. } => {
-                Err("账号身份尚未确认，请联网同步后重试".to_string())
+                Err(nndesk_ui::i18n::t("desktop.account.identity_unconfirmed").to_owned())
             }
         }
     }
@@ -722,7 +740,7 @@ impl AccountSyncManager {
     ) -> Result<(), String> {
         let (current_scope, current_gen) = self.device_mutation_context()?;
         if current_gen != expected_gen || current_scope.as_ref() != expected_scope {
-            return Err("账号会话已切换，请重试".to_string());
+            return Err(nndesk_ui::i18n::t("desktop.account.session_switched_retry").to_owned());
         }
         Ok(())
     }
@@ -820,9 +838,9 @@ impl AccountSyncManager {
                 .unwrap_or_default(),
             is_local: true,
             service_mode_summary: Some(if self.service_host.is_some() {
-                "后台系统服务".to_owned()
+                nndesk_ui::i18n::t("desktop.account.host_mode_service").to_owned()
             } else {
-                "独立桌面进程".to_owned()
+                nndesk_ui::i18n::t("desktop.account.host_mode_desktop").to_owned()
             }),
         }
     }

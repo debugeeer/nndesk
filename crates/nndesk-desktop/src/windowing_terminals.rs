@@ -15,7 +15,7 @@ use nndesk_application::{SystemControlKind, ports::storage::ThemePreference};
 use nndesk_domain::{DeviceId, SessionId};
 use nndesk_ui::{
     ActiveThemePreferences, FileTransferView, RemoteSessionView, SystemControlAck,
-    TerminalSessionBridge, TerminalView, theme::apply_theme_preference,
+    TerminalSessionBridge, TerminalView, i18n::tf, theme::apply_theme_preference,
 };
 use tokio::sync::oneshot;
 use tracing::warn;
@@ -74,7 +74,7 @@ pub(super) fn open_or_focus_terminal_window(
                         session.push_system_control_ack(SystemControlAck {
                             action: SystemControlKind::LaunchApp,
                             accepted: false,
-                            detail: Some(format!("打开远程终端失败：{err}")),
+                            detail: Some(tf("desktop.terminal.open_failed", &[("error", &err)])),
                         });
                     }
                 }
@@ -98,7 +98,7 @@ fn mount_terminal_window(
     let settings = desktop_runtime.cached_settings();
     let preference = settings.theme;
     let reduce_motion = settings.reduce_motion;
-    let title = format!("远程终端 · {device_name}");
+    let title = format_terminal_window_title(&device_name);
 
     let window_options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -181,6 +181,70 @@ fn mount_terminal_window(
         Err(err) => {
             desktop_runtime.mark_terminal_window_closed(device_id);
             warn!(%device_id, "挂载持久化远程终端窗口失败：{err}");
+        }
+    }
+}
+
+/// 按当前全局界面语言格式化独立远程终端窗口标题。
+pub(super) fn format_terminal_window_title(device_name: &str) -> String {
+    tf("desktop.window.terminal_title", &[("name", device_name)])
+}
+
+/// 界面语言切换后刷新全部已打开的文件传输与远程终端窗口标题并触发重绘，同时回收已失效句柄。
+pub(super) fn refresh_all_terminal_and_transfer_titles(
+    desktop_runtime: &Arc<DesktopRuntime>,
+    registry: &Rc<RefCell<WindowRegistry>>,
+    cx: &mut App,
+) {
+    let transfer_windows: Vec<(DeviceId, AnyWindowHandle, WeakEntity<FileTransferView>)> = registry
+        .borrow()
+        .file_transfer_windows
+        .iter()
+        .map(|(did, (handle, weak))| (*did, *handle, weak.clone()))
+        .collect();
+    let mut dead_transfer_ids = Vec::new();
+    for (did, handle, weak) in transfer_windows {
+        let title = super::sessions::format_file_transfer_window_title(
+            &desktop_runtime.resolve_device_display_name(did),
+        );
+        let updated = handle.update(cx, |_, window, cx| {
+            window.set_window_title(&title);
+            let _ = weak.update(cx, |_, cx| cx.notify());
+            window.refresh();
+        });
+        if updated.is_err() {
+            dead_transfer_ids.push(did);
+        }
+    }
+    if !dead_transfer_ids.is_empty() {
+        let mut guard = registry.borrow_mut();
+        for did in dead_transfer_ids {
+            guard.file_transfer_windows.remove(&did);
+        }
+    }
+
+    let term_windows: Vec<(DeviceId, AnyWindowHandle, WeakEntity<TerminalView>)> = registry
+        .borrow()
+        .terminal_windows
+        .iter()
+        .map(|(did, (handle, weak))| (*did, *handle, weak.clone()))
+        .collect();
+    let mut dead_term_ids = Vec::new();
+    for (did, handle, weak) in term_windows {
+        let title = format_terminal_window_title(&desktop_runtime.resolve_device_display_name(did));
+        let updated = handle.update(cx, |_, window, cx| {
+            window.set_window_title(&title);
+            let _ = weak.update(cx, |_, cx| cx.notify());
+            window.refresh();
+        });
+        if updated.is_err() {
+            dead_term_ids.push(did);
+        }
+    }
+    if !dead_term_ids.is_empty() {
+        let mut guard = registry.borrow_mut();
+        for did in dead_term_ids {
+            guard.terminal_windows.remove(&did);
         }
     }
 }

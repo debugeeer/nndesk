@@ -80,9 +80,15 @@ pub fn render_display_tabs_cluster(
         } else {
             display.scale_percent
         };
-        let tip = SharedString::from(format!(
-            "{}（{}×{} @ {}Hz · 缩放 {}%）",
-            label, display.width, display.height, display.refresh_hz, scale_pct
+        let tip = SharedString::from(crate::i18n::tf(
+            "session.topbar.tab_tooltip",
+            &[
+                ("label", &label),
+                ("width", &display.width.to_string()),
+                ("height", &display.height.to_string()),
+                ("hz", &display.refresh_hz.to_string()),
+                ("scale", &scale_pct.to_string()),
+            ],
         ));
         let stable_id = SharedString::from(format!("session-display-tab-{display_id}"));
         let tab_icon = if is_super_screen {
@@ -167,9 +173,9 @@ pub fn render_display_tabs_cluster(
                         .child(div().min_w_0().truncate().child(label))
                         .when(multi_display && show_inline_actions, |tab| {
                             let split_tip = if is_detached {
-                                "合并回主窗口"
+                                crate::i18n::t("session.topbar.merge_to_main")
                             } else {
-                                "拆分为独立副屏窗口"
+                                crate::i18n::t("session.topbar.split_to_window")
                             };
                             tab.child(
                                 div()
@@ -228,9 +234,11 @@ pub fn render_display_tabs_cluster(
                                     .hover(move |s| s.bg(theme.hover).text_color(theme.danger))
                                     .tooltip(move |window, cx| {
                                         Tooltip::new(if is_super_screen {
-                                            "退出独占虚拟屏"
+                                            crate::i18n::t(
+                                                "session.control_center.display_exit_exclusive",
+                                            )
                                         } else {
-                                            "销毁此虚拟屏"
+                                            crate::i18n::t("session.topbar.destroy_virtual")
                                         })
                                         .build(window, cx)
                                     })
@@ -315,7 +323,7 @@ pub fn render_display_tabs_cluster(
                     cx.stop_propagation();
                 }))
                 .child(Icon::new(IconName::Columns2).size(px(12.0)))
-                .child("合并回主窗口"),
+                .child(crate::i18n::t("session.topbar.merge_to_main")),
         );
     } else if view
         .feature_capability(SessionFeature::VirtualDisplay)
@@ -345,7 +353,8 @@ pub fn render_display_tabs_cluster(
                         .hover(move |style| style.bg(theme.hover).text_color(theme.foreground))
                         .when(!picker_open, |btn| {
                             btn.tooltip(|window, cx| {
-                                Tooltip::new("一键新建扩展虚拟屏（右键选择规格）").build(window, cx)
+                                Tooltip::new(crate::i18n::t("session.topbar.add_virtual_tooltip"))
+                                    .build(window, cx)
                             })
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -382,7 +391,10 @@ pub fn render_display_tabs_cluster(
                         .hover(move |style| style.bg(theme.hover).text_color(theme.foreground))
                         .when(!picker_open, |btn| {
                             btn.tooltip(|window, cx| {
-                                Tooltip::new("展开独占虚拟屏与多显示器菜单").build(window, cx)
+                                Tooltip::new(crate::i18n::t(
+                                    "session.topbar.display_picker_tooltip",
+                                ))
+                                .build(window, cx)
                             })
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

@@ -239,22 +239,52 @@ pub fn synthesize_passive_link_report(
 
 /// 格式化双端会话中的单端（本机或被控端）NAT 类型 / 公网 IPv6 / TUN 三要素摘要。
 pub fn format_peer_net_env_line(env: &PeerNetEnvSnapshot) -> String {
-    format_net_env_line_inner(env, env.nat_kind.label_zh())
+    format_net_env_line_inner(env, localize_nat_topology_kind(env.nat_kind))
 }
 
 /// 格式化单机预检中的本机环境摘要（未探测时 NAT 显示为「待检测」，已探测离线/受限时显示为「未检出（离线或 DNS 受限）」）。
 pub fn format_local_probe_env_line(env: &PeerNetEnvSnapshot, probed: bool) -> String {
-    format_net_env_line_inner(env, env.nat_kind.local_label_zh(probed))
+    format_net_env_line_inner(env, localize_local_nat_topology_kind(env.nat_kind, probed))
+}
+
+/// 按当前界面语言返回 NAT 拓扑展示标签（保持与 `NatTopologyKind::label_zh` 简体中文语义完全一致）。
+pub fn localize_nat_topology_kind(kind: nndesk_domain::NatTopologyKind) -> &'static str {
+    match kind {
+        nndesk_domain::NatTopologyKind::Cone => crate::i18n::t("tools.diag.nat.cone"),
+        nndesk_domain::NatTopologyKind::Symmetric => crate::i18n::t("tools.diag.nat.symmetric"),
+        nndesk_domain::NatTopologyKind::UdpBlocked => crate::i18n::t("tools.diag.nat.udp_blocked"),
+        nndesk_domain::NatTopologyKind::Unknown => crate::i18n::t("tools.diag.nat.unknown"),
+    }
+}
+
+/// 按当前界面语言返回单机预检 NAT 拓扑标签，诚实区分未探测与离线/DNS 受限。
+pub fn localize_local_nat_topology_kind(
+    kind: nndesk_domain::NatTopologyKind,
+    probed: bool,
+) -> &'static str {
+    match (kind, probed) {
+        (nndesk_domain::NatTopologyKind::Unknown, false) => {
+            crate::i18n::t("tools.diag.nat.local_unprobed")
+        }
+        (nndesk_domain::NatTopologyKind::Unknown, true) => {
+            crate::i18n::t("tools.diag.nat.local_unavailable")
+        }
+        _ => localize_nat_topology_kind(kind),
+    }
 }
 
 fn format_net_env_line_inner(env: &PeerNetEnvSnapshot, nat_label: &str) -> String {
-    let ipv6 = if env.has_global_ipv6 { "有" } else { "无" };
+    let ipv6 = if env.has_global_ipv6 {
+        crate::i18n::t("tools.diag.env.present")
+    } else {
+        crate::i18n::t("tools.diag.env.none")
+    };
     let tun = env
         .tun_interface
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("无");
+        .unwrap_or(crate::i18n::t("tools.diag.env.none"));
     format!("{nat_label} · IPv6 {ipv6} · TUN {tun}")
 }
 

@@ -308,13 +308,38 @@ pub fn set_session_window_mini_mode(
     Ok(())
 }
 
+/// 查询指定会话窗口当前是否处于紧凑迷你窗模式（用于阻止迷你窗尺寸覆盖持久化记忆）。
+pub fn is_session_window_in_mini_mode(
+    session_id: SessionId,
+    secondary_display_id: Option<u16>,
+) -> bool {
+    #[cfg(windows)]
+    {
+        saved_mini_rects()
+            .lock()
+            .map(|guard| guard.contains_key(&(session_id, secondary_display_id)))
+            .unwrap_or(false)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac_window_ops::is_mini_mode(session_id, secondary_display_id)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (session_id, secondary_display_id);
+        false
+    }
+}
+
 /// 窗口销毁时清理对应会话窗口缓存的迷你窗矩形，防止长生命周期进程残留无用条目。
 pub fn clear_saved_mini_window_rect(target: &SessionWindowTarget) {
     #[cfg(windows)]
     if let Ok(mut guard) = saved_mini_rects().lock() {
         guard.remove(&(target.session_id, target.secondary_display_id));
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    crate::mac_window_ops::clear_saved_mini_rect(target.session_id, target.secondary_display_id);
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = target;
 }
 

@@ -103,24 +103,35 @@ pub fn format_offered_files_bar_title(
     local_os: DeviceOs,
 ) -> String {
     let size_suffix = if summary.total_bytes > 0 {
-        format!("（{}）", format_offered_bytes(summary.total_bytes))
+        crate::i18n::tf(
+            "session.overlays.offered_size_suffix",
+            &[("size", &format_offered_bytes(summary.total_bytes))],
+        )
     } else {
         String::new()
     };
     let paste_hint = match local_os {
-        DeviceOs::Windows => " · 可本地 Ctrl+V",
-        DeviceOs::MacOs => " · 可本地 ⌘V",
+        DeviceOs::Windows => crate::i18n::t("session.overlays.offered_paste_win"),
+        DeviceOs::MacOs => crate::i18n::t("session.overlays.offered_paste_mac"),
         DeviceOs::Linux | DeviceOs::Unknown => "",
     };
     if summary.file_count == 1 {
-        format!(
-            "远端已复制「{}」{size_suffix}{paste_hint}",
-            summary.primary_file_name
+        crate::i18n::tf(
+            "session.overlays.offered_single_file",
+            &[
+                ("name", &summary.primary_file_name),
+                ("size", &size_suffix),
+                ("hint", paste_hint),
+            ],
         )
     } else {
-        format!(
-            "远端已复制 {} 个文件{size_suffix}{paste_hint}",
-            summary.file_count
+        crate::i18n::tf(
+            "session.overlays.offered_multi_files",
+            &[
+                ("count", &summary.file_count.to_string()),
+                ("size", &size_suffix),
+                ("hint", paste_hint),
+            ],
         )
     }
 }
@@ -213,7 +224,7 @@ pub fn render_offered_files_bar(
                                     cx.stop_propagation();
                                 }),
                             )
-                            .child("按住拖出"),
+                            .child(crate::i18n::t("session.overlays.offered_drag_out")),
                     )
                 })
                 .child(
@@ -222,9 +233,9 @@ pub fn render_offered_files_bar(
                         .xsmall()
                         .disabled(saving)
                         .label(if saving {
-                            "保存中…"
+                            crate::i18n::t("session.overlays.offered_saving")
                         } else {
-                            "保存至下载"
+                            crate::i18n::t("session.overlays.offered_save_to_downloads")
                         })
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.trigger_save_offered_remote_files(offer_id, cx);
@@ -236,7 +247,7 @@ pub fn render_offered_files_bar(
                         .ghost()
                         .xsmall()
                         .icon(IconName::X)
-                        .tooltip("收起提示")
+                        .tooltip(crate::i18n::t("session.overlays.dismiss_tip"))
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.dismissed_file_offer_id = Some(offer_id);
                             view.restore_canvas_capture_state(window, cx);

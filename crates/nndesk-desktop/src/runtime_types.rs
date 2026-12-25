@@ -13,7 +13,9 @@ use nndesk_application::{
     AppError, AssistAuthMode as AppAssistAuthMode, AuthMethod, is_placeholder_device_name,
     ports::{
         media::{DisplayInfo, VirtualDisplaySpec},
-        storage::{AppSettings, DeviceRepository, SettingsStore, ThemePreference},
+        storage::{
+            AppSettings, DeviceRepository, LanguagePreference, SettingsStore, ThemePreference,
+        },
         system::AutoStartMode,
         transport::{LanDiscovery, TransportEndpoint},
     },
@@ -216,6 +218,10 @@ pub enum WindowCommand {
     RefreshAllThemes {
         preference: ThemePreference,
         reduce_motion: bool,
+    },
+    /// 切换界面语言后通知全部已打开窗口立即重绘文案。
+    RefreshLanguage {
+        language: LanguagePreference,
     },
     /// 在 GPUI 主线程同步操作系统光标显隐状态，防止后台线程 Drop 会话桥接时 Windows `ShowCursor` 跨线程失效。
     SyncSystemCursorVisibility,
@@ -575,6 +581,7 @@ impl DesktopRuntime {
             warn!("设置保存失败回滚被控端策略与设备名失败：{err}");
         }
         self.notify_theme_changed(confirmed.theme, confirmed.reduce_motion);
+        self.notify_language_changed(confirmed.language);
     }
 
     /// 获取串行落盘锁并按 FIFO 顺序排空全部待落盘设置；用于 GUI 异步落盘任务及测试显式等待。
@@ -779,6 +786,13 @@ impl DesktopRuntime {
             preference,
             reduce_motion,
         });
+    }
+
+    /// 通知全部已打开的 GPUI 窗口立即切换界面语言偏好并刷新文案。
+    pub fn notify_language_changed(&self, language: LanguagePreference) {
+        let _ = self
+            .window_cmd_tx
+            .send(WindowCommand::RefreshLanguage { language });
     }
 
     /// 读取内存缓存的最新合并设备列表（GPUI 主线程 0ms 无阻塞读取）。

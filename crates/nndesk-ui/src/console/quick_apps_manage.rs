@@ -70,7 +70,7 @@ pub(super) fn render(
             .justify_center()
             .text_size(theme.text_sm)
             .text_color(theme.muted)
-            .child("暂未添加应用");
+            .child(crate::i18n::t("console.quick_apps.manage_empty"));
     }
     for (index, app) in apps.iter().enumerate() {
         let app_id = app.id;
@@ -98,9 +98,19 @@ pub(super) fn render(
                     .text_size(theme.text_body)
                     .child(app.name.clone()),
             );
-        for (delta, icon, label) in [
-            (-1, IconName::ArrowUp, "上移"),
-            (1, IconName::ArrowDown, "下移"),
+        for (delta, icon, btn_id, label) in [
+            (
+                -1,
+                IconName::ArrowUp,
+                "app-move-up",
+                crate::i18n::t("console.quick_apps.move_up"),
+            ),
+            (
+                1,
+                IconName::ArrowDown,
+                "app-move-down",
+                crate::i18n::t("console.quick_apps.move_down"),
+            ),
         ] {
             let target = index
                 .checked_add_signed(delta)
@@ -110,7 +120,7 @@ pub(super) fn render(
                 order.swap(index, next);
             }
             row = row.child(
-                Button::new((label, index))
+                Button::new((btn_id, index))
                     .ghost()
                     .small()
                     .icon(icon)
@@ -127,7 +137,7 @@ pub(super) fn render(
                     .ghost()
                     .small()
                     .icon(IconName::Trash)
-                    .tooltip("移除")
+                    .tooltip(crate::i18n::t("console.quick_apps.remove"))
                     .disabled(busy)
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.manage_edit(id, Edit::Remove(app_id), cx)
@@ -136,7 +146,10 @@ pub(super) fn render(
         );
     }
     frame(
-        format!("管理应用 · {}", mode_label(mode)),
+        crate::i18n::tf(
+            "console.quick_apps.manage_title",
+            &[("mode", mode_label(mode))],
+        ),
         apps.is_empty(),
         theme,
         window,
@@ -158,7 +171,7 @@ pub(super) fn render(
                     Button::new("manage-retry")
                         .outline()
                         .small()
-                        .label("重试")
+                        .label(crate::i18n::t("console.quick_apps.retry"))
                         .on_click(cx.listener(move |view, _, _, cx| {
                             if let Some(edit) = view.picker.last_edit.clone() {
                                 view.manage_edit(id, edit, cx);
@@ -170,7 +183,7 @@ pub(super) fn render(
                 Button::new("manage-done")
                     .primary()
                     .small()
-                    .label("完成")
+                    .label(crate::i18n::t("console.quick_apps.done"))
                     .disabled(busy)
                     .on_click(cx.listener(|view, _, _, cx| view.close_modal(cx))),
             ),

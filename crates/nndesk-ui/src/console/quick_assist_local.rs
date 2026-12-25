@@ -103,7 +103,7 @@ pub fn render_local_device_card(
         let btn = Button::new("assist-open-permission-settings")
             .ghost()
             .xsmall()
-            .label("去授权")
+            .label(crate::i18n::t("console.assist_local.grant_permission"))
             .on_click(
                 cx.listener(move |v, _, _, cx| open_permission_settings(v, &primary_perm, cx)),
             )
@@ -183,7 +183,7 @@ pub fn render_local_device_card(
                     .pt(px(4.0))
                     .text_size(theme.text_xs)
                     .text_color(theme.muted)
-                    .child("以下凭据与分享操作已暂停"),
+                    .child(crate::i18n::t("console.assist_local.paused_access_divider")),
             )
         })
         .when(presentation.show_temp_pin_block, |col| {
@@ -231,7 +231,7 @@ fn render_card_header(
         .text_size(theme.text_body)
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.foreground)
-        .child("本机协助凭证");
+        .child(crate::i18n::t("console.assist_local.card_title"));
     let switch =
         Switch::new("assist-allow-incoming")
             .checked(allow_assist)
@@ -261,7 +261,7 @@ fn render_card_header(
                     div()
                         .text_size(theme.text_xs)
                         .text_color(theme.muted)
-                        .child("允许外部接入"),
+                        .child(crate::i18n::t("console.assist_local.allow_incoming")),
                 )
                 .child(switch),
         )
@@ -449,7 +449,7 @@ fn render_ticket_block(
         view.node_status.path_summary.clone()
     };
     let ticket_display = if view.share_ticket.trim().is_empty() {
-        "正在生成协助票据…".to_owned()
+        crate::i18n::t("console.assist_local.generating_ticket").to_owned()
     } else {
         compact_ticket(&view.share_ticket)
     };
@@ -469,9 +469,15 @@ fn render_ticket_block(
     let copy_btn = small_icon_button(
         "assist-copy-ticket",
         IconName::Copy,
-        "复制完整协助票据",
+        crate::i18n::t("console.assist_local.copy_ticket_tooltip"),
         presentation.copy_ticket_disabled,
-        cx.listener(|v, _, _, cx| copy_verified_ticket(v, "已复制最新本机 Iroh 协助票据", cx)),
+        cx.listener(|v, _, _, cx| {
+            copy_verified_ticket(
+                v,
+                crate::i18n::t("console.assist_local.copied_ticket_notice"),
+                cx,
+            )
+        }),
     )
     .into_any_element();
     let body = render_credential_box(
@@ -483,7 +489,13 @@ fn render_ticket_block(
         copy_btn,
         theme,
     );
-    render_field_section("本机协助票据 (Iroh P2P)", header_status, body, theme).into_any_element()
+    render_field_section(
+        crate::i18n::t("console.assist_local.ticket_label"),
+        header_status,
+        body,
+        theme,
+    )
+    .into_any_element()
 }
 
 /// 渲染 6 位临时验证码槽位及轮换策略/混合模式副说明、复制、显隐、刷新按钮与初始化轻提示。
@@ -510,7 +522,7 @@ fn render_temp_pin_block(
     let copy_btn = small_icon_button(
         "assist-copy-pin",
         IconName::Copy,
-        "复制 6 位临时验证码",
+        crate::i18n::t("console.assist_local.copy_pin_tooltip"),
         presentation.copy_pin_disabled,
         cx.listener(|v, _, _, cx| copy_verified_pin(v, cx)),
     );
@@ -522,9 +534,9 @@ fn render_temp_pin_block(
             IconName::Eye
         },
         if view.pin_visible {
-            "隐藏验证码"
+            crate::i18n::t("console.assist_local.hide_pin_tooltip")
         } else {
-            "显示验证码"
+            crate::i18n::t("console.assist_local.show_pin_tooltip")
         },
         false,
         cx.listener(|v, _, _, cx| {
@@ -535,7 +547,7 @@ fn render_temp_pin_block(
     let refresh_btn = small_icon_button(
         "assist-refresh-pin",
         IconName::RefreshCw,
-        "刷新临时验证码",
+        crate::i18n::t("console.assist_local.refresh_pin_tooltip"),
         presentation.refresh_pin_disabled || view.pin_refresh_busy,
         cx.listener(|v, _, _, cx| refresh_temporary_pin_async(v, cx)),
     );
@@ -556,16 +568,21 @@ fn render_temp_pin_block(
         actions,
         theme,
     );
-    render_field_section("临时验证码", header_note, body, theme)
-        .when(presentation.show_credential_initializing_hint, |col| {
-            col.child(
-                div()
-                    .text_size(theme.text_xs)
-                    .text_color(theme.muted)
-                    .child("临时验证码正在初始化，就绪后即可复制"),
-            )
-        })
-        .into_any_element()
+    render_field_section(
+        crate::i18n::t("console.assist_local.temp_pin_label"),
+        header_note,
+        body,
+        theme,
+    )
+    .when(presentation.show_credential_initializing_hint, |col| {
+        col.child(
+            div()
+                .text_size(theme.text_xs)
+                .text_color(theme.muted)
+                .child(crate::i18n::t("console.assist_local.pin_initializing")),
+        )
+    })
+    .into_any_element()
 }
 
 /// 渲染「仅无人值守密码」模式下的专用状态槽；入站暂停或委派服务未就绪时降级为中性说明，避免双告警或误导性绿点。
@@ -577,7 +594,7 @@ fn render_unattended_only_slot(
     let header_note = div()
         .text_size(theme.text_xs)
         .text_color(theme.subtle)
-        .child("无人值守密码 · 端到端加密")
+        .child(crate::i18n::t("console.assist_local.unattended_e2ee_note"))
         .into_any_element();
     let body = if !ready && credentials_active {
         let mut spec = banner_spec(
@@ -585,7 +602,7 @@ fn render_unattended_only_slot(
             theme.warning,
             IconName::CircleAlert,
             theme.warning,
-            "尚未设置无人值守密码，外部设备暂时无法验证连接",
+            crate::i18n::t("console.assist_local.unattended_missing_banner"),
             theme.foreground,
         );
         spec.min_h = Some(px(44.0));
@@ -602,10 +619,10 @@ fn render_unattended_only_slot(
                 .text_size(theme.text_xs)
                 .line_height(relative(1.35))
                 .text_color(theme.muted)
-                .child("临时验证码已停用，对方凭本机票据与无人值守密码连接");
+                .child(crate::i18n::t("console.assist_local.unattended_only_desc"));
             slot.gap(px(4.0))
                 .child(setting_status_indicator(
-                    "仅限无人值守密码接入",
+                    crate::i18n::t("console.assist_local.unattended_only_indicator"),
                     if credentials_active {
                         SettingStatusTone::Success
                     } else {
@@ -618,11 +635,19 @@ fn render_unattended_only_slot(
         } else {
             slot.text_size(theme.text_xs)
                 .text_color(theme.muted)
-                .child("尚未设置无人值守密码")
+                .child(crate::i18n::t(
+                    "console.assist_local.unattended_missing_short",
+                ))
                 .into_any_element()
         }
     };
-    render_field_section("验证方式", header_note, body, theme).into_any_element()
+    render_field_section(
+        crate::i18n::t("console.assist_local.auth_method_label"),
+        header_note,
+        body,
+        theme,
+    )
+    .into_any_element()
 }
 
 /// 渲染底部全宽主动作按钮，保持稳定 ID `assist-copy-and-share` 并统一收口前往安全设置与凭证复制动作。
@@ -650,9 +675,11 @@ fn render_primary_action_button(
 
     btn.on_click(cx.listener(move |v, _, w, cx| match action {
         LocalAssistPrimaryAction::CopyShareBundle => copy_verified_share_bundle(v, cx),
-        LocalAssistPrimaryAction::CopyTicketOnly => {
-            copy_verified_ticket(v, "已复制最新本机协助票据，对方可配合无人值守密码连接", cx)
-        }
+        LocalAssistPrimaryAction::CopyTicketOnly => copy_verified_ticket(
+            v,
+            crate::i18n::t("console.assist_local.copied_ticket_unattended_notice"),
+            cx,
+        ),
         LocalAssistPrimaryAction::GoToSecuritySettings => {
             open_security_settings_tab(v, true, w, cx)
         }
@@ -695,13 +722,17 @@ fn copy_verified_ticket(
     let latest = view.bridge.local_share_ticket();
     view.share_ticket = latest.clone();
     if !is_valid_share_ticket(&latest) {
-        view.show_notice(NoticeKind::Info, CREDENTIAL_NOT_READY_NOTICE, cx);
+        view.show_notice(
+            NoticeKind::Info,
+            crate::i18n::t("console.assist_local.credential_not_ready"),
+            cx,
+        );
         return;
     }
     let success_message = if view.settings_draft.access_policy.allow_incoming {
         success_message
     } else {
-        PAUSED_TICKET_COPY_SUCCESS_NOTICE
+        crate::i18n::t("console.assist_local.paused_ticket_copy_success")
     };
     view.copy_text(&latest, success_message, cx);
 }
@@ -714,10 +745,18 @@ fn copy_verified_pin(view: &mut MainConsoleView, cx: &mut Context<MainConsoleVie
     let latest_pin = view.bridge.local_temporary_pin();
     view.temporary_pin = latest_pin.clone();
     if !is_valid_temporary_pin(&latest_pin) {
-        view.show_notice(NoticeKind::Info, CREDENTIAL_NOT_READY_NOTICE, cx);
+        view.show_notice(
+            NoticeKind::Info,
+            crate::i18n::t("console.assist_local.credential_not_ready"),
+            cx,
+        );
         return;
     }
-    view.copy_text(&latest_pin, "已复制最新 6 位临时验证码", cx);
+    view.copy_text(
+        &latest_pin,
+        crate::i18n::t("console.assist_local.copied_pin_notice"),
+        cx,
+    );
 }
 
 /// 校验委派服务与票据/临时验证码均就绪后组合复制分享口令，杜绝陈旧凭证混入剪贴板。
@@ -730,14 +769,22 @@ fn copy_verified_share_bundle(view: &mut MainConsoleView, cx: &mut Context<MainC
     let latest_pin = view.bridge.local_temporary_pin();
     view.temporary_pin = latest_pin.clone();
     if !is_valid_share_ticket(&latest) || !is_valid_temporary_pin(&latest_pin) {
-        view.show_notice(NoticeKind::Info, CREDENTIAL_NOT_READY_NOTICE, cx);
+        view.show_notice(
+            NoticeKind::Info,
+            crate::i18n::t("console.assist_local.credential_not_ready"),
+            cx,
+        );
         return;
     }
-    let bundle = format!(
-        "nnDesk 快速连接\n票据：{latest}\n验证码：{}",
-        format_pin(&latest_pin)
+    let bundle = crate::i18n::tf(
+        "console.assist_local.share_bundle_text",
+        &[("ticket", &latest), ("pin", &format_pin(&latest_pin))],
     );
-    view.copy_text(&bundle, "已复制最新分享口令，可直接发送至微信或飞书", cx);
+    view.copy_text(
+        &bundle,
+        crate::i18n::t("console.assist_local.copied_share_bundle_notice"),
+        cx,
+    );
 }
 
 /// 打开缺失系统权限对应的系统设置面板，并立即刷新本机权限巡检快照。
@@ -787,19 +834,23 @@ fn toggle_allow_incoming_assist(
         cx,
     ) {
         let msg = if next {
-            "已开启外部设备接入"
+            crate::i18n::t("console.assist_local.incoming_enabled_notice")
         } else {
-            "已暂停外部设备接入"
+            crate::i18n::t("console.assist_local.incoming_paused_notice")
         };
         view.show_notice(NoticeKind::Info, msg, cx);
     } else {
         let err = view
             .last_settings_error()
-            .unwrap_or("保存设置失败")
+            .unwrap_or(crate::i18n::t("console.assist_local.save_settings_failed"))
             .to_owned();
         view.settings_draft.access_policy.allow_incoming =
             view.bridge.settings().access_policy.allow_incoming;
-        view.show_notice(NoticeKind::Error, format!("切换失败：{err}"), cx);
+        view.show_notice(
+            NoticeKind::Error,
+            crate::i18n::tf("console.assist_local.toggle_failed", &[("err", &err)]),
+            cx,
+        );
     }
 }
 
@@ -821,7 +872,11 @@ fn refresh_temporary_pin_async(view: &mut MainConsoleView, cx: &mut Context<Main
             match res {
                 Ok(pin) => {
                     view.temporary_pin = pin;
-                    view.show_notice(NoticeKind::Success, "已刷新 6 位临时验证码", cx);
+                    view.show_notice(
+                        NoticeKind::Success,
+                        crate::i18n::t("console.assist_local.pin_refreshed_notice"),
+                        cx,
+                    );
                 }
                 Err(err) => view.show_notice(NoticeKind::Error, err, cx),
             }

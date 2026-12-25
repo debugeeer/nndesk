@@ -75,7 +75,7 @@ pub fn render_transfer_queue(
                 .justify_center()
                 .text_size(theme.text_xs)
                 .text_color(theme.muted)
-                .child("暂无文件传输任务，请在上方勾选文件后点击「发送」开始传输"),
+                .child(crate::i18n::t("tools.file_transfer.empty.queue")),
         );
     } else {
         for item in &view.transfers {
@@ -116,7 +116,7 @@ pub fn render_transfer_queue(
                                 .text_size(theme.text_sm)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
-                                .child("传输列表"),
+                                .child(crate::i18n::t("tools.file_transfer.queue.title")),
                         )
                         .when(total_count > 0, |header| {
                             header.child(
@@ -142,7 +142,7 @@ pub fn render_transfer_queue(
                                 .xsmall()
                                 .disabled(!has_in_progress)
                                 .icon(IconName::Pause)
-                                .label("全部暂停")
+                                .label(crate::i18n::t("tools.file_transfer.action.pause_all"))
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.pause_all_transfers(cx);
                                 })),
@@ -153,7 +153,7 @@ pub fn render_transfer_queue(
                                 .xsmall()
                                 .disabled(!has_paused)
                                 .icon(IconName::Play)
-                                .label("全部开始")
+                                .label(crate::i18n::t("tools.file_transfer.action.resume_all"))
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.resume_all_transfers(cx);
                                 })),
@@ -165,7 +165,7 @@ pub fn render_transfer_queue(
                                     .xsmall()
                                     .disabled(!has_active)
                                     .icon(IconName::X)
-                                    .label("全部取消")
+                                    .label(crate::i18n::t("tools.file_transfer.action.cancel_all"))
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.confirming_cancel_all = true;
                                         cx.notify();
@@ -177,7 +177,7 @@ pub fn render_transfer_queue(
                                 Button::new("ft-queue-cancel-all-keep")
                                     .ghost()
                                     .xsmall()
-                                    .label("返回")
+                                    .label(crate::i18n::t("tools.file_transfer.action.back"))
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.confirming_cancel_all = false;
                                         cx.notify();
@@ -187,7 +187,9 @@ pub fn render_transfer_queue(
                                 Button::new("ft-queue-cancel-all-confirm")
                                     .danger()
                                     .xsmall()
-                                    .label("确认全部取消")
+                                    .label(crate::i18n::t(
+                                        "tools.file_transfer.action.confirm_cancel_all",
+                                    ))
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.cancel_all_transfers(cx);
                                     })),
@@ -199,7 +201,7 @@ pub fn render_transfer_queue(
                                 .xsmall()
                                 .disabled(!has_finished)
                                 .icon(IconName::Trash)
-                                .label("清除完结任务")
+                                .label(crate::i18n::t("tools.file_transfer.action.clear_finished"))
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.clear_finished_transfers(cx);
                                 })),
@@ -226,17 +228,42 @@ fn render_queue_table_header(theme: ThemeTokens) -> AnyElement {
         .text_size(px(11.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.subtle)
-        .child(div().w(px(180.0)).flex_shrink_0().child("名称"))
-        .child(div().w(px(196.0)).flex_shrink_0().child("状态"))
-        .child(div().w(px(96.0)).flex_shrink_0().child("大小"))
-        .child(div().flex_1().min_w_0().child("发送路径"))
-        .child(div().flex_1().min_w_0().child("接收路径"))
         .child(
             div()
-                .w(px(124.0))
+                .w(px(180.0))
+                .flex_shrink_0()
+                .child(crate::i18n::t("tools.file_transfer.col.name")),
+        )
+        .child(
+            div()
+                .w(px(220.0))
+                .flex_shrink_0()
+                .child(crate::i18n::t("tools.file_transfer.col.status")),
+        )
+        .child(
+            div()
+                .w(px(96.0))
+                .flex_shrink_0()
+                .child(crate::i18n::t("tools.file_transfer.col.size")),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(crate::i18n::t("tools.file_transfer.col.src_path")),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(crate::i18n::t("tools.file_transfer.col.dst_path")),
+        )
+        .child(
+            div()
+                .w(px(148.0))
                 .flex_shrink_0()
                 .text_right()
-                .child("操作"),
+                .child(crate::i18n::t("tools.file_transfer.col.actions")),
         )
         .into_any_element()
 }
@@ -258,25 +285,31 @@ pub fn format_display_transfer_path(raw: &str) -> String {
         if let Some((_, rel)) = trimmed.split_once("/@rel/")
             && !rel.is_empty()
         {
-            return format!("远端落点目录/{rel}（对端未回传路径）");
+            return crate::i18n::tf("tools.file_transfer.path.drop_dir_sub", &[("rel", rel)]);
         }
-        return "远端落点目录（对端未回传路径）".to_owned();
+        return crate::i18n::t("tools.file_transfer.path.drop_dir").to_owned();
     }
     if trimmed == "/incoming" || trimmed == "/incoming/" || trimmed == "\\incoming\\" {
-        return "远端默认下载目录".to_owned();
+        return crate::i18n::t("tools.file_transfer.path.default_incoming").to_owned();
     }
     if let Some((_, rel)) = trimmed.split_once("/@rel/")
         && trimmed.starts_with("/incoming/")
         && !rel.is_empty()
     {
-        return format!("远端默认下载目录/{rel}");
+        return crate::i18n::tf(
+            "tools.file_transfer.path.default_incoming_sub",
+            &[("path", rel)],
+        );
     }
     if let Some(rest) = trimmed
         .strip_prefix("/incoming/")
         .or_else(|| trimmed.strip_prefix("\\incoming\\"))
         && !rest.is_empty()
     {
-        return format!("远端默认下载目录/{rest}");
+        return crate::i18n::tf(
+            "tools.file_transfer.path.default_incoming_sub",
+            &[("path", rest)],
+        );
     }
     if let Some(unc) = trimmed.strip_prefix(r"\\?\UNC\") {
         return format!(r"\\{unc}");
@@ -321,7 +354,11 @@ fn render_transfer_row(
         .then(|| dst_path.clone());
 
     let (status_text, bar_color, status_color) = match state {
-        TransferState::Queued => ("排队等待中".to_owned(), theme.accent, theme.muted),
+        TransferState::Queued => (
+            crate::i18n::t("tools.file_transfer.status.queued").to_owned(),
+            theme.accent,
+            theme.muted,
+        ),
         TransferState::InProgress => {
             let speed = format_throughput(item.throughput_bytes_per_sec);
             let txt =
@@ -332,19 +369,36 @@ fn render_transfer_row(
                 };
             (txt, theme.accent, theme.accent)
         }
-        TransferState::Paused => (format!("{pct}% · 已暂停"), theme.subtle, theme.muted),
-        TransferState::Verifying => ("尾包 BLAKE3 核验中".to_owned(), theme.accent, theme.accent),
+        TransferState::Paused => (
+            crate::i18n::tf(
+                "tools.file_transfer.status.paused",
+                &[("pct", &pct.to_string())],
+            ),
+            theme.subtle,
+            theme.muted,
+        ),
+        TransferState::Verifying => (
+            crate::i18n::t("tools.file_transfer.status.verifying").to_owned(),
+            theme.accent,
+            theme.accent,
+        ),
         TransferState::Completed => (
-            "已完成 · BLAKE3 ✓".to_owned(),
+            crate::i18n::t("tools.file_transfer.status.completed").to_owned(),
             theme.success,
             theme.success_text,
         ),
-        TransferState::Cancelled => ("已取消".to_owned(), theme.subtle, theme.muted),
+        TransferState::Cancelled => (
+            crate::i18n::t("tools.file_transfer.status.cancelled").to_owned(),
+            theme.subtle,
+            theme.muted,
+        ),
         TransferState::Failed => (
             task.error_message
                 .as_deref()
-                .map(|msg| format!("已失败 · {msg}"))
-                .unwrap_or_else(|| "已失败".to_owned()),
+                .map(|msg| {
+                    crate::i18n::tf("tools.file_transfer.status.failed_msg", &[("msg", msg)])
+                })
+                .unwrap_or_else(|| crate::i18n::t("tools.file_transfer.status.failed").to_owned()),
             theme.danger,
             theme.danger,
         ),
@@ -406,7 +460,7 @@ fn render_transfer_row(
         )
         .child(
             div()
-                .w(px(196.0))
+                .w(px(220.0))
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
@@ -504,7 +558,7 @@ fn render_transfer_row(
         )
         .child(
             div()
-                .w(px(124.0))
+                .w(px(148.0))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
@@ -515,7 +569,7 @@ fn render_transfer_row(
                         Button::new(SharedString::from(format!("ft-row-pause-{transfer_id}")))
                             .ghost()
                             .xsmall()
-                            .label("暂停")
+                            .label(crate::i18n::t("tools.file_transfer.action.pause"))
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.pause_transfer(transfer_id, cx);
                             })),
@@ -526,7 +580,7 @@ fn render_transfer_row(
                         Button::new(SharedString::from(format!("ft-row-resume-{transfer_id}")))
                             .ghost()
                             .xsmall()
-                            .label("继续")
+                            .label(crate::i18n::t("tools.file_transfer.action.resume"))
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.resume_transfer(transfer_id, cx);
                             })),
@@ -537,7 +591,7 @@ fn render_transfer_row(
                         Button::new(SharedString::from(format!("ft-row-cancel-{transfer_id}")))
                             .ghost()
                             .xsmall()
-                            .label("取消")
+                            .label(crate::i18n::t("tools.file_transfer.action.cancel"))
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 if needs_confirm {
                                     view.confirming_cancel_transfer = Some(transfer_id);
@@ -556,7 +610,7 @@ fn render_transfer_row(
                             )))
                             .ghost()
                             .xsmall()
-                            .label("返回")
+                            .label(crate::i18n::t("tools.file_transfer.action.back"))
                             .on_click(cx.listener(
                                 |view, _, _, cx| {
                                     view.confirming_cancel_transfer = None;
@@ -570,7 +624,7 @@ fn render_transfer_row(
                             )))
                             .danger()
                             .xsmall()
-                            .label("确认")
+                            .label(crate::i18n::t("tools.file_transfer.action.confirm"))
                             .on_click(cx.listener(
                                 move |view, _, _, cx| {
                                     view.cancel_transfer(transfer_id, cx);
@@ -583,7 +637,7 @@ fn render_transfer_row(
                         Button::new(SharedString::from(format!("ft-row-retry-{transfer_id}")))
                             .ghost()
                             .xsmall()
-                            .label("重试")
+                            .label(crate::i18n::t("tools.file_transfer.action.retry"))
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.retry_transfer(transfer_id, cx);
                             })),

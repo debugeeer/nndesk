@@ -8,8 +8,8 @@
 use chrono::{DateTime, Utc};
 use nndesk_application::ports::{
     storage::{
-        AppSettings, DEFAULT_CUSTOM_RELAY_CAP_BITRATE_KBPS, MAX_CUSTOM_RELAY_CAP_BITRATE_KBPS,
-        MIN_CUSTOM_RELAY_CAP_BITRATE_KBPS, ThemePreference,
+        AppSettings, DEFAULT_CUSTOM_RELAY_CAP_BITRATE_KBPS, LanguagePreference,
+        MAX_CUSTOM_RELAY_CAP_BITRATE_KBPS, MIN_CUSTOM_RELAY_CAP_BITRATE_KBPS, ThemePreference,
     },
     transport::RelayPolicy,
 };
@@ -21,8 +21,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::InfraError;
 
-/// 当前 `settings.toml` 支持的最高 schema 版本号（v2 新增静默自启动与自建中继码率上限，兼容读取 v1）。
-pub const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 2;
+/// 当前 `settings.toml` 支持的最高 schema 版本号（v3 新增界面语言偏好并统一默认开启静默自启，兼容读取 v1/v2）。
+pub const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 3;
 
 /// 仅解析文档头部的轻量结构，确保在遇到未知未来 schema 版本时先返回明确的版本不兼容错误。
 #[derive(Debug, Deserialize)]
@@ -32,18 +32,21 @@ struct SettingsHeaderDto {
 
 /// 顶层 `settings.toml` 持久化文档 DTO。
 ///
-/// v1 旧配置缺少 `launch_minimized_on_startup` 时默认 `false`，保留老用户原有登录后弹出主窗行为，
-/// 直至用户显式开启静默自启；`custom_relay_cap_bitrate_kbps` 缺失时默认 `16_000` kbps。
+/// v1/v2 旧配置迁移至 v3 时统一默认开启 `launch_minimized_on_startup = true`（确保既有用户与发布前自动迁移的
+/// v2 用户均默认静默驻留托盘），落盘为 v3 后再完整保留用户显式关闭为 `false` 的选择；
+/// `language` 缺失时默认 `system`，`custom_relay_cap_bitrate_kbps` 缺失时默认 `16_000` kbps。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SettingsDocumentDto {
     pub schema_version: u32,
     pub revision: u64,
     pub theme: ThemePreferenceDto,
+    #[serde(default)]
+    pub language: LanguagePreferenceDto,
     pub reduce_motion: bool,
     pub device_name: String,
     pub launch_on_startup: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub launch_minimized_on_startup: bool,
     pub enable_lan_discovery: bool,
     pub relay_policy: RelayPolicyDto,
@@ -60,6 +63,16 @@ pub(crate) enum ThemePreferenceDto {
     Light,
     Dark,
     System,
+}
+
+/// 应用界面语言偏好 DTO。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LanguagePreferenceDto {
+    #[default]
+    System,
+    ZhCn,
+    EnUs,
 }
 
 /// Iroh 中继策略 DTO。
@@ -126,7 +139,7 @@ pub(crate) struct AccessPolicyDto {
     pub trusted_peers: Vec<TrustRecordDto>,
 }
 
-/// Serde 向后兼容默认值：旧配置缺失 `require_confirmation_for_untrusted` 时默认要求确认。
+/// Serde 向后兼容默认值：缺失 `require_confirmation_for_untrusted` 或 `launch_minimized_on_startup` 时默认开启。
 fn default_true() -> bool {
     true
 }
@@ -164,7 +177,7 @@ pub(crate) fn parse_settings_toml(raw: &str, path_label: &str) -> Result<AppSett
             reason: "schema_version 不能为 0".to_owned(),
         });
     }
-    if !matches!(version, 1 | 2) {
+    if !matches!(version, 1..=3) {
         return Err(InfraError::UnsupportedSchemaVersion {
             target: "settings.toml 配置文件",
             found: version,
@@ -172,11 +185,16 @@ pub(crate) fn parse_settings_toml(raw: &str, path_label: &str) -> Result<AppSett
         });
     }
 
-    let dto: SettingsDocumentDto =
+    let mut dto: SettingsDocumentDto =
         toml::from_str(raw).map_err(|err| InfraError::CorruptConfiguration {
             path: path_label.to_owned(),
             reason: format!("配置字段解析失败：{err}"),
         })?;
+    // 兼容迁移：v1 老用户与 v0.1.43 发布前已自动升至 v2（曾默认 false）的存量用户统一默认开启静默自启；
+    // 一旦以 schema_version = 3 保存，用户显式设置的 launch_minimized_on_startup = false 将永久保留。
+    if version < 3 {
+        dto.launch_minimized_on_startup = true;
+    }
     dto.into_app_settings(path_label)
 }
 
@@ -240,6 +258,7 @@ impl SettingsDocumentDto {
             schema_version: CURRENT_SETTINGS_SCHEMA_VERSION,
             revision: next_revision,
             theme: ThemePreferenceDto::from(settings.theme),
+            language: LanguagePreferenceDto::from(settings.language),
             reduce_motion: settings.reduce_motion,
             device_name: settings.device_name.trim().to_owned(),
             launch_on_startup: settings.launch_on_startup,
@@ -261,6 +280,7 @@ impl SettingsDocumentDto {
         let settings = AppSettings {
             revision: self.revision,
             theme: ThemePreference::from(self.theme),
+            language: LanguagePreference::from(self.language),
             reduce_motion: self.reduce_motion,
             device_name: self.device_name,
             relay_policy: RelayPolicy::from(self.relay_policy),
@@ -292,6 +312,26 @@ impl From<ThemePreferenceDto> for ThemePreference {
             ThemePreferenceDto::Light => Self::Light,
             ThemePreferenceDto::Dark => Self::Dark,
             ThemePreferenceDto::System => Self::System,
+        }
+    }
+}
+
+impl From<LanguagePreference> for LanguagePreferenceDto {
+    fn from(value: LanguagePreference) -> Self {
+        match value {
+            LanguagePreference::System => Self::System,
+            LanguagePreference::ZhCn => Self::ZhCn,
+            LanguagePreference::EnUs => Self::EnUs,
+        }
+    }
+}
+
+impl From<LanguagePreferenceDto> for LanguagePreference {
+    fn from(value: LanguagePreferenceDto) -> Self {
+        match value {
+            LanguagePreferenceDto::System => Self::System,
+            LanguagePreferenceDto::ZhCn => Self::ZhCn,
+            LanguagePreferenceDto::EnUs => Self::EnUs,
         }
     }
 }

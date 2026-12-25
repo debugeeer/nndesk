@@ -6,6 +6,7 @@ use std::{sync::Arc, time::Duration};
 
 use nndesk_application::ports::storage::SecretVault;
 use nndesk_infrastructure::UNATTENDED_PASSWORD_HASH_KEY;
+use nndesk_ui::i18n::{t, tf};
 use tracing::warn;
 use zeroize::Zeroizing;
 
@@ -47,13 +48,23 @@ async fn capture_local_checkpoint(
         .vault
         .load_secret(UNATTENDED_PASSWORD_HASH_KEY)
         .await
-        .map_err(|err| format!("读取旧无人值守密码哈希失败：{err}"))?
+        .map_err(|err| {
+            tf(
+                "desktop.unattended.read_old_hash_failed",
+                &[("error", &err.to_string())],
+            )
+        })?
         .map(Zeroizing::new);
     let challenge_secret = runtime
         .vault
         .load_secret(UNATTENDED_CHALLENGE_SECRET_VAULT_KEY)
         .await
-        .map_err(|err| format!("读取旧无人值守挑战密钥失败：{err}"))?
+        .map_err(|err| {
+            tf(
+                "desktop.unattended.read_old_challenge_failed",
+                &[("error", &err.to_string())],
+            )
+        })?
         .map(Zeroizing::new);
     Ok(LocalCredentialCheckpoint {
         password_hash,
@@ -102,12 +113,18 @@ async fn restore_local_checkpoint(
         (hash, challenge) => {
             let mut errors = Vec::new();
             if let Err(err) = hash {
-                errors.push(format!("密码哈希：{err}"));
+                errors.push(tf(
+                    "desktop.unattended.part_password_hash",
+                    &[("error", &err)],
+                ));
             }
             if let Err(err) = challenge {
-                errors.push(format!("挑战密钥：{err}"));
+                errors.push(tf(
+                    "desktop.unattended.part_challenge_secret",
+                    &[("error", &err)],
+                ));
             }
-            Err(errors.join("；"))
+            Err(errors.join(t("desktop.unattended.list_sep")))
         }
     }
 }
@@ -115,9 +132,17 @@ async fn restore_local_checkpoint(
 /// 在原始错误后追加恢复结果，绝不把恢复失败包装成成功或丢失原始原因。
 fn with_restore_result(operation: &str, error: String, restore: Result<(), String>) -> String {
     match restore {
-        Ok(()) => format!("{operation}：{error}"),
-        Err(restore_error) => format!(
-            "{operation}：{error}；旧凭据恢复失败（{restore_error}），请先重试此项，暂勿修改其他设置"
+        Ok(()) => tf(
+            "desktop.unattended.op_error",
+            &[("operation", operation), ("error", &error)],
+        ),
+        Err(restore_error) => tf(
+            "desktop.unattended.op_error_restore_failed",
+            &[
+                ("operation", operation),
+                ("error", &error),
+                ("restore_error", &restore_error),
+            ],
         ),
     }
 }
@@ -126,7 +151,10 @@ fn with_restore_result(operation: &str, error: String, restore: Result<(), Strin
 fn append_pref_cleanup_error(operation: String, cleanup: Result<(), String>) -> String {
     match cleanup {
         Ok(()) => operation,
-        Err(err) => format!("{operation}；偏好事务取消或回滚未完成：{err}"),
+        Err(err) => tf(
+            "desktop.unattended.pref_cleanup_failed",
+            &[("operation", &operation), ("error", &err)],
+        ),
     }
 }
 
@@ -138,7 +166,10 @@ async fn cancel_preferences_fence_off_thread(
     let prefs = Arc::clone(&runtime.prefs);
     match tokio::task::spawn_blocking(move || prefs.cancel_preferences_fence(&fence)).await {
         Ok(result) => result,
-        Err(err) => Err(format!("后台取消偏好事务任务异常：{err}")),
+        Err(err) => Err(tf(
+            "desktop.unattended.cancel_fence_task_error",
+            &[("error", &err.to_string())],
+        )),
     }
 }
 
@@ -152,7 +183,7 @@ async fn persist_auth_mode_fenced(
     mode: nndesk_ui::AssistAuthMode,
 ) -> Result<(), String> {
     if tokio::time::Instant::now() >= forward_deadline {
-        return Err("持久化鉴权模式超时".to_owned());
+        return Err(t("desktop.unattended.persist_auth_mode_timeout").to_owned());
     }
     let fence = runtime.prefs.begin_preferences_fence();
     let prefs_mgr = Arc::clone(&runtime.prefs);
@@ -174,14 +205,17 @@ async fn persist_auth_mode_fenced(
         Ok(Err(join_err)) => {
             let cleanup = cancel_preferences_fence_off_thread(runtime, Arc::clone(&fence)).await;
             Err(append_pref_cleanup_error(
-                format!("后台持久化鉴权模式任务异常：{join_err}"),
+                tf(
+                    "desktop.unattended.persist_auth_mode_task_error",
+                    &[("error", &join_err.to_string())],
+                ),
                 cleanup,
             ))
         }
         Err(_) => {
             let cleanup = cancel_preferences_fence_off_thread(runtime, Arc::clone(&fence)).await;
             Err(append_pref_cleanup_error(
-                "持久化鉴权模式超时".to_owned(),
+                t("desktop.unattended.persist_auth_mode_timeout").to_owned(),
                 cleanup,
             ))
         }
@@ -208,8 +242,11 @@ async fn rollback_committed_unattended_state(
         match tokio::time::timeout(Duration::from_secs(3), svc.update_config(rollback_patch)).await
         {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) => Err(format!("服务配置回滚失败：{err}")),
-            Err(_) => Err("服务配置回滚超时".to_owned()),
+            Ok(Err(err)) => Err(tf(
+                "desktop.unattended.service_rollback_failed",
+                &[("error", &err)],
+            )),
+            Err(_) => Err(t("desktop.unattended.service_rollback_timeout").to_owned()),
         }
     } else {
         Ok(())
@@ -224,7 +261,7 @@ async fn rollback_committed_unattended_state(
             if let Err(err) = service {
                 errors.push(err);
             }
-            Err(errors.join("；"))
+            Err(errors.join(t("desktop.unattended.list_sep")))
         }
     }
 }
@@ -288,7 +325,7 @@ impl DesktopUiBridge {
     ) -> Result<bool, String> {
         let trimmed = password.trim().to_owned();
         if !trimmed.is_empty() && trimmed.chars().count() < 6 {
-            return Err("无人值守密码长度至少需要 6 位".to_owned());
+            return Err(t("desktop.unattended.password_too_short").to_owned());
         }
         let cleared = trimmed.is_empty();
         let fallback_to_pin = cleared && fallback_to_pin_only;
@@ -298,13 +335,13 @@ impl DesktopUiBridge {
             let _op_guard =
                 tokio::time::timeout_at(forward_deadline, rt.unattended_password_lock.lock())
                     .await
-                    .map_err(|_| "无人值守密码操作超时，请稍后重试".to_owned())?;
+                    .map_err(|_| t("desktop.unattended.op_timeout").to_owned())?;
             let auto_both = !cleared && !rt.prefs.has_explicit_assist_auth_mode();
             let prev_auth_mode = rt.prefs.ui_preferences().assist_auth_mode;
             let checkpoint =
                 tokio::time::timeout_at(forward_deadline, capture_local_checkpoint(&rt))
                     .await
-                    .map_err(|_| "读取旧无人值守凭据超时，请稍后重试".to_owned())??;
+                    .map_err(|_| t("desktop.unattended.read_old_creds_timeout").to_owned())??;
 
             // 本地 Vault 修改交给独立拥有的 Task：超时只停止等待，绝不 drop 正在执行写入的 Future。
             let local_rt = Arc::clone(&rt);
@@ -336,37 +373,51 @@ impl DesktopUiBridge {
                 }
                 Ok::<(), String>(())
             });
-            let local_outcome = match tokio::time::timeout_at(forward_deadline, &mut local_handle)
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(_) => {
-                    // 截止外部必须先等本地任务彻底结束，再恢复旧凭据，遏制延迟 Vault 写覆盖回滚。
-                    let settled = local_handle.await;
-                    let restore = restore_local_checkpoint(&rt, &checkpoint).await;
-                    let error = match settled {
-                        Ok(Ok(())) => "本地安全存储未在限时内响应".to_owned(),
-                        Ok(Err(err)) => {
-                            format!("本地安全存储未在限时内响应；延迟任务结束时返回：{err}")
-                        }
-                        Err(err) => format!("本地安全存储未在限时内响应；延迟任务异常结束：{err}"),
-                    };
-                    return Err(with_restore_result("本地凭据写入超时", error, restore));
-                }
-            };
+            let local_outcome =
+                match tokio::time::timeout_at(forward_deadline, &mut local_handle).await {
+                    Ok(outcome) => outcome,
+                    Err(_) => {
+                        // 截止外部必须先等本地任务彻底结束，再恢复旧凭据，遏制延迟 Vault 写覆盖回滚。
+                        let settled = local_handle.await;
+                        let restore = restore_local_checkpoint(&rt, &checkpoint).await;
+                        let error = match settled {
+                            Ok(Ok(())) => t("desktop.unattended.local_vault_timeout").to_owned(),
+                            Ok(Err(err)) => tf(
+                                "desktop.unattended.local_vault_timeout_late_err",
+                                &[("error", &err)],
+                            ),
+                            Err(err) => tf(
+                                "desktop.unattended.local_vault_timeout_late_panic",
+                                &[("error", &err.to_string())],
+                            ),
+                        };
+                        return Err(with_restore_result(
+                            t("desktop.unattended.op_local_write_timeout"),
+                            error,
+                            restore,
+                        ));
+                    }
+                };
             match local_outcome {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
                     // Task 已正常返回，其内部 Vault 写入均已 settle，可以安全恢复检查点。
                     let restore = restore_local_checkpoint(&rt, &checkpoint).await;
-                    return Err(with_restore_result("本地凭据写入失败", error, restore));
+                    return Err(with_restore_result(
+                        t("desktop.unattended.op_local_write_failed"),
+                        error,
+                        restore,
+                    ));
                 }
                 Err(join_err) => {
                     // panic/取消同样先取得 Task 最终回执，再执行回滚并显式透传任务失败。
                     let restore = restore_local_checkpoint(&rt, &checkpoint).await;
                     return Err(with_restore_result(
-                        "本地凭据写入任务异常",
-                        format!("本地安全存储任务 panic 或被取消：{join_err}"),
+                        t("desktop.unattended.op_local_write_task_error"),
+                        tf(
+                            "desktop.unattended.local_vault_task_panic",
+                            &[("error", &join_err.to_string())],
+                        ),
                         restore,
                     ));
                 }
@@ -403,14 +454,18 @@ impl DesktopUiBridge {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {
                         let restore = restore_local_checkpoint(&rt, &checkpoint).await;
-                        return Err(with_restore_result("服务确认失败", error, restore));
+                        return Err(with_restore_result(
+                            t("desktop.unattended.op_service_confirm_failed"),
+                            error,
+                            restore,
+                        ));
                     }
                     Err(_) => {
                         // 超时会取消强确认 Future 并触发其 desired RAII 回滚，再在截止外部完整恢复本地旧值。
                         let restore = restore_local_checkpoint(&rt, &checkpoint).await;
                         return Err(with_restore_result(
-                            "服务确认超时",
-                            "后台系统服务未在限时内响应".to_owned(),
+                            t("desktop.unattended.op_service_confirm_timeout"),
+                            t("desktop.unattended.service_response_timeout").to_owned(),
                             restore,
                         ));
                     }
@@ -436,7 +491,7 @@ impl DesktopUiBridge {
                         )
                         .await;
                         return Err(with_restore_result(
-                            "回退仅临时验证码模式失败",
+                            t("desktop.unattended.op_fallback_pin_only_failed"),
                             pref_err,
                             rollback,
                         ));
@@ -462,7 +517,7 @@ impl DesktopUiBridge {
                     )
                     .await;
                     return Err(with_restore_result(
-                        "首次设置无人值守密码后持久化 Both 鉴权模式失败",
+                        t("desktop.unattended.op_persist_both_mode_failed"),
                         pref_err,
                         rollback,
                     ));

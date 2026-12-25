@@ -132,7 +132,7 @@ pub(super) fn render_scale_card(
     let disabled_reason = scale_cap
         .disabled_reason
         .clone()
-        .unwrap_or_else(|| "远端暂不支持调整系统缩放比例".to_owned());
+        .unwrap_or_else(|| crate::i18n::t("session.control_center.scale_unsupported").to_owned());
 
     let mut trough = apple_segmented_trough(theme);
     for pct in DISPLAY_SCALE_STEPS {
@@ -165,7 +165,7 @@ pub(super) fn render_scale_card(
                 .justify_between()
                 .child(apple_section_header(
                     theme,
-                    "系统缩放 (DPI)",
+                    crate::i18n::t("session.control_center.scale_header"),
                     Some(SharedString::from(format!("{current_scale}%"))),
                 ))
                 .when(scale_cap.enabled, |hdr| {
@@ -176,7 +176,7 @@ pub(super) fn render_scale_card(
                                 .py(px(2.0))
                                 .text_size(px(10.5))
                                 .text_color(theme.subtle)
-                                .child("高倍缩放"),
+                                .child(crate::i18n::t("session.control_center.scale_high_dpi")),
                         )
                     } else {
                         hdr.child(
@@ -198,9 +198,9 @@ pub(super) fn render_scale_card(
                                     cx.notify();
                                 }))
                                 .child(if view.control_center.show_more_scales {
-                                    "收起"
+                                    crate::i18n::t("session.control_center.scale_collapse")
                                 } else {
-                                    "更多"
+                                    crate::i18n::t("session.control_center.scale_more")
                                 }),
                         )
                     }
@@ -241,21 +241,21 @@ pub(super) fn render_virtual_display_card(
     let disabled_reason = vd_cap
         .disabled_reason
         .clone()
-        .unwrap_or_else(|| "远端尚未安装虚拟屏驱动，请在被控端「设置 → 驱动」一键安装".to_owned());
+        .unwrap_or_else(|| crate::i18n::t("session.control_center.vd_missing_driver").to_owned());
 
     let mut card = apple_group_card(theme).child(apple_section_header(
         theme,
-        "虚拟显示器",
+        crate::i18n::t("session.control_center.vd_header"),
         (!vd_cap.enabled).then(|| SharedString::from(vd_cap.badge_or_default())),
     ));
 
-    let mut actions = div().flex().items_center().gap(px(6.0));
+    let mut actions = div().flex().flex_wrap().items_center().gap(px(6.0));
     if footer.in_super_screen {
         let reason = disabled_reason.clone();
         actions = actions.child(div().flex_1().child(apple_action_button(
             "cc-vd-exit-exclusive",
             Some(IconName::Monitor),
-            "退出独占虚拟屏",
+            crate::i18n::t("session.control_center.display_exit_exclusive"),
             false,
             !can_restore,
             theme,
@@ -277,7 +277,7 @@ pub(super) fn render_virtual_display_card(
         actions = actions.child(div().flex_1().child(apple_action_button(
             "cc-vd-enter-exclusive",
             Some(IconName::Sparkles),
-            "切换至独占虚拟屏",
+            crate::i18n::t("session.control_center.vd_enter_exclusive"),
             false,
             !vd_cap.enabled,
             theme,
@@ -293,7 +293,7 @@ pub(super) fn render_virtual_display_card(
             actions = actions.child(div().flex_1().child(apple_action_button(
                 "cc-vd-close-extend",
                 Some(IconName::X),
-                "关闭扩展虚拟屏",
+                crate::i18n::t("session.control_center.vd_close_extend"),
                 false,
                 !can_restore,
                 theme,
@@ -333,12 +333,16 @@ pub(super) fn render_window_card(
     }
 
     apple_group_card(theme)
-        .child(apple_section_header(theme, "窗口与缩放", None))
+        .child(apple_section_header(
+            theme,
+            crate::i18n::t("session.control_center.win_header"),
+            None,
+        ))
         .child(
             apple_segmented_trough(theme)
                 .child(apple_segment_item(
                     "cc-win-fit",
-                    "适应窗口",
+                    crate::i18n::t("session.control_center.win_fit"),
                     view.scale_mode == ScaleMode::Fit,
                     false,
                     theme,
@@ -348,7 +352,7 @@ pub(super) fn render_window_card(
                 ))
                 .child(apple_segment_item(
                     "cc-win-native",
-                    "1:1 原始像素",
+                    crate::i18n::t("session.control_center.win_native"),
                     view.scale_mode == ScaleMode::NativeOneToOne,
                     false,
                     theme,
@@ -360,7 +364,9 @@ pub(super) fn render_window_card(
         .child(apple_switch_row(
             AppleSwitchRowSpec {
                 id: "cc-win-top",
-                label: SharedString::from("窗口置顶"),
+                label: SharedString::from(crate::i18n::t(
+                    "session.control_center.win_always_on_top",
+                )),
                 subtitle: None,
                 checked: view.always_on_top,
                 disabled: false,
@@ -375,8 +381,10 @@ pub(super) fn render_window_card(
         .child(apple_switch_row(
             AppleSwitchRowSpec {
                 id: "cc-win-mini",
-                label: SharedString::from("紧凑小窗"),
-                subtitle: Some(SharedString::from("悬浮小窗模式，便捷边看边操作")),
+                label: SharedString::from(crate::i18n::t("session.control_center.win_mini_mode")),
+                subtitle: Some(SharedString::from(crate::i18n::t(
+                    "session.control_center.win_mini_mode_desc",
+                ))),
                 checked: view.mini_window_mode,
                 disabled: false,
                 disabled_badge: None,
@@ -395,7 +403,7 @@ pub(super) fn render_window_card(
                 .pt(px(2.0))
                 .child(apple_section_header(
                     theme,
-                    "小窗不透明度",
+                    crate::i18n::t("session.control_center.win_mini_opacity"),
                     Some(SharedString::from(format!("{current_opacity_pct}%"))),
                 ))
                 .child(opacity_trough),

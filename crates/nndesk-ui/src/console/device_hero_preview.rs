@@ -125,9 +125,9 @@ pub(super) fn render_device_command_card(
                                             theme,
                                             online || connected,
                                             if online || connected {
-                                                "在线"
+                                                crate::i18n::t("console.device_hero.status_online")
                                             } else {
-                                                "离线"
+                                                crate::i18n::t("console.device_hero.status_offline")
                                             },
                                         )),
                                 )
@@ -148,9 +148,12 @@ pub(super) fn render_device_command_card(
         )
         .when(connected, |card| {
             let status_text = if active_sessions > 1 {
-                format!("正在远控此设备 · {active_sessions} 个活跃窗口")
+                crate::i18n::tf(
+                    "console.device_hero.controlling_multi",
+                    &[("count", &active_sessions.to_string())],
+                )
             } else {
-                "正在远控此设备".to_owned()
+                crate::i18n::t("console.device_hero.controlling_single").to_owned()
             };
             card.child(
                 div()
@@ -181,7 +184,7 @@ pub(super) fn render_device_command_card(
                         div()
                             .text_size(theme.text_xs)
                             .text_color(theme.muted)
-                            .child("端到端加密通道已建立"),
+                            .child(crate::i18n::t("console.device_hero.e2ee_established")),
                     ),
             )
         })
@@ -220,10 +223,14 @@ fn render_command_cta_cluster(
                 Button::new("device-cmd-focus")
                     .primary()
                     .icon(IconName::MonitorPlay)
-                    .label("显示远控窗口")
+                    .label(crate::i18n::t("console.device_hero.show_window"))
                     .on_click(cx.listener(move |view, _, _, cx| {
                         match view.bridge.focus_device_session(&device_id) {
-                            Ok(()) => view.show_notice(NoticeKind::Info, "已前置显示远控窗口", cx),
+                            Ok(()) => view.show_notice(
+                                NoticeKind::Info,
+                                crate::i18n::t("console.device_hero.window_focused_notice"),
+                                cx,
+                            ),
                             Err(err) => view.show_notice(NoticeKind::Error, err, cx),
                         }
                     })),
@@ -232,7 +239,7 @@ fn render_command_cta_cluster(
                 div()
                     .id("device-cmd-disconnect")
                     .role(Role::Button)
-                    .aria_label("断开连接")
+                    .aria_label(crate::i18n::t("console.device_hero.disconnect"))
                     .h(px(32.0))
                     .px(px(12.0))
                     .rounded(theme.radius_ctrl)
@@ -253,14 +260,14 @@ fn render_command_cta_cluster(
                                 view.refresh_snapshots(cx);
                                 view.show_notice(
                                     NoticeKind::Info,
-                                    "已断开该设备的全部活跃远控会话",
+                                    crate::i18n::t("console.device_hero.disconnected_all_notice"),
                                     cx,
                                 );
                             }
                             Err(err) => view.show_notice(NoticeKind::Error, err, cx),
                         }
                     }))
-                    .child("断开连接"),
+                    .child(crate::i18n::t("console.device_hero.disconnect")),
             );
     } else if spec.online {
         cluster = cluster
@@ -270,9 +277,9 @@ fn render_command_cta_cluster(
                     .disabled(spec.launching)
                     .icon(IconName::Monitor)
                     .label(if spec.launching {
-                        "连接中…"
+                        crate::i18n::t("console.device_hero.connecting")
                     } else {
-                        "连接桌面"
+                        crate::i18n::t("console.device_hero.connect_desktop")
                     })
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.launch_device_session(
@@ -289,7 +296,7 @@ fn render_command_cta_cluster(
                     .outline()
                     .disabled(spec.launching)
                     .icon(IconName::Eye)
-                    .label("观看模式")
+                    .label(crate::i18n::t("console.device_hero.view_only"))
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.launch_device_session(
                             device_id,
@@ -308,9 +315,9 @@ fn render_command_cta_cluster(
                 .disabled(wake_busy)
                 .icon(IconName::Power)
                 .label(if wake_busy {
-                    "唤醒中…"
+                    crate::i18n::t("console.device_hero.waking")
                 } else {
-                    "局域网唤醒"
+                    crate::i18n::t("console.device_hero.wake_on_lan")
                 })
                 .on_click(cx.listener(move |view, _, _, cx| {
                     if wake_busy {
@@ -325,7 +332,7 @@ fn render_command_cta_cluster(
                 .outline()
                 .disabled(true)
                 .icon(IconName::Monitor)
-                .label("设备离线"),
+                .label(crate::i18n::t("console.device_hero.device_offline")),
         );
     }
 
@@ -339,7 +346,7 @@ fn render_command_cta_cluster(
                         .id("device-more-menu-trigger")
                         .test_support()
                         .role(Role::Button)
-                        .aria_label("更多设备操作")
+                        .aria_label(crate::i18n::t("console.device_hero.more_actions"))
                         .w(px(32.0))
                         .h(px(32.0))
                         .rounded(theme.radius_ctrl)
@@ -360,7 +367,10 @@ fn render_command_cta_cluster(
                         .justify_center()
                         .text_color(theme.muted)
                         .hover(move |style| style.bg(theme.hover).text_color(theme.foreground))
-                        .tooltip(|window, cx| Tooltip::new("更多设备操作").build(window, cx))
+                        .tooltip(|window, cx| {
+                            Tooltip::new(crate::i18n::t("console.device_hero.more_actions"))
+                                .build(window, cx)
+                        })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.device_menu_open = !view.device_menu_open;
@@ -403,9 +413,13 @@ fn format_device_command_summary(device: &Device, online: bool, active_sessions:
         DeviceOs::Unknown => "Remote Host",
     };
     if active_sessions > 0 {
-        return format!(
-            "正在远控 · {active_sessions} 个会话 · {os_label} · {}",
-            device_codec_badge(device)
+        return crate::i18n::tf(
+            "console.device_hero.summary_controlling",
+            &[
+                ("count", &active_sessions.to_string()),
+                ("os", os_label),
+                ("codec", &device_codec_badge(device)),
+            ],
         );
     }
     if online {
@@ -416,12 +430,12 @@ fn format_device_command_summary(device: &Device, online: bool, active_sessions:
         );
     }
     if device.wol.is_some() {
-        format!(
-            "{os_label} · 已配置局域网唤醒 · {}",
-            device_path_badge(device)
+        crate::i18n::tf(
+            "console.device_hero.summary_offline_wol",
+            &[("os", os_label), ("path", &device_path_badge(device))],
         )
     } else {
-        format!("{os_label} · 设备当前离线 · 待目标主机上线后即可连接")
+        crate::i18n::tf("console.device_hero.summary_offline", &[("os", os_label)])
     }
 }
 

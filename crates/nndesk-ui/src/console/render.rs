@@ -22,6 +22,11 @@ impl Render for MainConsoleView {
     /// 组装无框极简标题栏、固定侧栏、主内容区、右侧文件传输抽屉、确认弹层与底部轻提示。
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 导航等无 Window 的关闭路径也必须在下一帧前清密，失败重试时则因模态仍打开而保留输入。
+        let current_locale = crate::i18n::current_locale();
+        if current_locale != self.last_locale {
+            self.last_locale = current_locale;
+            self.refresh_input_placeholders(window, cx);
+        }
         let should_clear_lan_credential = !matches!(
             &self.active_modal,
             Some(modals::ConsoleModal::ConnectLanPeer { .. })

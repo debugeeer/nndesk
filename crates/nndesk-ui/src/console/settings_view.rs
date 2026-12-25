@@ -14,7 +14,7 @@ use gpui_kit::{
     prelude::*,
     px,
 };
-use nndesk_application::ports::storage::ThemePreference;
+use nndesk_application::ports::storage::{LanguagePreference, ThemePreference};
 
 use crate::{
     bridge::HostServiceStatusSnapshot,
@@ -24,6 +24,7 @@ use crate::{
         settings_hw_codec::render_hardware_codec_row,
         settings_tabs::{choice_button, render_keyboard_tab, render_network_tab, setting_row},
     },
+    i18n::{SUPPORTED_LOCALES, t, tf},
     theme::{
         ThemeTokens,
         ui_surface::{panel_card, section_header},
@@ -44,39 +45,95 @@ pub enum SettingsTab {
 
 impl SettingsTab {
     /// 按顺序返回当前平台可见的分页定义及其展示名称（非 Windows 平台隐藏仅支持 Windows 虚拟驱动的「驱动」分页）。
-    pub fn visible_tabs() -> &'static [(Self, &'static str, &'static str)] {
+    pub fn visible_tabs() -> Vec<(Self, &'static str, &'static str)> {
         #[cfg(windows)]
         {
-            &[
-                (Self::General, "settings-tab-general", "常规"),
-                (Self::Security, "settings-tab-security", "安全"),
-                (Self::Keyboard, "settings-tab-keyboard", "键盘"),
-                (Self::Network, "settings-tab-network", "网络"),
-                (Self::Drivers, "settings-tab-drivers", "驱动"),
-                (Self::About, "settings-tab-about", "关于"),
+            vec![
+                (
+                    Self::General,
+                    "settings-tab-general",
+                    t("settings.tabs.general"),
+                ),
+                (
+                    Self::Security,
+                    "settings-tab-security",
+                    t("settings.tabs.security"),
+                ),
+                (
+                    Self::Keyboard,
+                    "settings-tab-keyboard",
+                    t("settings.tabs.keyboard"),
+                ),
+                (
+                    Self::Network,
+                    "settings-tab-network",
+                    t("settings.tabs.network"),
+                ),
+                (
+                    Self::Drivers,
+                    "settings-tab-drivers",
+                    t("settings.tabs.drivers"),
+                ),
+                (Self::About, "settings-tab-about", t("settings.tabs.about")),
             ]
         }
         #[cfg(not(windows))]
         {
-            &[
-                (Self::General, "settings-tab-general", "常规"),
-                (Self::Security, "settings-tab-security", "安全"),
-                (Self::Keyboard, "settings-tab-keyboard", "键盘"),
-                (Self::Network, "settings-tab-network", "网络"),
-                (Self::About, "settings-tab-about", "关于"),
+            vec![
+                (
+                    Self::General,
+                    "settings-tab-general",
+                    t("settings.tabs.general"),
+                ),
+                (
+                    Self::Security,
+                    "settings-tab-security",
+                    t("settings.tabs.security"),
+                ),
+                (
+                    Self::Keyboard,
+                    "settings-tab-keyboard",
+                    t("settings.tabs.keyboard"),
+                ),
+                (
+                    Self::Network,
+                    "settings-tab-network",
+                    t("settings.tabs.network"),
+                ),
+                (Self::About, "settings-tab-about", t("settings.tabs.about")),
             ]
         }
     }
 
     /// 按顺序返回全部分页定义及其展示名称（供跨平台单元测试枚举全部分页）。
-    pub const fn all() -> [(Self, &'static str, &'static str); 6] {
+    pub fn all() -> [(Self, &'static str, &'static str); 6] {
         [
-            (Self::General, "settings-tab-general", "常规"),
-            (Self::Security, "settings-tab-security", "安全"),
-            (Self::Keyboard, "settings-tab-keyboard", "键盘"),
-            (Self::Network, "settings-tab-network", "网络"),
-            (Self::Drivers, "settings-tab-drivers", "驱动"),
-            (Self::About, "settings-tab-about", "关于"),
+            (
+                Self::General,
+                "settings-tab-general",
+                t("settings.tabs.general"),
+            ),
+            (
+                Self::Security,
+                "settings-tab-security",
+                t("settings.tabs.security"),
+            ),
+            (
+                Self::Keyboard,
+                "settings-tab-keyboard",
+                t("settings.tabs.keyboard"),
+            ),
+            (
+                Self::Network,
+                "settings-tab-network",
+                t("settings.tabs.network"),
+            ),
+            (
+                Self::Drivers,
+                "settings-tab-drivers",
+                t("settings.tabs.drivers"),
+            ),
+            (Self::About, "settings-tab-about", t("settings.tabs.about")),
         ]
     }
 }
@@ -130,7 +187,7 @@ pub fn render(
                                 .flex_shrink_0()
                                 .text_size(theme.text_title)
                                 .font_weight(FontWeight::BOLD)
-                                .child("设置"),
+                                .child(t("settings.title")),
                         )
                         .child(render_save_status_banner(view, theme)),
                 )
@@ -155,12 +212,14 @@ fn render_tabs_bar(
     let mut bar = div()
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
-        .gap(px(20.0))
+        .gap_x(px(20.0))
+        .gap_y(px(4.0))
         .border_b_1()
         .border_color(theme.border);
 
-    for &(tab, id, label) in SettingsTab::visible_tabs() {
+    for (tab, id, label) in SettingsTab::visible_tabs() {
         let is_active = tab == active;
         let show_dot = tab == SettingsTab::About && has_actionable_update;
         bar = bar.child(
@@ -256,7 +315,7 @@ pub fn describe_settings_status_banner(
     if let Some(err) = save_error {
         return SettingsStatusBanner {
             tone: SettingsBannerTone::Danger,
-            text: format!("自动保存失败（已保留草稿）：{err}"),
+            text: tf("settings.status.auto_save_failed", &[("err", err)]),
         };
     }
     if let Some(err) = sync_error {
@@ -271,9 +330,10 @@ pub fn describe_settings_status_banner(
             text: note.to_owned(),
         };
     }
+    let rev = committed_revision.to_string();
     SettingsStatusBanner {
         tone: SettingsBannerTone::Subtle,
-        text: format!("修订号 #{committed_revision} · 修改自动保存"),
+        text: tf("settings.status.revision_hint", &[("rev", rev.as_str())]),
     }
 }
 
@@ -323,9 +383,9 @@ pub fn auto_start_setting_description(host_service: &HostServiceStatusSnapshot) 
         && !host_service.stopping
         && host_service.delegated_active
     {
-        "随系统登录自动启动主控台界面（后台被控已由系统服务常驻托管）"
+        t("settings.general.autostart_desc_delegated")
     } else {
-        "随系统登录自动启动 nnDesk，保持设备在线可连"
+        t("settings.general.autostart_desc_normal")
     }
 }
 
@@ -338,23 +398,62 @@ fn render_general_tab(
     let settings = &view.settings_draft;
     let prefs = &view.ui_prefs;
     let current_theme = settings.theme;
+    let current_language = settings.language;
     let show_host_svc = view.host_service_status.supported;
 
     let local_device_name = if settings.device_name.trim().is_empty() {
-        "本机设备".to_owned()
+        t("settings.general.local_device_fallback").to_owned()
     } else {
         settings.device_name.trim().to_owned()
     };
 
+    let mut language_choices =
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(choice_button(
+                "settings-lang-system",
+                t("settings.general.language_system"),
+                current_language == LanguagePreference::System,
+                theme,
+                cx.listener(|view, _, window, cx| {
+                    view.commit_settings_change(
+                        |draft| draft.language = LanguagePreference::System,
+                        window,
+                        cx,
+                    );
+                }),
+            ));
+    for desc in SUPPORTED_LOCALES {
+        let pref = desc.preference;
+        let id = SharedString::from(format!("settings-lang-{}", desc.code));
+        language_choices = language_choices.child(choice_button(
+            id,
+            desc.native_name,
+            current_language == pref,
+            theme,
+            cx.listener(move |view, _, window, cx| {
+                view.commit_settings_change(|draft| draft.language = pref, window, cx);
+            }),
+        ));
+    }
+
     let mut card = panel_card(theme)
-        .child(section_header(theme, "常规与系统集成", None))
+        .child(section_header(
+            theme,
+            t("settings.general.section_title"),
+            None,
+        ))
         .child(setting_row(
-            "本机设备名称",
-            "在账号设备列表、局域网发现与远程协助中向其他设备展示的名称",
+            t("settings.general.device_name_title"),
+            t("settings.general.device_name_desc"),
             true,
             theme,
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(8.0))
                 .child(
@@ -367,7 +466,7 @@ fn render_general_tab(
                 .child(
                     Button::new("settings-rename-local-device")
                         .small()
-                        .label("修改…")
+                        .label(t("settings.general.rename_button"))
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.open_rename_local_modal(window, cx);
                         })),
@@ -375,17 +474,18 @@ fn render_general_tab(
                 .into_any_element(),
         ))
         .child(setting_row(
-            "外观主题",
-            "即时切换浅色、深色或跟随操作系统明暗外观",
+            t("settings.general.theme_title"),
+            t("settings.general.theme_desc"),
             true,
             theme,
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(6.0))
                 .child(choice_button(
                     "settings-theme-light",
-                    "浅色",
+                    t("settings.general.theme_light"),
                     current_theme == ThemePreference::Light,
                     theme,
                     cx.listener(|view, _, window, cx| {
@@ -398,7 +498,7 @@ fn render_general_tab(
                 ))
                 .child(choice_button(
                     "settings-theme-dark",
-                    "深色",
+                    t("settings.general.theme_dark"),
                     current_theme == ThemePreference::Dark,
                     theme,
                     cx.listener(|view, _, window, cx| {
@@ -411,7 +511,7 @@ fn render_general_tab(
                 ))
                 .child(choice_button(
                     "settings-theme-system",
-                    "跟随系统",
+                    t("settings.general.theme_system"),
                     current_theme == ThemePreference::System,
                     theme,
                     cx.listener(|view, _, window, cx| {
@@ -425,8 +525,15 @@ fn render_general_tab(
                 .into_any_element(),
         ))
         .child(setting_row(
-            "减少动态效果",
-            "禁用界面短过渡动效，提升静态视觉稳定性",
+            t("settings.general.language_title"),
+            t("settings.general.language_desc"),
+            true,
+            theme,
+            language_choices.into_any_element(),
+        ))
+        .child(setting_row(
+            t("settings.general.reduce_motion_title"),
+            t("settings.general.reduce_motion_desc"),
             true,
             theme,
             Switch::new("settings-reduce-motion")
@@ -438,7 +545,7 @@ fn render_general_tab(
                 .into_any_element(),
         ))
         .child(setting_row(
-            "开机自动启动",
+            t("settings.general.autostart_title"),
             auto_start_setting_description(&view.host_service_status),
             true,
             theme,
@@ -457,9 +564,9 @@ fn render_general_tab(
         .child({
             let auto_start_enabled = settings.launch_on_startup;
             let desc = if auto_start_enabled {
-                "系统登录后隐藏至系统托盘运行，不弹出主控台窗口；手动启动仍会正常打开主窗口。"
+                t("settings.general.autostart_silent_desc_enabled")
             } else {
-                "需先开启「开机自动启动」。系统登录后隐藏至系统托盘运行，不弹出主控台窗口；手动启动仍会正常打开主窗口。"
+                t("settings.general.autostart_silent_desc_disabled")
             };
             div()
                 .flex()
@@ -489,7 +596,7 @@ fn render_general_tab(
                                 } else {
                                     theme.muted
                                 })
-                                .child("开机自启时静默到托盘"),
+                                .child(t("settings.general.autostart_silent_title")),
                         )
                         .child(
                             div()
@@ -515,8 +622,8 @@ fn render_general_tab(
                 )
         })
         .child(setting_row(
-            "防止电脑休眠",
-            "处于活跃远控或等待接入期间阻止系统自动休眠息屏",
+            t("settings.general.prevent_sleep_title"),
+            t("settings.general.prevent_sleep_desc"),
             true,
             theme,
             Switch::new("settings-prevent-sleep")
@@ -528,8 +635,8 @@ fn render_general_tab(
                 .into_any_element(),
         ))
         .child(setting_row(
-            "远程协助剪贴板口令自动识别",
-            "粘贴包含票据与验证码的完整分享口令时自动拆填目标与 PIN",
+            t("settings.general.clipboard_assist_title"),
+            t("settings.general.clipboard_assist_desc"),
             true,
             theme,
             Switch::new("settings-clipboard-assist")

@@ -15,6 +15,7 @@ use std::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use nndesk_application::{
@@ -27,9 +28,14 @@ use nndesk_ui::{AssistAuthMode, MacKeyMapping, MacModifierTarget, UiExtraPrefere
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use crate::session_window_bounds::{
+    RememberedWindowSize, SessionWindowBoundsStore, SessionWindowSlot,
+};
+
 const UI_PREFS_FILE: &str = "ui_preferences.json";
 const RECENT_ASSIST_FILE: &str = "recent_assist.json";
 const PORT_FORWARD_RULES_FILE: &str = "port_forward_rules.json";
+const SESSION_WINDOW_BOUNDS_FILE: &str = "session_window_bounds.json";
 const MAX_RECENT_ASSIST: usize = 6;
 const SLEEP_INHIBIT_REASON: &str = "nnDesk 远程协助防休眠保护";
 
@@ -323,6 +329,7 @@ pub struct DesktopPrefsManager {
     prefs: Mutex<UiExtraPreferences>,
     recent_targets: Mutex<Vec<String>>,
     port_forward_rules: Mutex<Vec<PersistedPortForwardRule>>,
+    session_window_bounds: Mutex<SessionWindowBoundsStore>,
     sleep_prevented: Mutex<bool>,
 }
 
@@ -364,6 +371,10 @@ impl DesktopPrefsManager {
         let persisted_rules =
             read_json::<Vec<PersistedPortForwardRule>>(&root_dir.join(PORT_FORWARD_RULES_FILE))
                 .unwrap_or_default();
+        let mut session_window_bounds =
+            read_json::<SessionWindowBoundsStore>(&root_dir.join(SESSION_WINDOW_BOUNDS_FILE))
+                .unwrap_or_default();
+        session_window_bounds.sanitize();
         let mgr = Self {
             root_dir: root_dir.to_path_buf(),
             skip_os_side_effects: isolated || is_isolated_config_root(),
@@ -377,6 +388,7 @@ impl DesktopPrefsManager {
             prefs: Mutex::new(prefs.clone()),
             recent_targets: Mutex::new(recent),
             port_forward_rules: Mutex::new(persisted_rules),
+            session_window_bounds: Mutex::new(session_window_bounds),
             sleep_prevented: Mutex::new(false),
         };
         if prefs.prevent_sleep
@@ -739,6 +751,56 @@ impl DesktopPrefsManager {
         Ok(())
     }
 
+    /// 读取指定设备与窗口槽位的记忆会话窗口尺寸（损坏或非正记录返回 `None`）。
+    pub fn remembered_session_window_size(
+        &self,
+        device_id: DeviceId,
+        slot: SessionWindowSlot,
+    ) -> Option<RememberedWindowSize> {
+        self.session_window_bounds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(device_id, slot)
+    }
+
+    /// 更新并原子落盘指定设备与窗口槽位的会话窗口尺寸；无效值或未实质变化时直接跳过磁盘写入。
+    pub fn save_session_window_size(
+        &self,
+        device_id: DeviceId,
+        slot: SessionWindowSlot,
+        size: RememberedWindowSize,
+    ) -> Result<(), String> {
+        let mut guard = self
+            .session_window_bounds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut next = guard.clone();
+        if !next.upsert(device_id, slot, size, now_unix_ms()) {
+            return Ok(());
+        }
+        write_json_atomic(&self.root_dir.join(SESSION_WINDOW_BOUNDS_FILE), &next)?;
+        *guard = next;
+        Ok(())
+    }
+
+    /// 清除指定设备的全部记忆会话窗口尺寸；若无对应记录则跳过磁盘写入。
+    pub fn remove_session_window_sizes_for_device(
+        &self,
+        device_id: DeviceId,
+    ) -> Result<(), String> {
+        let mut guard = self
+            .session_window_bounds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut next = guard.clone();
+        if !next.remove_device(device_id) {
+            return Ok(());
+        }
+        write_json_atomic(&self.root_dir.join(SESSION_WINDOW_BOUNDS_FILE), &next)?;
+        *guard = next;
+        Ok(())
+    }
+
     /// 仅限集成测试注入可控 `AutoStartPort`，在隔离环境下确定性验证自启写入失败时的修订号回滚行为。
     #[doc(hidden)]
     pub fn set_auto_start_for_test(&self, auto_start: Arc<dyn AutoStartPort>) {
@@ -881,6 +943,14 @@ fn canonical_assist_target_key(trimmed: &str) -> String {
         return endpoint_id.as_str().to_owned();
     }
     trimmed.to_owned()
+}
+
+/// 返回当前 Unix 毫秒时间戳（系统时钟回退时饱和为 `0`），供 LRU 淘汰排序使用。
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {

@@ -75,13 +75,13 @@ pub fn render(
                     div()
                         .text_size(theme.text_title)
                         .font_weight(FontWeight::BOLD)
-                        .child("账号与同步"),
+                        .child(crate::i18n::t("console.account.title")),
                 )
                 .child(
                     div()
                         .text_size(theme.text_sm)
                         .text_color(theme.muted)
-                        .child("登录自建 nnDesk 服务器以跨设备同步设备簿；不登录也可纯局域网 / P2P 票据直接使用。"),
+                        .child(crate::i18n::t("console.account.subtitle")),
                 ),
         )
         .child(body)
@@ -129,13 +129,13 @@ fn render_signed_out_card(
                                 .text_size(theme.text_xs)
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.muted)
-                                .child("自建服务器地址（提交登录/注册时自动保存）"),
+                                .child(crate::i18n::t("console.account.server_url_label")),
                         )
                         .child(
                             Button::new("account-goto-network-server")
                                 .ghost()
                                 .xsmall()
-                                .label("网络设置 →")
+                                .label(crate::i18n::t("console.account.network_settings_link"))
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.settings_tab = SettingsTab::Network;
                                     view.select_nav(ConsoleNav::Settings, cx);
@@ -159,20 +159,18 @@ fn render_signed_out_card(
                                 .text_size(theme.text_body)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(if register_mode {
-                                    "注册新账号"
+                                    crate::i18n::t("console.account.register_title")
                                 } else {
-                                    "登录自建账号"
+                                    crate::i18n::t("console.account.login_title")
                                 }),
                         )
-                        .when_some(status_badge, |row, badge| {
-                            row.child(soft_tag(theme, badge))
-                        }),
+                        .when_some(status_badge, |row, badge| row.child(soft_tag(theme, badge))),
                 )
                 .child(
                     div()
                         .text_size(theme.text_xs)
                         .text_color(theme.muted)
-                        .child("自建 nndesk-server 同时支持「账号密码同步设备簿」与「内置 P2P 中继」。"),
+                        .child(crate::i18n::t("console.account.server_dual_hint")),
                 )
                 .child(
                     div()
@@ -194,9 +192,9 @@ fn render_signed_out_card(
                 )
                 .when(register_mode && policy.show_invite_code, |col| {
                     let label = if policy.invite_code_required {
-                        "邀请码（必填）"
+                        crate::i18n::t("console.account.invite_label_required")
                     } else {
-                        "邀请码（选填）"
+                        crate::i18n::t("console.account.invite_label_optional")
                     };
                     col.child(
                         div()
@@ -222,7 +220,9 @@ fn render_signed_out_card(
                                             .border_color(theme.danger)
                                             .p(px(1.0))
                                     })
-                                    .child(Input::new(&view.account_invite_code_input).disabled(busy)),
+                                    .child(
+                                        Input::new(&view.account_invite_code_input).disabled(busy),
+                                    ),
                             )
                             .when_some(policy.invite_caption, |el, caption| {
                                 el.child(
@@ -278,16 +278,16 @@ fn render_signed_out_card(
                                         .disabled(busy || submit_blocked)
                                         .label(if busy {
                                             if register_mode {
-                                                "正在注册…"
+                                                crate::i18n::t("console.account.registering")
                                             } else {
-                                                "正在登录…"
+                                                crate::i18n::t("console.account.logging_in")
                                             }
                                         } else if submit_blocked {
-                                            "注册已关闭"
+                                            crate::i18n::t("console.account.reg_closed_button")
                                         } else if register_mode {
-                                            "注册并登录"
+                                            crate::i18n::t("console.account.register_and_login")
                                         } else {
-                                            "登录"
+                                            crate::i18n::t("console.account.login_button")
                                         })
                                         .on_click(cx.listener(|view, _, window, cx| {
                                             submit_account_auth(view, window, cx);
@@ -299,9 +299,9 @@ fn render_signed_out_card(
                                         .small()
                                         .disabled(busy)
                                         .label(if register_mode {
-                                            "已有账号？返回登录"
+                                            crate::i18n::t("console.account.switch_to_login")
                                         } else {
-                                            "注册新账号"
+                                            crate::i18n::t("console.account.register_title")
                                         })
                                         .on_click(cx.listener(|view, _, window, cx| {
                                             toggle_register_mode(view, window, cx);
@@ -312,7 +312,7 @@ fn render_signed_out_card(
                             div()
                                 .text_size(theme.text_xs)
                                 .text_color(theme.subtle)
-                                .child("不登录也可纯局域网 / P2P 票据使用"),
+                                .child(crate::i18n::t("console.account.offline_ok_hint")),
                         ),
                 ),
         )
@@ -335,10 +335,13 @@ fn render_signed_in_card(
     let username = account
         .username
         .clone()
-        .unwrap_or_else(|| "已登录用户".to_owned());
+        .unwrap_or_else(|| crate::i18n::t("console.account.signed_in_user_fallback").to_owned());
     let server = account.server_url.clone();
     let sync_line = match &account.last_synced_at {
-        Some(ts) => format!("{} · 最近同步 {}", account.sync_summary, ts),
+        Some(ts) => crate::i18n::tf(
+            "console.account.sync_line_with_time",
+            &[("summary", &account.sync_summary), ("time", ts)],
+        ),
         None => account.sync_summary.clone(),
     };
     let advertised_relay = account
@@ -395,7 +398,10 @@ fn render_signed_in_card(
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .child(username),
                                         )
-                                        .child(soft_tag(theme, "已登录")),
+                                        .child(soft_tag(
+                                            theme,
+                                            crate::i18n::t("console.account.signed_in_badge"),
+                                        )),
                                 )
                                 .child(
                                     div()
@@ -413,9 +419,9 @@ fn render_signed_in_card(
                         .small()
                         .disabled(busy || rebind_busy)
                         .label(if signing_out {
-                            "退出中…"
+                            crate::i18n::t("console.account.signing_out")
                         } else {
-                            "退出登录"
+                            crate::i18n::t("console.account.sign_out")
                         })
                         .on_click(cx.listener(|view, _, _, cx| {
                             if view.account_busy.is_busy() || view.rebind_busy {
@@ -438,7 +444,7 @@ fn render_signed_in_card(
                                             view.refresh_snapshots(cx);
                                             view.show_notice(
                                                 NoticeKind::Info,
-                                                "已退出自建服务器账号",
+                                                crate::i18n::t("console.account.signed_out_notice"),
                                                 cx,
                                             );
                                         }
@@ -477,9 +483,9 @@ fn render_signed_in_card(
                                     .small()
                                     .disabled(busy || rebind_busy)
                                     .label(if rebind_busy {
-                                        "绑定中…"
+                                        crate::i18n::t("console.account.rebinding")
                                     } else {
-                                        "重新绑定本机"
+                                        crate::i18n::t("console.account.rebind_local_host")
                                     })
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         if view.rebind_busy || view.account_busy.is_busy() {
@@ -503,7 +509,7 @@ fn render_signed_in_card(
                                                         if view.account_snapshot.signed_in {
                                                             view.show_notice(
                                                                 NoticeKind::Success,
-                                                                "已重新绑定本机到当前账号",
+                                                                crate::i18n::t("console.account.rebind_success"),
                                                                 cx,
                                                             );
                                                         }
@@ -525,9 +531,9 @@ fn render_signed_in_card(
                                 .disabled(busy)
                                 .icon(IconName::RefreshCw)
                                 .label(if syncing {
-                                    "同步中…"
+                                    crate::i18n::t("console.account.syncing")
                                 } else {
-                                    "立即同步设备"
+                                    crate::i18n::t("console.account.sync_now")
                                 })
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     if view.account_busy.is_busy() {
@@ -550,8 +556,9 @@ fn render_signed_in_card(
                                                     view.refresh_snapshots(cx);
                                                     view.show_notice(
                                                         NoticeKind::Success,
-                                                        format!(
-                                                            "设备簿同步完成，共 {count} 台设备"
+                                                        crate::i18n::tf(
+                                                            "console.account.sync_done_notice",
+                                                            &[("count", &count.to_string())],
                                                         ),
                                                         cx,
                                                     );
@@ -591,8 +598,11 @@ fn render_advertised_relay_banner(
 ) -> AnyElement {
     if relay_active {
         let message = match relay_quic_port {
-            Some(port) => format!("已启用自建中继（UDP {port} P2P 打洞就绪）"),
-            None => format!("已启用自建中继（{relay_url}）"),
+            Some(port) => crate::i18n::tf(
+                "console.account.relay_active_udp",
+                &[("port", &port.to_string())],
+            ),
+            None => crate::i18n::tf("console.account.relay_active_url", &[("url", &relay_url)]),
         };
         return div()
             .mt(px(2.0))
@@ -622,7 +632,10 @@ fn render_advertised_relay_banner(
 
     let relay_for_click = relay_url.clone();
     let detail = match relay_quic_port {
-        Some(port) => format!("{relay_url}（UDP {port}）"),
+        Some(port) => crate::i18n::tf(
+            "console.account.relay_detail_udp",
+            &[("url", &relay_url), ("port", &port.to_string())],
+        ),
         None => relay_url,
     };
 
@@ -649,7 +662,7 @@ fn render_advertised_relay_banner(
                         .text_size(theme.text_xs)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .child("检测到服务器内置自建中继，当前尚未启用"),
+                        .child(crate::i18n::t("console.account.relay_detected_banner")),
                 )
                 .child(
                     div()
@@ -666,9 +679,9 @@ fn render_advertised_relay_banner(
                 .xsmall()
                 .disabled(relay_busy)
                 .label(if relay_busy {
-                    "切换中…"
+                    crate::i18n::t("console.account.switching_relay")
                 } else {
-                    "一键切换自建中继"
+                    crate::i18n::t("console.account.switch_relay_button")
                 })
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.apply_custom_relay_async(relay_for_click.clone(), window, cx);
@@ -703,7 +716,7 @@ fn render_local_node_identity_card(
                     div()
                         .text_size(theme.text_sm)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("本机 P2P 节点标识"),
+                        .child(crate::i18n::t("console.account.local_node_title")),
                 )
                 .child(
                     div()
@@ -742,11 +755,14 @@ fn render_local_node_identity_card(
                         .ghost()
                         .xsmall()
                         .icon(IconName::Copy)
-                        .label("复制")
+                        .label(crate::i18n::t("console.account.copy"))
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.copy_text(
                                 &endpoint_copy,
-                                format!("已复制本机 EndpointId：{endpoint_short}"),
+                                crate::i18n::tf(
+                                    "console.account.copied_endpoint",
+                                    &[("id", &endpoint_short)],
+                                ),
                                 cx,
                             );
                         })),

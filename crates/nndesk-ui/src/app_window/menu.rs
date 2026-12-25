@@ -47,7 +47,10 @@ pub(super) fn action_arms_auto_activation(
 /// 首帧超时前不暴露无效操作，超时后只请求本窗口恢复画面。
 pub(super) fn first_frame_actions(timed_out: bool) -> Vec<(Action, String)> {
     if timed_out {
-        vec![(Action::Focus, "重试".into())]
+        vec![(
+            Action::Focus,
+            crate::i18n::t("tools.app_window.action.retry").into(),
+        )]
     } else {
         Vec::new()
     }
@@ -77,16 +80,37 @@ impl StandaloneAppWindowView {
             return overlays::actions(&self.interaction.snapshot.status);
         }
         let mut rows = vec![
-            (Action::Quality(Quality::Auto), "自动".into()),
-            (Action::Quality(Quality::Smooth), "流畅".into()),
-            (Action::Quality(Quality::Balanced), "均衡".into()),
-            (Action::Quality(Quality::High), "高画质".into()),
-            (Action::Clipboard, "双向剪贴板".into()),
+            (
+                Action::Quality(Quality::Auto),
+                crate::i18n::t("tools.app_window.quality.auto").into(),
+            ),
+            (
+                Action::Quality(Quality::Smooth),
+                crate::i18n::t("tools.app_window.quality.smooth").into(),
+            ),
+            (
+                Action::Quality(Quality::Balanced),
+                crate::i18n::t("tools.app_window.quality.balanced").into(),
+            ),
+            (
+                Action::Quality(Quality::High),
+                crate::i18n::t("tools.app_window.quality.high").into(),
+            ),
+            (
+                Action::Clipboard,
+                crate::i18n::t("tools.app_window.menu.clipboard").into(),
+            ),
         ];
         if self.interaction.streaming() && self.interaction.snapshot.can_restore_original_bounds {
-            rows.push((Action::Bounds, "恢复远端原尺寸".into()));
+            rows.push((
+                Action::Bounds,
+                crate::i18n::t("tools.app_window.action.restore_bounds").into(),
+            ));
         }
-        rows.push((Action::Reconnect, "重新连接".into()));
+        rows.push((
+            Action::Reconnect,
+            crate::i18n::t("tools.app_window.action.reconnect").into(),
+        ));
         rows
     }
 
@@ -235,7 +259,10 @@ pub(super) fn render(
     let mut panel = popup_surface(theme, metrics.cc_menu_width)
         .occlude()
         .max_h(viewport.height - metrics.session_topbar_height - metrics.gap * 2.0)
-        .child(submenu_group_title(theme, "画质档位"))
+        .child(submenu_group_title(
+            theme,
+            crate::i18n::t("tools.app_window.menu.quality_group"),
+        ))
         .child(list)
         .when_some(connection_summary(snapshot), |panel, summary| {
             panel.child(

@@ -25,7 +25,7 @@ impl AccountSyncManager {
     ) -> Result<(), String> {
         let (current_scope, current_gen) = self.device_mutation_context()?;
         if current_gen != expected_gen || current_scope != *expected_scope {
-            return Err("账号会话已切换，请重试".to_owned());
+            return Err(nndesk_ui::i18n::t("desktop.account.session_switched_retry").to_owned());
         }
         Ok(())
     }
@@ -115,7 +115,12 @@ impl AccountSyncManager {
             .settings_store
             .save_if_revision_matches(&next, current_settings.revision)
             .await
-            .map_err(|err| format!("持久化服务端回拉设备名失败：{err}"))?;
+            .map_err(|err| {
+                nndesk_ui::i18n::tf(
+                    "desktop.account.persist_pulled_name_failed",
+                    &[("error", &err.to_string())],
+                )
+            })?;
         if self
             .ensure_session_context_matches(expected_gen, &expected_scope)
             .is_err()
@@ -135,6 +140,7 @@ impl AccountSyncManager {
                 .unwrap_or_else(|p| p.into_inner());
             updated.launch_on_startup = cached.launch_on_startup;
             updated.launch_minimized_on_startup = cached.launch_minimized_on_startup;
+            updated.language = cached.language;
             drop(cached);
             *self
                 .cached_settings
@@ -180,7 +186,7 @@ impl AccountSyncManager {
     ) -> Result<AppSettings, String> {
         let trimmed = new_name.trim();
         if trimmed.is_empty() {
-            return Err("本机名称不能为空".to_owned());
+            return Err(nndesk_ui::i18n::t("desktop.settings.device_name_empty").to_owned());
         }
         let clean: String = trimmed.chars().take(64).collect();
         // 在等待 sync_lock 之前捕获完整上下文，保证排队期间账号切换/登出后不会误用新会话。
@@ -195,37 +201,39 @@ impl AccountSyncManager {
         let _sync_guard = self.lock_sync().await;
         self.ensure_session_context_matches(expected_gen, &initial_scope)?;
 
-        let canonical_name = if let (Some(sess), Some(_scope)) =
-            (&initial_session_opt, &initial_scope)
-        {
-            let req = PatchDeviceRequest {
-                name: Some(clean.clone()),
-                ..PatchDeviceRequest::default()
-            };
-            let view = self
-                .api
-                .patch_device(
-                    &sess.server_url,
-                    &sess.token,
-                    initial_endpoint.as_str(),
-                    &req,
-                )
-                .await?;
-            if self
-                .ensure_session_context_matches(expected_gen, &initial_scope)
-                .is_err()
-            {
-                return Err("账号会话已切换，服务端已接受本机名称更新但未写入本地设置".to_owned());
-            }
-            let canonical = view.name.trim();
-            if canonical.is_empty() {
-                clean
+        let canonical_name =
+            if let (Some(sess), Some(_scope)) = (&initial_session_opt, &initial_scope) {
+                let req = PatchDeviceRequest {
+                    name: Some(clean.clone()),
+                    ..PatchDeviceRequest::default()
+                };
+                let view = self
+                    .api
+                    .patch_device(
+                        &sess.server_url,
+                        &sess.token,
+                        initial_endpoint.as_str(),
+                        &req,
+                    )
+                    .await?;
+                if self
+                    .ensure_session_context_matches(expected_gen, &initial_scope)
+                    .is_err()
+                {
+                    return Err(nndesk_ui::i18n::t(
+                        "desktop.account.session_switched_name_not_saved",
+                    )
+                    .to_owned());
+                }
+                let canonical = view.name.trim();
+                if canonical.is_empty() {
+                    clean
+                } else {
+                    canonical.chars().take(64).collect()
+                }
             } else {
-                canonical.chars().take(64).collect()
-            }
-        } else {
-            clean
-        };
+                clean
+            };
 
         self.persist_authoritative_host_name(&canonical_name, expected_gen, &initial_scope)
             .await
@@ -269,7 +277,12 @@ impl AccountSyncManager {
             self.settings_store
                 .save_if_revision_matches(&next, current.revision)
                 .await
-                .map_err(|err| format!("持久化本机名称失败：{err}"))?
+                .map_err(|err| {
+                    nndesk_ui::i18n::tf(
+                        "desktop.account.persist_local_name_failed",
+                        &[("error", &err.to_string())],
+                    )
+                })?
         };
         self.ensure_session_context_matches(expected_gen, expected_scope)?;
         *self.device_name.lock().unwrap_or_else(|p| p.into_inner()) = saved.device_name.clone();

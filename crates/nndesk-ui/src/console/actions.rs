@@ -201,7 +201,11 @@ impl MainConsoleView {
         if next_context != self.account_snapshot.device_action_context()
             && self.invalidate_device_action_modal_for_session_change(&next_context, cx)
         {
-            self.show_notice(NoticeKind::Error, "账号会话已变更，请重新打开设备操作", cx);
+            self.show_notice(
+                NoticeKind::Error,
+                crate::i18n::t("console.actions.session_changed_reopen"),
+                cx,
+            );
             ui_changed = true;
         }
         if next_account != self.account_snapshot {
@@ -222,7 +226,11 @@ impl MainConsoleView {
             ui_changed = true;
         }
         if self.update_panel.take_up_to_date_notice() {
-            self.show_notice(NoticeKind::Success, "当前已是最新版本", cx);
+            self.show_notice(
+                NoticeKind::Success,
+                crate::i18n::t("console.actions.already_latest"),
+                cx,
+            );
             ui_changed = true;
         }
         let next_host_service = self.bridge.host_service_status();
@@ -406,7 +414,11 @@ impl MainConsoleView {
             if let Some(nav) = target {
                 self.select_nav(nav, cx);
             }
-            self.show_notice(NoticeKind::Info, "当前入站远控会话已结束", cx);
+            self.show_notice(
+                NoticeKind::Info,
+                crate::i18n::t("console.actions.incoming_ended"),
+                cx,
+            );
             return;
         }
 
@@ -558,7 +570,11 @@ impl MainConsoleView {
                 true
             }
             Err(err) => {
-                self.show_notice(NoticeKind::Error, format!("复制失败：{err}"), cx);
+                self.show_notice(
+                    NoticeKind::Error,
+                    crate::i18n::tf("console.actions.copy_failed", &[("err", &err)]),
+                    cx,
+                );
                 false
             }
         }

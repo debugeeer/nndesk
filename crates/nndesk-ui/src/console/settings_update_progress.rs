@@ -16,9 +16,10 @@ use gpui_kit::{
     px,
 };
 
-use super::{RELEASE_PAGE_BUTTON_LABEL, format_version_tag, run_update_action};
+use super::{format_version_tag, release_page_button_label, run_update_action};
 use crate::{
     console::MainConsoleView,
+    i18n::{t, tf},
     theme::{ThemeTokens, ui_surface::mono_meta_badge},
 };
 
@@ -45,7 +46,11 @@ pub(super) fn render_downloading_body(
             pct
         )
     } else {
-        format!("已下载 {}", format_bytes(received_bytes))
+        let downloaded = format_bytes(received_bytes);
+        tf(
+            "settings.update.downloaded_bytes",
+            &[("bytes", downloaded.as_str())],
+        )
     };
 
     div()
@@ -55,6 +60,7 @@ pub(super) fn render_downloading_body(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
@@ -63,7 +69,10 @@ pub(super) fn render_downloading_body(
                         .text_size(theme.text_sm)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
-                        .child(format!("正在下载更新 {version_tag}")),
+                        .child(tf(
+                            "settings.update.downloading_title",
+                            &[("version", version_tag.as_str())],
+                        )),
                 )
                 .child(
                     div()
@@ -92,17 +101,20 @@ pub(super) fn render_downloading_body(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(180.0))
                         .text_size(theme.text_xs)
                         .text_color(theme.subtle)
                         .child(if total_bytes > 0 && received_bytes >= total_bytes {
-                            "下载完成，正在校验 SHA-256 完整性与安装包安全边界…"
+                            t("settings.update.verifying_download")
                         } else {
-                            "下载完成后将自动校验 SHA-256 完整性与安装包格式安全边界"
+                            t("settings.update.downloading_verify_hint")
                         }),
                 )
                 .child(
@@ -110,7 +122,7 @@ pub(super) fn render_downloading_body(
                         .ghost()
                         .small()
                         .icon(IconName::X)
-                        .label("取消下载")
+                        .label(t("settings.update.cancel_download"))
                         .on_click(cx.listener(|view, _, _, cx| {
                             let res = view.bridge.cancel_update_download();
                             run_update_action(view, res, cx);
@@ -146,6 +158,7 @@ pub(super) fn render_ready_to_install_body(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
@@ -166,7 +179,10 @@ pub(super) fn render_ready_to_install_body(
                                 .text_size(theme.text_sm)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
-                                .child(format!("{version_tag} 已通过 Ed25519 验签与 SHA-256 校验")),
+                                .child(tf(
+                                    "settings.update.ready_title",
+                                    &[("version", version_tag.as_str())],
+                                )),
                         ),
                 )
                 .when(show_tag, |row| {
@@ -198,6 +214,7 @@ pub(super) fn render_ready_to_install_body(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(10.0))
@@ -206,7 +223,7 @@ pub(super) fn render_ready_to_install_body(
                         .primary()
                         .small()
                         .icon(IconName::RotateCw)
-                        .label("重启并安装")
+                        .label(t("settings.update.restart_and_install"))
                         .on_click(cx.listener(|view, _, _, cx| {
                             let res = view.bridge.install_update_and_restart();
                             run_update_action(view, res, cx);
@@ -216,7 +233,7 @@ pub(super) fn render_ready_to_install_body(
                     div()
                         .text_size(theme.text_xs)
                         .text_color(theme.subtle)
-                        .child("安装过程中将优雅退出当前实例并自动重启新版"),
+                        .child(t("settings.update.install_hint")),
                 ),
         )
         .into_any_element()
@@ -227,6 +244,7 @@ pub(super) fn render_installing_body(version: &str, theme: ThemeTokens) -> AnyEl
     let version_tag = format_version_tag(version);
     div()
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap(px(12.0))
@@ -234,7 +252,10 @@ pub(super) fn render_installing_body(version: &str, theme: ThemeTokens) -> AnyEl
             div()
                 .text_size(theme.text_xs)
                 .text_color(theme.muted)
-                .child(format!("正在应用 {version_tag} 更新载荷并准备重启应用…")),
+                .child(tf(
+                    "settings.update.installing_hint",
+                    &[("version", version_tag.as_str())],
+                )),
         )
         .child(
             Button::new("settings-update-installing")
@@ -242,7 +263,7 @@ pub(super) fn render_installing_body(version: &str, theme: ThemeTokens) -> AnyEl
                 .small()
                 .disabled(true)
                 .icon(IconName::RotateCw)
-                .label("正在安装并重启…"),
+                .label(t("settings.update.installing_button")),
         )
         .into_any_element()
 }
@@ -254,7 +275,7 @@ pub(super) fn render_error_body(
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
     let error_text = if message.trim().is_empty() {
-        "检查或下载更新失败，请稍后重试或前往发布页手动下载".to_owned()
+        t("settings.update.error_default").to_owned()
     } else {
         message.trim().to_owned()
     };
@@ -291,13 +312,14 @@ pub(super) fn render_error_body(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(8.0))
                 .child(
                     Button::new("settings-update-retry")
                         .small()
                         .icon(IconName::RefreshCw)
-                        .label("重试检查")
+                        .label(t("settings.update.retry_check"))
                         .on_click(cx.listener(|view, _, _, cx| {
                             let res = view.bridge.check_for_updates();
                             run_update_action(view, res, cx);
@@ -308,7 +330,7 @@ pub(super) fn render_error_body(
                         .ghost()
                         .small()
                         .icon(IconName::ArrowRight)
-                        .label(RELEASE_PAGE_BUTTON_LABEL)
+                        .label(release_page_button_label())
                         .on_click(cx.listener(|view, _, _, cx| {
                             let res = view.bridge.open_releases_page();
                             run_update_action(view, res, cx);

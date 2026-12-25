@@ -130,6 +130,9 @@ pub fn run_native_windows_with_mode(
     application.run(move |cx| {
         record_gui_thread();
         gpui_kit::init(cx);
+        let os_locale = crate::runtime::detect_system_locale_tag();
+        nndesk_ui::i18n::init_system_locale(os_locale.as_deref());
+        nndesk_ui::i18n::apply_language_preference(desktop_runtime.cached_settings().language);
         nndesk_ui::bind_remote_passthrough_keys(cx);
         let was_controlled = Rc::new(Cell::new(false));
         let registry = Rc::new(RefCell::new(WindowRegistry {
@@ -570,9 +573,9 @@ fn handle_window_command(
                 && let Err(err) = handle.update(cx, |_, window, cx| {
                     drop(window.prompt(
                         gpui_kit::PromptLevel::Critical,
-                        "保存应用失败",
+                        nndesk_ui::i18n::t("desktop.dialog.app_save_failed_title"),
                         Some(&detail),
-                        &["确定"],
+                        &[nndesk_ui::i18n::t("desktop.dialog.ok")],
                         cx,
                     ));
                 })
@@ -672,6 +675,31 @@ fn handle_window_command(
             refresh_all_window_themes(registry, preference, reduce_motion, cx);
             standalone::refresh_themes(registry, preference, reduce_motion, cx);
         }
+        WindowCommand::RefreshLanguage { language } => {
+            nndesk_ui::i18n::apply_language_preference(language);
+            let console = { registry.borrow().console.clone() };
+            if let Some((handle, weak_console)) = console {
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.set_window_title(application_title());
+                    let _ = weak_console.update(cx, |_, cx| cx.notify());
+                    window.refresh();
+                });
+            }
+            sessions::refresh_all_session_titles_and_notify(&desktop_runtime, registry, cx);
+            terminals::refresh_all_terminal_and_transfer_titles(&desktop_runtime, registry, cx);
+            standalone::refresh_language(registry, cx);
+            if let Some(tray_handle) = tray {
+                let controllers = desktop_runtime.incoming_controller_snapshots();
+                tray_handle.refresh_locale(&controllers);
+            }
+            macos_menu::install_platform_app_menus(
+                Rc::clone(registry),
+                Rc::clone(quitting),
+                tray_active,
+                single_instance_shutdown.cloned(),
+                cx,
+            );
+        }
         WindowCommand::SyncSystemCursorVisibility => {
             // P2-01：执行同步并回报真实结果；`sync_system_cursor_visibility` 内部
             // 分配新的单调序号并将结果写入结果槽，供桥接层重试任务精确关联。
@@ -699,7 +727,7 @@ fn handle_window_command(
                             view.refresh_snapshots(cx);
                             view.show_incoming_notice(
                                 nndesk_ui::console::NoticeKind::Info,
-                                "已断开全部入站远控连接",
+                                nndesk_ui::i18n::t("desktop.notice.incoming_disconnected_all"),
                                 cx,
                             );
                         });
@@ -717,7 +745,10 @@ fn handle_window_command(
                         view.refresh_snapshots(cx);
                         view.show_incoming_notice(
                             nndesk_ui::console::NoticeKind::Error,
-                            format!("断开入站远控失败：{error}"),
+                            nndesk_ui::i18n::tf(
+                                "desktop.notice.incoming_disconnect_failed",
+                                &[("error", &error)],
+                            ),
                             cx,
                         );
                     },

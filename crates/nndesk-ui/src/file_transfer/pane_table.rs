@@ -69,10 +69,31 @@ pub(super) fn render_table_header(
                     )
                 }),
         )
-        .child(div().flex_1().min_w_0().child("名称"))
-        .child(div().w(px(96.0)).flex_shrink_0().child("修改日期"))
-        .child(div().w(px(56.0)).flex_shrink_0().child("类型"))
-        .child(div().w(px(62.0)).flex_shrink_0().text_right().child("大小"))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(crate::i18n::t("tools.file_transfer.col.name")),
+        )
+        .child(
+            div()
+                .w(px(96.0))
+                .flex_shrink_0()
+                .child(crate::i18n::t("tools.file_transfer.col.modified")),
+        )
+        .child(
+            div()
+                .w(px(80.0))
+                .flex_shrink_0()
+                .child(crate::i18n::t("tools.file_transfer.col.type")),
+        )
+        .child(
+            div()
+                .w(px(68.0))
+                .flex_shrink_0()
+                .text_right()
+                .child(crate::i18n::t("tools.file_transfer.col.size")),
+        )
         .into_any_element()
 }
 
@@ -94,9 +115,9 @@ pub(super) fn render_file_rows(
 
     if pane.loading && pane.entries.is_empty() {
         let loading_title = if side == FilePaneSide::Remote && pane.is_at_root() {
-            "正在连接远端设备…"
+            crate::i18n::t("tools.file_transfer.loading.connecting_remote")
         } else {
-            "正在读取目录…"
+            crate::i18n::t("tools.file_transfer.loading.reading_dir")
         };
         return list
             .child(empty_state(theme, IconName::RefreshCw, loading_title, None))
@@ -117,7 +138,7 @@ pub(super) fn render_file_rows(
                     .child(empty_state(
                         theme,
                         IconName::TriangleAlert,
-                        "目录读取失败",
+                        crate::i18n::t("tools.file_transfer.error.read_dir_failed"),
                         Some(SharedString::from(err.clone())),
                     ))
                     .child(
@@ -130,7 +151,9 @@ pub(super) fn render_file_rows(
                                     .primary()
                                     .small()
                                     .icon(IconName::RefreshCw)
-                                    .label("重新连接 / 重试")
+                                    .label(crate::i18n::t(
+                                        "tools.file_transfer.action.reconnect_retry",
+                                    ))
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         view.refresh_pane(side, cx);
                                     })),
@@ -141,7 +164,9 @@ pub(super) fn render_file_rows(
                                         "ft-{prefix}-error-back-current"
                                     )))
                                     .small()
-                                    .label("返回当前目录")
+                                    .label(crate::i18n::t(
+                                        "tools.file_transfer.action.back_current_dir",
+                                    ))
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         view.clear_pane_error(side, cx);
                                     })),
@@ -154,15 +179,15 @@ pub(super) fn render_file_rows(
 
     if pane.entries.is_empty() {
         let hint = if pane.is_at_root() {
-            "暂无可用磁盘或快捷目录，请点击工具栏刷新重试"
+            crate::i18n::t("tools.file_transfer.empty.roots_hint")
         } else {
-            "当前目录为空，可点击上方新建文件夹或从对端发送文件至此"
+            crate::i18n::t("tools.file_transfer.empty.dir_hint")
         };
         return list
             .child(empty_state(
                 theme,
                 IconName::FolderOpen,
-                "暂无内容",
+                crate::i18n::t("tools.file_transfer.empty.title"),
                 Some(SharedString::from(hint)),
             ))
             .into_any_element();
@@ -266,7 +291,7 @@ pub(super) fn render_file_rows(
                     )
                     .child(
                         div()
-                            .w(px(56.0))
+                            .w(px(80.0))
                             .flex_shrink_0()
                             .text_size(px(11.0))
                             .text_color(theme.subtle)
@@ -275,7 +300,7 @@ pub(super) fn render_file_rows(
                     )
                     .child(
                         div()
-                            .w(px(62.0))
+                            .w(px(68.0))
                             .flex_shrink_0()
                             .font_family(ThemeTokens::mono_font_family())
                             .text_size(px(11.0))

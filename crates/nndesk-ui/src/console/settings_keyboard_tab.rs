@@ -20,6 +20,7 @@ use super::{choice_button, setting_row};
 use crate::{
     bridge::{MacKeyMapping, MacModifierTarget},
     console::{MainConsoleView, NoticeKind},
+    i18n::{t, tf},
     session::input_bridge::{current_local_os, settings_shortcut_labels_for_os},
     theme::{
         ThemeTokens,
@@ -41,20 +42,23 @@ pub(crate) fn render_keyboard_tab(
     let mut shortcut_card = panel_card(theme).child(
         div()
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(10.0))
             .child(section_header(
                 theme,
-                "功能快捷键",
-                Some(SharedString::from("本地最高优先级保留，绝不误传远端")),
+                t("settings.keyboard.shortcuts_section_title"),
+                Some(SharedString::from(t(
+                    "settings.keyboard.shortcuts_section_desc",
+                ))),
             ))
             .child(
                 Button::new("settings-reset-keybinds")
                     .ghost()
                     .xsmall()
                     .icon(IconName::RotateCw)
-                    .label("还原默认按键")
+                    .label(t("settings.keyboard.reset_defaults"))
                     .on_click(cx.listener(|view, _, _, cx| {
                         if view.commit_ui_prefs_change(
                             |p| p.mac_key_mapping = MacKeyMapping::default(),
@@ -62,11 +66,15 @@ pub(crate) fn render_keyboard_tab(
                         ) {
                             view.show_notice(
                                 NoticeKind::Info,
-                                "已还原默认快捷键与 macOS 键位映射",
+                                t("settings.keyboard.reset_done"),
                                 cx,
                             );
                         } else if let Some(err) = view.settings_save_error.clone() {
-                            view.show_notice(NoticeKind::Error, format!("还原失败：{err}"), cx);
+                            view.show_notice(
+                                NoticeKind::Error,
+                                tf("settings.keyboard.reset_failed", &[("err", err.as_str())]),
+                                cx,
+                            );
                         }
                     })),
             ),
@@ -95,19 +103,18 @@ pub(crate) fn render_keyboard_tab(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(10.0))
                 .child(section_header(
                     theme,
-                    "跨平台 macOS 按键映射",
-                    Some(SharedString::from(
-                        "Windows / Linux 与 macOS 互控时自动双向转换修饰键",
-                    )),
+                    t("settings.keyboard.mac_section_title"),
+                    Some(SharedString::from(t("settings.keyboard.mac_section_desc"))),
                 ))
                 .child(choice_button(
                     "settings-mac-swap-preset",
-                    "智能互换 Ctrl ↔ ⌘",
+                    t("settings.keyboard.mac_swap_preset"),
                     swap_active,
                     theme,
                     cx.listener(move |view, _, _, cx| {
@@ -120,20 +127,24 @@ pub(crate) fn render_keyboard_tab(
                             view.show_notice(
                                 NoticeKind::Info,
                                 if swap_active {
-                                    "已恢复直觉映射（Win → ⌘、Ctrl → ⌃）"
+                                    t("settings.keyboard.mac_swap_restored")
                                 } else {
-                                    "已启用智能互换（Ctrl ↔ ⌘，保持复制粘贴肌肉记忆）"
+                                    t("settings.keyboard.mac_swap_enabled")
                                 },
                                 cx,
                             );
                         } else if let Some(err) = view.settings_save_error.clone() {
-                            view.show_notice(NoticeKind::Error, format!("切换失败：{err}"), cx);
+                            view.show_notice(
+                                NoticeKind::Error,
+                                tf("settings.keyboard.switch_failed", &[("err", err.as_str())]),
+                                cx,
+                            );
                         }
                     }),
                 )),
         )
         .child(mac_modifier_row(
-            "Win / Super 键映射为",
+            t("settings.keyboard.mac_win_label"),
             "settings-mac-win",
             mapping.win_key,
             true,
@@ -144,7 +155,7 @@ pub(crate) fn render_keyboard_tab(
             cx,
         ))
         .child(mac_modifier_row(
-            "Alt 键映射为",
+            t("settings.keyboard.mac_alt_label"),
             "settings-mac-alt",
             mapping.alt_key,
             true,
@@ -155,7 +166,7 @@ pub(crate) fn render_keyboard_tab(
             cx,
         ))
         .child(mac_modifier_row(
-            "Ctrl 键映射为",
+            t("settings.keyboard.mac_ctrl_label"),
             "settings-mac-ctrl",
             mapping.ctrl_key,
             false,
@@ -192,7 +203,7 @@ fn mac_modifier_row(
         (MacModifierTarget::Option, "opt", "Option (⌥)"),
         (MacModifierTarget::Control, "ctrl", "Control (⌃)"),
     ];
-    let mut group = div().flex().items_center().gap(px(6.0));
+    let mut group = div().flex().flex_wrap().items_center().gap(px(6.0));
     for (target, suffix, text) in options {
         let id = SharedString::from(format!("{id_prefix}-{suffix}"));
         group = group.child(choice_button(
@@ -206,7 +217,7 @@ fn mac_modifier_row(
 
     setting_row(
         label,
-        "远控 macOS 会话内自动映射生效",
+        t("settings.keyboard.mac_modifier_desc"),
         border_bottom,
         theme,
         group.into_any_element(),

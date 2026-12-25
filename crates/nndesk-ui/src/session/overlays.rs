@@ -72,10 +72,18 @@ pub fn render_phase_overlay(
         SessionPhase::Streaming if view.frame_store.current_image().is_none() => {
             Some(render_waiting_first_frame_card(view, theme, cx))
         }
-        SessionPhase::Failed => Some(render_failed_card(view, "连接失败", theme, cx)),
-        SessionPhase::Closed if view.snapshot.last_error.is_some() => {
-            Some(render_failed_card(view, "会话已中断", theme, cx))
-        }
+        SessionPhase::Failed => Some(render_failed_card(
+            view,
+            crate::i18n::t("session.overlays.failed_title"),
+            theme,
+            cx,
+        )),
+        SessionPhase::Closed if view.snapshot.last_error.is_some() => Some(render_failed_card(
+            view,
+            crate::i18n::t("session.overlays.interrupted_title"),
+            theme,
+            cx,
+        )),
         _ => None,
     }
 }
@@ -125,7 +133,12 @@ pub fn render_uac_warning_bar(
                             .text_color(theme.warning),
                     ),
                 )
-                .child(div().min_w_0().truncate().child(UIPI_WARNING_BANNER_COPY)),
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(crate::i18n::t("session.overlays.uipi_warning_banner")),
+                ),
         )
         .child(
             div()
@@ -138,9 +151,9 @@ pub fn render_uac_warning_bar(
                         .xsmall()
                         .disabled(elevation_pending)
                         .label(if elevation_pending {
-                            "正在请求…"
+                            crate::i18n::t("session.overlays.requesting_ellipsis")
                         } else {
-                            UIPI_ELEVATION_ACTION_LABEL
+                            crate::i18n::t("session.overlays.uipi_elevation_action")
                         })
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.request_remote_input_elevation(window, cx);
@@ -151,7 +164,7 @@ pub fn render_uac_warning_bar(
                         .ghost()
                         .xsmall()
                         .icon(IconName::X)
-                        .tooltip("收起提示")
+                        .tooltip(crate::i18n::t("session.overlays.dismiss_tip"))
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.dismiss_uac_warning_bar(window, cx);
                         })),
@@ -167,10 +180,14 @@ fn render_connecting_card(
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
     let stage_text = match view.snapshot.phase {
-        SessionPhase::ResolvingPeer => "正在解析对端节点地址…",
-        SessionPhase::ConnectingTransport => "正在执行 P2P 打洞直连（失败自动回退加密中继）…",
-        SessionPhase::Authenticating => "正在校验身份凭据与访问权限…",
-        SessionPhase::NegotiatingStream => "正在协商显示器拓扑与硬件编解码参数…",
+        SessionPhase::ResolvingPeer => crate::i18n::t("session.overlays.stage_resolving_peer"),
+        SessionPhase::ConnectingTransport => {
+            crate::i18n::t("session.overlays.stage_connecting_transport")
+        }
+        SessionPhase::Authenticating => crate::i18n::t("session.overlays.stage_authenticating"),
+        SessionPhase::NegotiatingStream => {
+            crate::i18n::t("session.overlays.stage_negotiating_stream")
+        }
         _ => "",
     };
 
@@ -204,7 +221,10 @@ fn render_connecting_card(
                     div()
                         .text_size(theme.text_heading)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(format!("正在连接 {}", view.device_name)),
+                        .child(crate::i18n::tf(
+                            "session.overlays.connecting_device",
+                            &[("device", &view.device_name)],
+                        )),
                 )
                 .child(
                     div()
@@ -216,9 +236,12 @@ fn render_connecting_card(
                     div().flex().justify_end().pt(px(4.0)).child(
                         Button::new("session-connect-cancel")
                             .small()
-                            .label("取消")
+                            .label(crate::i18n::t("session.overlays.cancel"))
                             .on_click(cx.listener(|view, _, _, cx| {
-                                view.disconnect_session("用户取消连接", cx);
+                                view.disconnect_session(
+                                    crate::i18n::t("session.lifecycle.user_cancelled_connect"),
+                                    cx,
+                                );
                             })),
                     ),
                 ),
@@ -243,16 +266,19 @@ pub fn render_reconnecting_bar(
         .bg(theme.popup_surface)
         .shadow_md()
         .flex()
+        .flex_wrap()
         .items_center()
+        .justify_center()
         .gap(px(10.0))
         .text_size(theme.text_xs)
-        .child(format!(
-            "连接中断，正在第 {attempt} 次重连（已保留最后一帧）"
+        .child(crate::i18n::tf(
+            "session.overlays.reconnecting_banner",
+            &[("attempt", &attempt.to_string())],
         ))
         .child(
             Button::new("session-reconnect-now")
                 .xsmall()
-                .label("立即重试")
+                .label(crate::i18n::t("session.overlays.retry_now"))
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.trigger_reconnect_from_overlay(cx);
                 })),
@@ -261,9 +287,12 @@ pub fn render_reconnecting_bar(
             Button::new("session-reconnect-exit")
                 .xsmall()
                 .ghost()
-                .label("退出")
+                .label(crate::i18n::t("session.overlays.exit"))
                 .on_click(cx.listener(|view, _, _, cx| {
-                    view.disconnect_session("用户在重连期间退出", cx);
+                    view.disconnect_session(
+                        crate::i18n::t("session.lifecycle.user_exited_reconnecting"),
+                        cx,
+                    );
                 })),
         )
         .into_any_element()

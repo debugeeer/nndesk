@@ -13,7 +13,7 @@ use nndesk_domain::{
     AccessMode, Device, DeviceDiscoverySource, DeviceId, QuickAppLaunchMode, QuickLaunchApp,
     RegistrationError,
 };
-use nndesk_ui::{AccountSessionSnapshot, ServerProbeResult, SessionLaunchRequest};
+use nndesk_ui::{AccountSessionSnapshot, ServerProbeResult, SessionLaunchRequest, i18n::t};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -150,7 +150,7 @@ impl DesktopUiBridge {
                 || (mode == QuickAppLaunchMode::StandaloneApp
                     && app.app_id.as_deref().is_none_or(|id| id.trim().is_empty()))
             {
-                return Err("应用模式不匹配或缺少远端目录标识".into());
+                return Err(t("desktop.apps.mode_mismatch_or_missing_id").to_owned());
             }
             app.validate().map_err(|err| err.to_string())?;
         }
@@ -225,7 +225,7 @@ impl DesktopUiBridge {
         Fut: Future<Output = Result<Device, nndesk_application::AppError>> + Send + 'static,
     {
         if is_real_gui_thread() {
-            return Err("内部安全拦截：禁止在 GPUI 主渲染线程同步等待网络或磁盘 I/O".into());
+            return Err(t("desktop.bridge.gui_thread_io_blocked").to_owned());
         }
         let (expected_scope, expected_gen) = self.runtime.account_sync.device_mutation_context()?;
         let discovered = self
@@ -255,7 +255,7 @@ impl DesktopUiBridge {
                 .ensure_device_mutation_context(expected_scope.as_ref(), expected_gen)?;
             // 新 mDNS 行在首次落盘前没有可解析的本地主键；其余目标此处已完成全部解析与校验。
             if !app_edit_wait::begin_edit(&state) {
-                return Err("等待后台异步操作响应超时".into());
+                return Err(t("desktop.bridge.async_timeout").to_owned());
             }
             let id = match target {
                 PreparedAppTarget::Existing(id) => id,
@@ -328,7 +328,7 @@ impl DesktopUiBridge {
             if !light_cached.is_empty() {
                 return Ok(light_cached);
             }
-            return Err("内部安全拦截：请通过后台异步执行器扫描远端已安装应用列表".to_owned());
+            return Err(t("desktop.apps.scan_installed_requires_background").to_owned());
         }
 
         let rt = Arc::clone(&self.runtime);
@@ -345,7 +345,7 @@ impl DesktopUiBridge {
         device_id: DeviceId,
     ) -> Result<Vec<RemoteAppCatalogEntry>, String> {
         if is_real_gui_thread() {
-            return Err("内部安全拦截：请通过后台异步执行器扫描远端单应用目录".to_owned());
+            return Err(t("desktop.apps.scan_standalone_requires_background").to_owned());
         }
         let rt = Arc::clone(&self.runtime);
         await_off_gui(
@@ -363,7 +363,7 @@ impl DesktopUiBridge {
         app: QuickLaunchApp,
     ) -> Result<(), String> {
         if app.app_id.as_deref().is_none_or(|id| id.trim().is_empty()) {
-            return Err("应用缺少稳定标识，请重新添加应用".into());
+            return Err(t("desktop.apps.missing_stable_id").to_owned());
         }
         let mut sessions = self
             .runtime
@@ -433,7 +433,7 @@ impl DesktopUiBridge {
         let device = self
             .runtime
             .resolve_device_record(device_id)
-            .ok_or_else(|| "未找到目标设备记录，无法启动远端应用".to_owned())?;
+            .ok_or_else(|| t("desktop.apps.device_not_found_for_launch").to_owned())?;
         let request = SessionLaunchRequest {
             device_id: Some(device.id),
             target_input: device.endpoint_id.as_str().to_owned(),

@@ -3,8 +3,10 @@
 //! @author kongweiguang
 
 use nndesk_application::{
-    DiagHealthLevel, LinkDiagReport, LinkPathMode, diagnose_link, diagnose_local_env,
+    DiagHealthLevel, LinkDiagReport, LinkPathMode, LinkRootCause, LocalEnvStatus, diagnose_link,
+    diagnose_local_env,
 };
+use nndesk_domain::NatTopologyKind;
 
 use super::{
     DiagCopyTarget, DiagVisualTone, LinkDiagPanelModel, format_local_probe_env_line,
@@ -34,17 +36,25 @@ impl LinkDiagPanelModel {
             );
         }
         let diagnosis = diagnose_link(report);
+        let (localized_headline, localized_detail) =
+            localize_link_diagnosis(report, diagnosis.cause);
         let (level, detail) = match last_error.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(err) => (DiagHealthLevel::Warning, format!("诊断未完成：{err}")),
-            None => (diagnosis.level, diagnosis.detail),
+            Some(err) => (
+                DiagHealthLevel::Warning,
+                crate::i18n::tf("tools.diag.detail.incomplete", &[("err", err)]),
+            ),
+            None => (diagnosis.level, localized_detail),
         };
         let (tone, collapsed_badge) = if running {
-            (DiagVisualTone::Probing, "检测中…")
+            (
+                DiagVisualTone::Probing,
+                crate::i18n::t("tools.diag.badge.probing"),
+            )
         } else {
             let badge = match level {
-                DiagHealthLevel::Good => "直连就绪",
-                DiagHealthLevel::Warning => "建议优化",
-                DiagHealthLevel::Critical => "需排查",
+                DiagHealthLevel::Good => crate::i18n::t("tools.diag.badge.good"),
+                DiagHealthLevel::Warning => crate::i18n::t("tools.diag.badge.warning"),
+                DiagHealthLevel::Critical => crate::i18n::t("tools.diag.badge.critical"),
             };
             (DiagVisualTone::from_health(level), badge)
         };
@@ -52,19 +62,19 @@ impl LinkDiagPanelModel {
             level,
             tone,
             collapsed_badge,
-            headline: diagnosis.headline,
+            headline: localized_headline,
             detail,
             local_env_line: format_peer_net_env_line(&report.local_env),
             remote_env_line: Some(format_peer_net_env_line(&report.remote_env)),
             metrics_line: format_session_metrics_line(report, running),
             probe_button_label: if running {
-                "诊断中…"
+                crate::i18n::t("tools.diag.btn.probing")
             } else {
-                "无感诊断"
+                crate::i18n::t("tools.diag.btn.probe")
             },
             probe_button_disabled: running,
-            rules_button_label: "复制代理规则",
-            ai_button_label: "复制 AI 排障提示词",
+            rules_button_label: crate::i18n::t("tools.diag.btn.copy_proxy_rules"),
+            ai_button_label: crate::i18n::t("tools.diag.btn.copy_ai_prompt"),
         }
     }
 
@@ -87,26 +97,38 @@ impl LinkDiagPanelModel {
         }
         let trimmed_err = last_error.map(str::trim).filter(|s| !s.is_empty());
         let (level, tone, collapsed_badge) = if running {
-            (DiagHealthLevel::Good, DiagVisualTone::Probing, "检测中…")
+            (
+                DiagHealthLevel::Good,
+                DiagVisualTone::Probing,
+                crate::i18n::t("tools.diag.badge.probing"),
+            )
         } else if trimmed_err.is_some() {
-            (DiagHealthLevel::Warning, DiagVisualTone::Warning, "待确认")
+            (
+                DiagHealthLevel::Warning,
+                DiagVisualTone::Warning,
+                crate::i18n::t("tools.diag.badge.pending_confirm"),
+            )
         } else if report.path_mode == LinkPathMode::Relay {
             (
                 DiagHealthLevel::Warning,
                 DiagVisualTone::Neutral,
-                "经中继 · 待诊断",
+                crate::i18n::t("tools.diag.badge.relay_pending"),
             )
         } else {
-            (DiagHealthLevel::Good, DiagVisualTone::Neutral, "待检测")
+            (
+                DiagHealthLevel::Good,
+                DiagVisualTone::Neutral,
+                crate::i18n::t("tools.diag.badge.pending"),
+            )
         };
         let headline = if report.path_mode == LinkPathMode::Relay {
-            "当前经加密中继传输（尚未实测未直连根因）".to_owned()
+            crate::i18n::t("tools.diag.headline.passive_relay").to_owned()
         } else {
-            "链路建立中（尚未执行双端实测）".to_owned()
+            crate::i18n::t("tools.diag.headline.passive_connecting").to_owned()
         };
         let detail = match trimmed_err {
-            Some(err) => format!("诊断未完成：{err}"),
-            None => "尚未探测对端 NAT 与公网 IPv6，点击下方「无感诊断」在 1.5 秒内实测双端网络并定位直连优化方案。".to_owned(),
+            Some(err) => crate::i18n::tf("tools.diag.detail.incomplete", &[("err", err)]),
+            None => crate::i18n::t("tools.diag.detail.passive").to_owned(),
         };
         let local_probed = report.local_env.nat_kind != nndesk_domain::NatTopologyKind::Unknown;
         Self {
@@ -119,13 +141,13 @@ impl LinkDiagPanelModel {
             remote_env_line: None,
             metrics_line: format_session_metrics_line(report, running),
             probe_button_label: if running {
-                "诊断中…"
+                crate::i18n::t("tools.diag.btn.probing")
             } else {
-                "无感诊断"
+                crate::i18n::t("tools.diag.btn.probe")
             },
             probe_button_disabled: running,
-            rules_button_label: "复制代理规则",
-            ai_button_label: "复制 AI 排障提示词",
+            rules_button_label: crate::i18n::t("tools.diag.btn.copy_proxy_rules"),
+            ai_button_label: crate::i18n::t("tools.diag.btn.copy_ai_prompt"),
         }
     }
 
@@ -136,6 +158,8 @@ impl LinkDiagPanelModel {
         last_error: Option<&str>,
     ) -> Self {
         let local_diag = diagnose_local_env(&probe.env, probe.probed);
+        let (local_badge, local_headline, local_detail) =
+            localize_local_env_diagnosis(&probe.env, probe.probed, local_diag.status);
         let trimmed_err = last_error.map(str::trim).filter(|s| !s.is_empty());
         let level = if trimmed_err.is_some() {
             DiagHealthLevel::Warning
@@ -143,57 +167,64 @@ impl LinkDiagPanelModel {
             local_diag.level
         };
         let detail = match trimmed_err {
-            Some(err) => format!("诊断未完成：{err}"),
-            None => local_diag.detail.clone(),
+            Some(err) => crate::i18n::tf("tools.diag.detail.incomplete", &[("err", err)]),
+            None => local_detail,
         };
         let (tone, collapsed_badge) = if running {
-            (DiagVisualTone::Probing, "检测中…")
-        } else if trimmed_err.is_some() {
-            (DiagVisualTone::Warning, "待确认")
-        } else if local_diag.is_unprobed() {
-            (DiagVisualTone::Neutral, local_diag.badge)
-        } else {
             (
-                DiagVisualTone::from_health(local_diag.level),
-                local_diag.badge,
+                DiagVisualTone::Probing,
+                crate::i18n::t("tools.diag.badge.probing"),
             )
+        } else if trimmed_err.is_some() {
+            (
+                DiagVisualTone::Warning,
+                crate::i18n::t("tools.diag.badge.pending_confirm"),
+            )
+        } else if local_diag.is_unprobed() {
+            (DiagVisualTone::Neutral, local_badge)
+        } else {
+            (DiagVisualTone::from_health(local_diag.level), local_badge)
         };
         let metrics_line = if running {
-            "正在并发探测异源 STUN 节点与本机网卡拓扑…".to_owned()
+            crate::i18n::t("tools.diag.metrics.local_probing").to_owned()
         } else if probe.probed {
             format_local_probe_metrics(probe)
         } else {
-            "尚未执行公网探测 · 点击「无感诊断」实测本机 NAT 与直连环境".to_owned()
+            crate::i18n::t("tools.diag.metrics.local_unprobed").to_owned()
         };
         Self {
             level,
             tone,
             collapsed_badge,
             headline: if running && local_diag.is_unprobed() {
-                "正在检测本机 NAT 与公网环境…".to_owned()
+                crate::i18n::t("tools.diag.headline.local_probing").to_owned()
             } else {
-                local_diag.headline
+                local_headline
             },
             detail,
             local_env_line: format_local_probe_env_line(&probe.env, probe.probed),
             remote_env_line: None,
             metrics_line,
             probe_button_label: if running {
-                "诊断中…"
+                crate::i18n::t("tools.diag.btn.probing")
             } else {
-                "无感诊断"
+                crate::i18n::t("tools.diag.btn.probe")
             },
             probe_button_disabled: running,
-            rules_button_label: "复制代理规则",
-            ai_button_label: "复制 AI 排障提示词",
+            rules_button_label: crate::i18n::t("tools.diag.btn.copy_proxy_rules"),
+            ai_button_label: crate::i18n::t("tools.diag.btn.copy_ai_prompt"),
         }
     }
 
     /// 叠加复制按钮 1.5 秒 `"已复制 ✓"` 瞬时反馈文案。
     pub fn with_copy_feedback(mut self, copied: Option<DiagCopyTarget>) -> Self {
         match copied {
-            Some(DiagCopyTarget::ProxyRules) => self.rules_button_label = "已复制 ✓",
-            Some(DiagCopyTarget::AiPrompt) => self.ai_button_label = "已复制 ✓",
+            Some(DiagCopyTarget::ProxyRules) => {
+                self.rules_button_label = crate::i18n::t("tools.diag.btn.copied")
+            }
+            Some(DiagCopyTarget::AiPrompt) => {
+                self.ai_button_label = crate::i18n::t("tools.diag.btn.copied")
+            }
             None => {}
         }
         self
@@ -202,25 +233,33 @@ impl LinkDiagPanelModel {
 
 fn format_session_metrics_line(report: &LinkDiagReport, running: bool) -> String {
     if running && report.rtt_avg_ms == 0 {
-        "正在实测双端 RTT、抖动与双向突发吞吐…".to_owned()
+        crate::i18n::t("tools.diag.metrics.session_probing").to_owned()
     } else if report.rtt_avg_ms > 0 || report.uplink_mbps > 0.0 || report.downlink_mbps > 0.0 {
-        format!(
-            "RTT {} ms · 抖动 {} ms · 上/下行 {:.1}/{:.1} Mbps · 丢包 {:.1}%",
-            report.rtt_avg_ms,
-            report.jitter_ms,
-            report.uplink_mbps.max(0.0),
-            report.downlink_mbps.max(0.0),
-            report.loss_percent.max(0.0),
+        let up = format!("{:.1}", report.uplink_mbps.max(0.0));
+        let down = format!("{:.1}", report.downlink_mbps.max(0.0));
+        let loss = format!("{:.1}", report.loss_percent.max(0.0));
+        crate::i18n::tf(
+            "tools.diag.metrics.session",
+            &[
+                ("rtt", &report.rtt_avg_ms.to_string()),
+                ("jitter", &report.jitter_ms.to_string()),
+                ("up", &up),
+                ("down", &down),
+                ("loss", &loss),
+            ],
         )
     } else {
-        "RTT -- · 抖动 -- · 点击「无感诊断」实测双端吞吐与 NAT".to_owned()
+        crate::i18n::t("tools.diag.metrics.session_unprobed").to_owned()
     }
 }
 
 fn format_local_probe_metrics(probe: &LocalNetProbeSnapshot) -> String {
     let elapsed = match probe.probe_elapsed_ms {
-        Some(ms) => format!("STUN 探测 {ms} ms"),
-        None => "本机探测已完成".to_owned(),
+        Some(ms) => crate::i18n::tf(
+            "tools.diag.metrics.local_stun_elapsed",
+            &[("ms", &ms.to_string())],
+        ),
+        None => crate::i18n::t("tools.diag.metrics.local_done").to_owned(),
     };
     let mapped = match probe
         .reflexive_addr
@@ -228,8 +267,8 @@ fn format_local_probe_metrics(probe: &LocalNetProbeSnapshot) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(addr) => format!("公网映射 {addr}"),
-        None => "公网映射 未检出".to_owned(),
+        Some(addr) => crate::i18n::tf("tools.diag.metrics.local_mapped", &[("addr", addr)]),
+        None => crate::i18n::t("tools.diag.metrics.local_mapped_none").to_owned(),
     };
     match probe
         .checked_at_label
@@ -237,7 +276,196 @@ fn format_local_probe_metrics(probe: &LocalNetProbeSnapshot) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(ts) => format!("{elapsed} · {mapped} · 检测于 {ts}"),
+        Some(ts) => crate::i18n::tf(
+            "tools.diag.metrics.local_summary_with_time",
+            &[("elapsed", &elapsed), ("mapped", &mapped), ("time", ts)],
+        ),
         None => format!("{elapsed} · {mapped}"),
+    }
+}
+
+/// 在 UI 层按当前语言本地化双端链路诊断标题与详情，保持 `nndesk-domain` 纯业务枚举不依赖 i18n。
+fn localize_link_diagnosis(report: &LinkDiagReport, cause: LinkRootCause) -> (String, String) {
+    let local = &report.local_env;
+    let remote = &report.remote_env;
+    let v6_note = match (local.has_global_ipv6, remote.has_global_ipv6) {
+        (false, false) => crate::i18n::t("tools.diag.link.ipv6_note_both_missing"),
+        (false, true) => crate::i18n::t("tools.diag.link.ipv6_note_local_missing"),
+        (true, false) => crate::i18n::t("tools.diag.link.ipv6_note_remote_missing"),
+        (true, true) => "",
+    };
+
+    let (headline, mut detail) = match cause {
+        LinkRootCause::SameLanMissed => (
+            crate::i18n::t("tools.diag.link.same_lan_missed_headline").to_owned(),
+            crate::i18n::t("tools.diag.link.same_lan_missed_detail").to_owned(),
+        ),
+        LinkRootCause::DirectHealthy => {
+            let mut text = crate::i18n::t("tools.diag.link.direct_healthy_detail").to_owned();
+            if let Some(tun) = local.tun_interface.as_deref().filter(|_| local.has_tun()) {
+                text.push_str(&crate::i18n::tf(
+                    "tools.diag.link.direct_healthy_tun_hint",
+                    &[("tun", tun)],
+                ));
+            }
+            return (
+                crate::i18n::t("tools.diag.link.direct_healthy_headline").to_owned(),
+                text,
+            );
+        }
+        LinkRootCause::LocalTunHijack => {
+            let tun = local.tun_interface.as_deref().unwrap_or_default();
+            (
+                crate::i18n::t("tools.diag.link.local_tun_headline").to_owned(),
+                crate::i18n::tf(
+                    "tools.diag.link.local_tun_detail",
+                    &[("tun", tun), ("v6_note", v6_note)],
+                ),
+            )
+        }
+        LinkRootCause::RemoteTunHijack => {
+            let tun = remote.tun_interface.as_deref().unwrap_or_default();
+            (
+                crate::i18n::t("tools.diag.link.remote_tun_headline").to_owned(),
+                crate::i18n::tf(
+                    "tools.diag.link.remote_tun_detail",
+                    &[("tun", tun), ("v6_note", v6_note)],
+                ),
+            )
+        }
+        LinkRootCause::Ipv6FirewallBlocked => (
+            crate::i18n::t("tools.diag.link.ipv6_firewall_headline").to_owned(),
+            crate::i18n::t("tools.diag.link.ipv6_firewall_detail").to_owned(),
+        ),
+        LinkRootCause::UdpBlocked => (
+            crate::i18n::t("tools.diag.link.udp_blocked_headline").to_owned(),
+            crate::i18n::tf(
+                "tools.diag.link.udp_blocked_detail",
+                &[("v6_note", v6_note)],
+            ),
+        ),
+        LinkRootCause::BothSymmetricNat => (
+            crate::i18n::t("tools.diag.link.both_symmetric_headline").to_owned(),
+            crate::i18n::tf(
+                "tools.diag.link.both_symmetric_detail",
+                &[("v6_note", v6_note)],
+            ),
+        ),
+        LinkRootCause::SingleSymmetricNat => {
+            let side = if local.nat_kind == NatTopologyKind::Symmetric {
+                crate::i18n::t("tools.diag.link.single_symmetric_local")
+            } else {
+                crate::i18n::t("tools.diag.link.single_symmetric_remote")
+            };
+            (
+                crate::i18n::tf(
+                    "tools.diag.link.single_symmetric_headline",
+                    &[("side", side)],
+                ),
+                crate::i18n::tf(
+                    "tools.diag.link.single_symmetric_detail",
+                    &[("side", side), ("v6_note", v6_note)],
+                ),
+            )
+        }
+        LinkRootCause::CgnatWithoutIpv6 => (
+            crate::i18n::t("tools.diag.link.cgnat_headline").to_owned(),
+            crate::i18n::tf("tools.diag.link.cgnat_detail", &[("v6_note", v6_note)]),
+        ),
+    };
+    if !local.has_tun() && local.proxy_detected {
+        detail.push_str(crate::i18n::t("tools.diag.link.system_proxy_hint"));
+    }
+    (headline, detail)
+}
+
+/// 在 UI 层按当前语言本地化单机本机预检徽标、标题与详情，与 `diagnose_local_env` 分支一一对应。
+fn localize_local_env_diagnosis(
+    env: &nndesk_domain::PeerNetEnvSnapshot,
+    probed: bool,
+    status: LocalEnvStatus,
+) -> (&'static str, String, String) {
+    if let Some(tun) = env.tun_interface.as_deref().filter(|_| env.has_tun()) {
+        return (
+            crate::i18n::t("tools.diag.local.badge_advisory"),
+            crate::i18n::t("tools.diag.local.tun_headline").to_owned(),
+            crate::i18n::tf("tools.diag.local.tun_detail", &[("tun", tun)]),
+        );
+    }
+
+    match (status, env.nat_kind, probed) {
+        (LocalEnvStatus::Unprobed, _, _) | (_, NatTopologyKind::Unknown, false) => {
+            let detail = if env.proxy_detected {
+                crate::i18n::t("tools.diag.local.unprobed_proxy_detail")
+            } else {
+                crate::i18n::t("tools.diag.local.unprobed_detail")
+            };
+            (
+                crate::i18n::t("tools.diag.local.badge_unprobed"),
+                crate::i18n::t("tools.diag.local.unprobed_headline").to_owned(),
+                detail.to_owned(),
+            )
+        }
+        (_, NatTopologyKind::Unknown, true) => {
+            let (headline, detail) = if env.has_global_ipv6 {
+                (
+                    crate::i18n::t("tools.diag.local.unavailable_ipv6_headline"),
+                    crate::i18n::t("tools.diag.local.unavailable_ipv6_detail"),
+                )
+            } else {
+                (
+                    crate::i18n::t("tools.diag.local.unavailable_headline"),
+                    crate::i18n::t("tools.diag.local.unavailable_detail"),
+                )
+            };
+            (
+                crate::i18n::t("tools.diag.local.badge_unavailable"),
+                headline.to_owned(),
+                detail.to_owned(),
+            )
+        }
+        (_, NatTopologyKind::UdpBlocked, _) => (
+            crate::i18n::t("tools.diag.local.badge_relay_only"),
+            crate::i18n::t("tools.diag.local.udp_blocked_headline").to_owned(),
+            crate::i18n::t("tools.diag.local.udp_blocked_detail").to_owned(),
+        ),
+        (_, NatTopologyKind::Symmetric, _) if !env.has_global_ipv6 => (
+            crate::i18n::t("tools.diag.local.badge_advisory"),
+            crate::i18n::t("tools.diag.local.sym_no_v6_headline").to_owned(),
+            crate::i18n::t("tools.diag.local.sym_no_v6_detail").to_owned(),
+        ),
+        (_, NatTopologyKind::Symmetric, _) => {
+            let mut detail = crate::i18n::t("tools.diag.local.sym_v6_detail").to_owned();
+            if env.proxy_detected {
+                detail.push_str(crate::i18n::t("tools.diag.local.system_proxy_hint"));
+            }
+            (
+                crate::i18n::t("tools.diag.local.badge_ready"),
+                crate::i18n::t("tools.diag.local.sym_v6_headline").to_owned(),
+                detail,
+            )
+        }
+        (_, NatTopologyKind::Cone, _) => {
+            let (headline, base_detail) = if env.has_global_ipv6 {
+                (
+                    crate::i18n::t("tools.diag.local.cone_dual_headline"),
+                    crate::i18n::t("tools.diag.local.cone_dual_detail"),
+                )
+            } else {
+                (
+                    crate::i18n::t("tools.diag.local.cone_headline"),
+                    crate::i18n::t("tools.diag.local.cone_detail"),
+                )
+            };
+            let mut detail = base_detail.to_owned();
+            if env.proxy_detected {
+                detail.push_str(crate::i18n::t("tools.diag.local.system_proxy_hint"));
+            }
+            (
+                crate::i18n::t("tools.diag.local.badge_ready"),
+                headline.to_owned(),
+                detail,
+            )
+        }
     }
 }

@@ -52,21 +52,27 @@ pub fn evaluate_port_conflict_with(
     };
     if port == 0 {
         return Some(LocalPortConflictAdvice {
-            reason: "端口 0 不可作为固定映射入口".to_owned(),
+            reason: crate::i18n::t("console.port_forward.err_port_zero_entry").to_owned(),
             recommended_port: recommend(18080),
         });
     }
     if port < 1024 {
         let rec = recommend(port.saturating_add(10_000));
         return Some(LocalPortConflictAdvice {
-            reason: format!("本地端口 {port} 为系统特权端口（<1024），普通权限可能无法监听"),
+            reason: crate::i18n::tf(
+                "console.port_forward.err_port_privileged",
+                &[("port", &port.to_string())],
+            ),
             recommended_port: rec,
         });
     }
     if !is_available(port) {
         let rec = recommend(port.saturating_add(1));
         return Some(LocalPortConflictAdvice {
-            reason: format!("本地端口 {port} 当前已被占用或与现有映射规则冲突"),
+            reason: crate::i18n::tf(
+                "console.port_forward.err_port_occupied",
+                &[("port", &port.to_string())],
+            ),
             recommended_port: rec,
         });
     }
@@ -116,7 +122,11 @@ pub(super) fn render_rule_card(
     let remote_display = format!("{}:{}", rule.target_host, rule.target_port);
     let is_jump =
         rule.target_host != "127.0.0.1" && !rule.target_host.eq_ignore_ascii_case("localhost");
-    let status_text = if active { "运行中" } else { "已停止" };
+    let status_text = if active {
+        crate::i18n::t("console.port_forward.status_running")
+    } else {
+        crate::i18n::t("console.port_forward.status_stopped")
+    };
     let display_name = if rule.name.trim().is_empty() {
         format!("TCP :{} → {}", rule.bind_port, remote_display)
     } else {
@@ -149,7 +159,12 @@ pub(super) fn render_rule_card(
                                 .truncate()
                                 .child(display_name),
                         )
-                        .when(is_jump, |left| left.child(soft_tag(theme, "内网跳板")))
+                        .when(is_jump, |left| {
+                            left.child(soft_tag(
+                                theme,
+                                crate::i18n::t("console.port_forward.lan_jump_tag"),
+                            ))
+                        })
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -173,11 +188,14 @@ pub(super) fn render_rule_card(
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::Copy)
-                                .label("复制地址")
+                                .label(crate::i18n::t("console.port_forward.copy_addr"))
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     view.copy_text(
                                         &local_for_copy,
-                                        format!("已复制本地映射地址 {local_for_copy}"),
+                                        crate::i18n::tf(
+                                            "console.port_forward.copied_addr",
+                                            &[("addr", &local_for_copy)],
+                                        ),
                                         cx,
                                     );
                                 })),
@@ -190,7 +208,9 @@ pub(super) fn render_rule_card(
                                     let Some(device_id) = target_device_id else {
                                         view.show_notice(
                                             NoticeKind::Error,
-                                            "请先选择目标设备再操作端口映射",
+                                            crate::i18n::t(
+                                                "console.port_forward.select_device_operate",
+                                            ),
                                             cx,
                                         );
                                         return;
@@ -246,7 +266,8 @@ pub(crate) fn submit_add_port_forward(
         return;
     }
     let Some(device_id) = target_device_id else {
-        view.port_forward_error = Some("请先选择目标设备再添加端口映射".to_owned());
+        view.port_forward_error =
+            Some(crate::i18n::t("console.port_forward.select_device_add").to_owned());
         cx.notify();
         return;
     };
@@ -256,12 +277,14 @@ pub(crate) fn submit_add_port_forward(
     let remote_raw = view.pf_remote_port_input.read(cx).value().trim().to_owned();
 
     let Ok(local_port) = local_raw.parse::<u16>() else {
-        view.port_forward_error = Some("请输入有效的本地端口号（1~65535）".to_owned());
+        view.port_forward_error =
+            Some(crate::i18n::t("console.port_forward.err_local_port_invalid").to_owned());
         cx.notify();
         return;
     };
     if local_port == 0 {
-        view.port_forward_error = Some("本地端口不能为 0".to_owned());
+        view.port_forward_error =
+            Some(crate::i18n::t("console.port_forward.err_local_port_zero").to_owned());
         cx.notify();
         return;
     }
@@ -271,12 +294,14 @@ pub(crate) fn submit_add_port_forward(
         host_raw
     };
     let Ok(remote_port) = remote_raw.parse::<u16>() else {
-        view.port_forward_error = Some("请输入有效的远端端口号（1~65535）".to_owned());
+        view.port_forward_error =
+            Some(crate::i18n::t("console.port_forward.err_remote_port_invalid").to_owned());
         cx.notify();
         return;
     };
     if remote_port == 0 {
-        view.port_forward_error = Some("远端端口不能为 0".to_owned());
+        view.port_forward_error =
+            Some(crate::i18n::t("console.port_forward.err_remote_port_zero").to_owned());
         cx.notify();
         return;
     }
@@ -339,15 +364,19 @@ pub fn resolve_port_forward_add_feedback(created: &PortForwardRuleView) -> (Noti
     {
         return (
             NoticeKind::Success,
-            format!(
-                "端口映射已启动：{addr} → {}:{}",
-                created.rule.target_host, created.rule.target_port
+            crate::i18n::tf(
+                "console.port_forward.started_notice",
+                &[
+                    ("addr", addr),
+                    ("host", &created.rule.target_host),
+                    ("port", &created.rule.target_port.to_string()),
+                ],
             ),
         );
     }
     (
         NoticeKind::Info,
-        "已保存端口映射规则（当前设备未建链，连接后可开启监听）".to_owned(),
+        crate::i18n::t("console.port_forward.saved_unconnected_notice").to_owned(),
     )
 }
 
@@ -357,22 +386,29 @@ pub fn resolve_port_forward_toggle_feedback(
     requested_enabled: bool,
 ) -> (NoticeKind, String) {
     if !requested_enabled {
-        return (NoticeKind::Info, "端口映射隧道已停止".to_owned());
+        return (
+            NoticeKind::Info,
+            crate::i18n::t("console.port_forward.stopped_notice").to_owned(),
+        );
     }
     if updated.rule.enabled
         && let Some(addr) = updated.active_local_addr.as_deref()
     {
         return (
             NoticeKind::Success,
-            format!(
-                "端口映射已启动：{addr} → {}:{}",
-                updated.rule.target_host, updated.rule.target_port
+            crate::i18n::tf(
+                "console.port_forward.started_notice",
+                &[
+                    ("addr", addr),
+                    ("host", &updated.rule.target_host),
+                    ("port", &updated.rule.target_port.to_string()),
+                ],
             ),
         );
     }
     (
         NoticeKind::Info,
-        "当前设备未建链，暂时无法开启端口监听".to_owned(),
+        crate::i18n::t("console.port_forward.cannot_start_unconnected").to_owned(),
     )
 }
 
@@ -451,7 +487,11 @@ impl MainConsoleView {
                     Ok(rules) => {
                         view.port_forward_rules = rules;
                         view.port_forward_error = None;
-                        view.show_notice(NoticeKind::Info, "已移除端口映射规则", cx);
+                        view.show_notice(
+                            NoticeKind::Info,
+                            crate::i18n::t("console.port_forward.removed_notice"),
+                            cx,
+                        );
                     }
                     Err(err) => {
                         view.port_forward_error = Some(err.clone());

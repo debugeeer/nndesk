@@ -106,43 +106,112 @@ pub const fn format_local_shortcut(action: LocalShortcutAction) -> &'static str 
 }
 
 /// 设置页同时展示全屏主键和备用键，便于与截图工具共用，紧凑的主快捷键标签独立保留。
-pub const fn settings_shortcut_labels_for_os(os: DeviceOs) -> [(&'static str, &'static str); 10] {
+pub fn settings_shortcut_labels_for_os(os: DeviceOs) -> [(&'static str, &'static str); 10] {
     match os {
         DeviceOs::MacOs => [
-            ("打开 / 关闭控制中心", "⌃⌥M"),
-            ("锁定 / 解锁游戏鼠标", "⌃⌥↩"),
-            ("切换上一个 / 下一个屏幕", "⌃⌥← / →"),
-            ("紧凑小窗模式", "⌃⌥U"),
-            ("打开远程终端", "⌃⌥T"),
-            ("只读观看模式", "⌥⇧V"),
-            ("显示 / 隐藏性能监控浮窗", "⌃⌥H"),
-            ("隐藏全屏顶部提示条", "⌃⌥G"),
-            ("发送 Ctrl+Alt+Del", "⌃⌥⌫"),
-            ("切换独占全屏", "⌃⌥F / F11"),
+            (
+                crate::i18n::t("session.keymap.toggle_control_center"),
+                "⌃⌥M",
+            ),
+            (crate::i18n::t("session.keymap.toggle_game_cursor"), "⌃⌥↩"),
+            (crate::i18n::t("session.keymap.switch_display"), "⌃⌥← / →"),
+            (crate::i18n::t("session.keymap.mini_window"), "⌃⌥U"),
+            (crate::i18n::t("session.keymap.open_remote_terminal"), "⌃⌥T"),
+            (crate::i18n::t("session.keymap.view_only"), "⌥⇧V"),
+            (crate::i18n::t("session.keymap.toggle_hud"), "⌃⌥H"),
+            (
+                crate::i18n::t("session.keymap.hide_fullscreen_strip"),
+                "⌃⌥G",
+            ),
+            (crate::i18n::t("session.keymap.send_cad"), "⌃⌥⌫"),
+            (
+                crate::i18n::t("session.keymap.toggle_fullscreen"),
+                "⌃⌥F / F11",
+            ),
         ],
         DeviceOs::Linux => [
-            ("打开 / 关闭控制中心", "Ctrl + Alt + M"),
-            ("锁定 / 解锁游戏鼠标", "Ctrl + Alt + Enter"),
-            ("切换上一个 / 下一个屏幕", "Ctrl + Alt + ← / → 或 [ / ]"),
-            ("紧凑小窗模式", "Ctrl + Alt + U"),
-            ("打开远程终端", "Ctrl + Alt + T"),
-            ("只读观看模式", "Alt + Shift + V"),
-            ("显示 / 隐藏性能监控浮窗", "Ctrl + Alt + H"),
-            ("隐藏全屏顶部提示条", "Ctrl + Alt + G"),
-            ("发送 Ctrl+Alt+Del", "Ctrl + Alt + End"),
-            ("切换独占全屏", "Ctrl + Alt + F / F11"),
+            (
+                crate::i18n::t("session.keymap.toggle_control_center"),
+                "Ctrl + Alt + M",
+            ),
+            (
+                crate::i18n::t("session.keymap.toggle_game_cursor"),
+                "Ctrl + Alt + Enter",
+            ),
+            (
+                crate::i18n::t("session.keymap.switch_display"),
+                crate::i18n::t("session.keymap.switch_display_linux_keys"),
+            ),
+            (
+                crate::i18n::t("session.keymap.mini_window"),
+                "Ctrl + Alt + U",
+            ),
+            (
+                crate::i18n::t("session.keymap.open_remote_terminal"),
+                "Ctrl + Alt + T",
+            ),
+            (
+                crate::i18n::t("session.keymap.view_only"),
+                "Alt + Shift + V",
+            ),
+            (
+                crate::i18n::t("session.keymap.toggle_hud"),
+                "Ctrl + Alt + H",
+            ),
+            (
+                crate::i18n::t("session.keymap.hide_fullscreen_strip"),
+                "Ctrl + Alt + G",
+            ),
+            (
+                crate::i18n::t("session.keymap.send_cad"),
+                "Ctrl + Alt + End",
+            ),
+            (
+                crate::i18n::t("session.keymap.toggle_fullscreen"),
+                "Ctrl + Alt + F / F11",
+            ),
         ],
         DeviceOs::Windows | DeviceOs::Unknown => [
-            ("打开 / 关闭控制中心", "Ctrl + Alt + M"),
-            ("锁定 / 解锁游戏鼠标", "Ctrl + Alt + Enter"),
-            ("切换上一个 / 下一个屏幕", "Ctrl + Alt + ← / →"),
-            ("紧凑小窗模式", "Ctrl + Alt + U"),
-            ("打开远程终端", "Ctrl + Alt + T"),
-            ("只读观看模式", "Alt + Shift + V"),
-            ("显示 / 隐藏性能监控浮窗", "Ctrl + Alt + H"),
-            ("隐藏全屏顶部提示条", "Ctrl + Alt + G"),
-            ("发送 Ctrl+Alt+Del", "Ctrl + Alt + End"),
-            ("切换独占全屏", "Ctrl + Alt + F / F11"),
+            (
+                crate::i18n::t("session.keymap.toggle_control_center"),
+                "Ctrl + Alt + M",
+            ),
+            (
+                crate::i18n::t("session.keymap.toggle_game_cursor"),
+                "Ctrl + Alt + Enter",
+            ),
+            (
+                crate::i18n::t("session.keymap.switch_display"),
+                "Ctrl + Alt + ← / →",
+            ),
+            (
+                crate::i18n::t("session.keymap.mini_window"),
+                "Ctrl + Alt + U",
+            ),
+            (
+                crate::i18n::t("session.keymap.open_remote_terminal"),
+                "Ctrl + Alt + T",
+            ),
+            (
+                crate::i18n::t("session.keymap.view_only"),
+                "Alt + Shift + V",
+            ),
+            (
+                crate::i18n::t("session.keymap.toggle_hud"),
+                "Ctrl + Alt + H",
+            ),
+            (
+                crate::i18n::t("session.keymap.hide_fullscreen_strip"),
+                "Ctrl + Alt + G",
+            ),
+            (
+                crate::i18n::t("session.keymap.send_cad"),
+                "Ctrl + Alt + End",
+            ),
+            (
+                crate::i18n::t("session.keymap.toggle_fullscreen"),
+                "Ctrl + Alt + F / F11",
+            ),
         ],
     }
 }

@@ -27,6 +27,7 @@ use crate::{
             SettingStatusTone, setting_row, setting_status_colors, setting_status_indicator,
         },
     },
+    i18n::t,
     theme::ThemeTokens,
 };
 
@@ -66,13 +67,11 @@ pub struct HostServiceRowPresentation {
 }
 
 /// 构造「停用…」次级克制动作描述（供健康运行态、连接异常态与已停止委派态复用）。
-const fn disable_secondary_action(
-    busy: Option<HostServiceActionKind>,
-) -> HostServiceActionPresentation {
+fn disable_secondary_action(busy: Option<HostServiceActionKind>) -> HostServiceActionPresentation {
     HostServiceActionPresentation {
         kind: HostServiceActionKind::Disable,
-        label: "停用…",
-        busy_label: "停用中…",
+        label: t("settings.host_service.action_disable"),
+        busy_label: t("settings.host_service.action_disable_busy"),
         primary: false,
         disabled: busy.is_some(),
     }
@@ -90,7 +89,7 @@ pub fn describe_host_service_setting(
     }
     if status.starting {
         return Some(HostServiceRowPresentation {
-            status_label: "启动中…",
+            status_label: t("settings.host_service.status_starting"),
             tone: HostServiceTone::Muted,
             action: None,
             secondary_action: None,
@@ -98,7 +97,7 @@ pub fn describe_host_service_setting(
     }
     if status.stopping {
         return Some(HostServiceRowPresentation {
-            status_label: "停用中…",
+            status_label: t("settings.host_service.status_stopping"),
             tone: HostServiceTone::Muted,
             action: None,
             secondary_action: None,
@@ -107,12 +106,12 @@ pub fn describe_host_service_setting(
     if status.running {
         if !status.delegated_active {
             return Some(HostServiceRowPresentation {
-                status_label: "需重启生效",
+                status_label: t("settings.host_service.status_restart_required"),
                 tone: HostServiceTone::Warning,
                 action: Some(HostServiceActionPresentation {
                     kind: HostServiceActionKind::Enable,
-                    label: "重启生效",
-                    busy_label: "重启中…",
+                    label: t("settings.host_service.action_restart"),
+                    busy_label: t("settings.host_service.action_restart_busy"),
                     primary: true,
                     disabled: busy.is_some(),
                 }),
@@ -121,17 +120,23 @@ pub fn describe_host_service_setting(
         }
         if !status.ipc_online {
             let (status_label, tone) = if status.ipc_connection_failed {
-                ("连接异常", HostServiceTone::Warning)
+                (
+                    t("settings.host_service.status_conn_failed"),
+                    HostServiceTone::Warning,
+                )
             } else {
-                ("连接中…", HostServiceTone::Muted)
+                (
+                    t("settings.host_service.status_connecting"),
+                    HostServiceTone::Muted,
+                )
             };
             return Some(HostServiceRowPresentation {
                 status_label,
                 tone,
                 action: Some(HostServiceActionPresentation {
                     kind: HostServiceActionKind::RetryConnect,
-                    label: "重试连接",
-                    busy_label: "重试中…",
+                    label: t("settings.host_service.action_retry_connect"),
+                    busy_label: t("settings.host_service.action_retry_connect_busy"),
                     primary: false,
                     disabled: busy.is_some(),
                 }),
@@ -141,7 +146,7 @@ pub fn describe_host_service_setting(
             });
         }
         return Some(HostServiceRowPresentation {
-            status_label: "运行中",
+            status_label: t("settings.host_service.status_running"),
             tone: HostServiceTone::Success,
             action: None,
             secondary_action: Some(disable_secondary_action(busy)),
@@ -149,12 +154,12 @@ pub fn describe_host_service_setting(
     }
     if status.installed {
         return Some(HostServiceRowPresentation {
-            status_label: "已停止",
+            status_label: t("settings.host_service.status_stopped"),
             tone: HostServiceTone::Warning,
             action: Some(HostServiceActionPresentation {
                 kind: HostServiceActionKind::Enable,
-                label: "启动服务",
-                busy_label: "启动中…",
+                label: t("settings.host_service.action_start"),
+                busy_label: t("settings.host_service.status_starting"),
                 primary: true,
                 disabled: busy.is_some(),
             }),
@@ -165,12 +170,12 @@ pub fn describe_host_service_setting(
     }
     if status.delegated_active {
         return Some(HostServiceRowPresentation {
-            status_label: "已卸载（需重启）",
+            status_label: t("settings.host_service.status_uninstalled_restart"),
             tone: HostServiceTone::Warning,
             action: Some(HostServiceActionPresentation {
                 kind: HostServiceActionKind::Disable,
-                label: "切回普通模式",
-                busy_label: "切换中…",
+                label: t("settings.host_service.action_switch_normal"),
+                busy_label: t("settings.host_service.action_switch_normal_busy"),
                 primary: true,
                 disabled: busy.is_some(),
             }),
@@ -178,12 +183,12 @@ pub fn describe_host_service_setting(
         });
     }
     Some(HostServiceRowPresentation {
-        status_label: "未安装",
+        status_label: t("settings.host_service.status_not_installed"),
         tone: HostServiceTone::Muted,
         action: Some(HostServiceActionPresentation {
             kind: HostServiceActionKind::Enable,
-            label: "启用系统服务",
-            busy_label: "启用中…",
+            label: t("settings.host_service.action_enable"),
+            busy_label: t("settings.host_service.action_enable_busy"),
             primary: true,
             disabled: busy.is_some(),
         }),
@@ -264,16 +269,16 @@ pub(crate) fn render_host_service_row(
 ) -> Option<AnyElement> {
     let presentation =
         describe_host_service_setting(&view.host_service_status, view.host_service_busy)?;
-    let mut controls =
-        div()
-            .flex()
-            .items_center()
-            .gap(theme.metrics.gap)
-            .child(setting_status_indicator(
-                presentation.status_label,
-                to_setting_status_tone(presentation.tone),
-                theme,
-            ));
+    let mut controls = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(theme.metrics.gap)
+        .child(setting_status_indicator(
+            presentation.status_label,
+            to_setting_status_tone(presentation.tone),
+            theme,
+        ));
     let has_secondary = presentation.secondary_action.is_some();
     if let Some(action) = presentation.action {
         // 存在次级「停用…」按钮时，非主色主动作（如异常态「重试连接」）保持带框默认按钮以区分主次层级。
@@ -293,8 +298,8 @@ pub(crate) fn render_host_service_row(
         ));
     }
     Some(setting_row(
-        "后台系统服务",
-        "支持息屏唤醒、锁屏界面远程解锁及操作 UAC 管理员窗口",
+        t("settings.host_service.title"),
+        t("settings.host_service.desc"),
         show_divider,
         theme,
         controls.into_any_element(),

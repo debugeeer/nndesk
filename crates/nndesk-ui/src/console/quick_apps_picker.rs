@@ -55,7 +55,7 @@ pub(super) fn frame(
                         .ghost()
                         .small()
                         .icon(IconName::X)
-                        .tooltip("关闭")
+                        .tooltip(crate::i18n::t("console.quick_apps.close"))
                         .on_click(cx.listener(|view, _, _, cx| view.close_modal(cx))),
                 ),
         )
@@ -70,7 +70,10 @@ pub(super) fn feedback(view: &MainConsoleView, theme: ThemeTokens) -> Div {
         .text_color(theme.danger)
         .truncate()
         .when_some(view.picker.save_error.clone(), |row, error| {
-            row.child(format!("保存失败：{error}"))
+            row.child(crate::i18n::tf(
+                "console.quick_apps.save_failed",
+                &[("err", &error)],
+            ))
         })
 }
 
@@ -161,7 +164,7 @@ fn row(
                     .flex_shrink_0()
                     .text_size(theme.text_xs)
                     .text_color(theme.success_text)
-                    .child("运行中"),
+                    .child(crate::i18n::t("console.quick_apps.running")),
             )
         })
         .child(
@@ -198,17 +201,20 @@ fn catalog(
 ) -> AnyElement {
     let picker = &view.picker;
     let state = if picker.quota == 0 {
-        Some("此页应用已满（24/24），请先移除应用".to_owned())
+        Some(crate::i18n::t("console.quick_apps.quota_full").to_owned())
     } else if !view.apps_online(id) {
-        Some("设备离线，无法获取应用目录".into())
+        Some(crate::i18n::t("console.quick_apps.offline_catalog").to_owned())
     } else if picker.loading {
-        Some("正在获取应用目录…".into())
+        Some(crate::i18n::t("console.quick_apps.loading_catalog").to_owned())
     } else if let Some(error) = &picker.load_error {
-        Some(format!("刷新失败：{error}"))
+        Some(crate::i18n::tf(
+            "console.quick_apps.refresh_failed",
+            &[("err", error)],
+        ))
     } else if picker.catalog.is_empty() {
-        Some("暂无可添加的应用".into())
+        Some(crate::i18n::t("console.quick_apps.empty_catalog").to_owned())
     } else if picker.visible.is_empty() {
-        Some("没有匹配的应用".into())
+        Some(crate::i18n::t("console.quick_apps.no_match").to_owned())
     } else {
         None
     };
@@ -232,7 +238,7 @@ fn catalog(
                         Button::new("app-retry")
                             .outline()
                             .small()
-                            .label("重试")
+                            .label(crate::i18n::t("console.quick_apps.retry"))
                             .on_click(
                                 cx.listener(move |view, _, _, cx| view.refresh_catalog(id, cx)),
                             ),
@@ -279,7 +285,10 @@ pub(super) fn render(
     let count = picker.selected.len();
     let unavailable = !manual && (!online || picker.quota == 0);
     let mut card = frame(
-        format!("添加到「{}」", mode_label(picker.mode)),
+        crate::i18n::tf(
+            "console.quick_apps.picker_title",
+            &[("mode", mode_label(picker.mode))],
+        ),
         unavailable,
         theme,
         window,
@@ -296,16 +305,19 @@ pub(super) fn render(
                 .flex_col()
                 .gap(theme.metrics.gap)
                 .text_size(theme.text_sm)
-                .child("应用名称")
+                .child(crate::i18n::t("console.quick_apps.field_name"))
                 .child(Input::new(&view.quick_app_name_input).disabled(picker.saving))
-                .child("远端可执行文件路径或命令")
+                .child(crate::i18n::t("console.quick_apps.field_path"))
                 .child(Input::new(&view.quick_app_path_input).disabled(picker.saving)),
         );
     } else {
         let status = if picker.remaining() == 0 {
-            "已达本组上限".into()
+            crate::i18n::t("console.quick_apps.limit_reached").to_owned()
         } else {
-            format!("还可选 {} 个", picker.remaining())
+            crate::i18n::tf(
+                "console.quick_apps.remaining_count",
+                &[("count", &picker.remaining().to_string())],
+            )
         };
         card = card
             .child(
@@ -322,13 +334,16 @@ pub(super) fn render(
                     .text_size(theme.text_xs)
                     .text_color(theme.muted)
                     .child(div().flex_1().truncate().child(status))
-                    .child(format!("已选 {count} 个"))
+                    .child(crate::i18n::tf(
+                        "console.quick_apps.selected_count",
+                        &[("count", &count.to_string())],
+                    ))
                     .child(
                         Button::new("app-refresh")
                             .ghost()
                             .xsmall()
                             .icon(IconName::RefreshCw)
-                            .tooltip("刷新应用目录")
+                            .tooltip(crate::i18n::t("console.quick_apps.refresh_catalog"))
                             .disabled(picker.loading || picker.saving)
                             .on_click(
                                 cx.listener(move |view, _, _, cx| view.refresh_catalog(id, cx)),
@@ -341,13 +356,16 @@ pub(super) fn render(
         || picker.quota == 0
         || (!manual && (count == 0 || !online || picker.loading || picker.load_error.is_some()));
     let label = if picker.saving {
-        "保存中…".into()
+        crate::i18n::t("console.quick_apps.saving").to_owned()
     } else if picker.save_error.is_some() {
-        "重试".into()
+        crate::i18n::t("console.quick_apps.retry").to_owned()
     } else if manual {
-        "添加".into()
+        crate::i18n::t("console.quick_apps.add").to_owned()
     } else {
-        format!("添加 ({count})")
+        crate::i18n::tf(
+            "console.quick_apps.add_count",
+            &[("count", &count.to_string())],
+        )
     };
     card.child(feedback(view, theme))
         .child(
@@ -367,9 +385,9 @@ pub(super) fn render(
                                 .ghost()
                                 .small()
                                 .label(if manual {
-                                    "返回列表"
+                                    crate::i18n::t("console.quick_apps.back_to_list")
                                 } else {
-                                    "手动添加…"
+                                    crate::i18n::t("console.quick_apps.manual_add")
                                 })
                                 .disabled(picker.saving)
                                 .on_click(cx.listener(move |view, _, window, cx| {
@@ -383,7 +401,11 @@ pub(super) fn render(
                     Button::new("app-cancel")
                         .outline()
                         .small()
-                        .label(if unavailable { "关闭" } else { "取消" })
+                        .label(if unavailable {
+                            crate::i18n::t("console.quick_apps.close")
+                        } else {
+                            crate::i18n::t("console.quick_apps.cancel")
+                        })
                         .disabled(picker.saving)
                         .on_click(cx.listener(|view, _, _, cx| view.close_modal(cx))),
                 )

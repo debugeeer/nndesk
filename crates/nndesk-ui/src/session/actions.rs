@@ -203,7 +203,7 @@ impl RemoteSessionView {
                 }
                 view.reconnect_in_flight = false;
                 view.reconnect_guard_timer = None;
-                view.show_error_banner(RECONNECT_UI_TIMEOUT_MESSAGE, cx);
+                view.show_error_banner(crate::i18n::t("session.actions.reconnect_ui_timeout"), cx);
             });
         }));
     }
@@ -227,9 +227,9 @@ impl RemoteSessionView {
         let hidden = self.fullscreen_hud.toggle_hide_trigger_strip();
         self.show_banner_note(
             if hidden {
-                "已隐藏全屏顶部提示条（移至顶边或按快捷键仍可唤出）"
+                crate::i18n::t("session.actions.fullscreen_strip_hidden")
             } else {
-                "已恢复显示全屏顶部提示条"
+                crate::i18n::t("session.actions.fullscreen_strip_shown")
             },
             cx,
         );
@@ -250,9 +250,9 @@ impl RemoteSessionView {
                 self.close_control_center(cx);
             }
             self.show_error_banner(
-                decision
-                    .disabled_reason
-                    .unwrap_or_else(|| "远端被控主机暂未开启远程终端".to_owned()),
+                decision.disabled_reason.unwrap_or_else(|| {
+                    crate::i18n::t("session.actions.remote_terminal_unsupported").to_owned()
+                }),
                 cx,
             );
             return;
@@ -261,7 +261,7 @@ impl RemoteSessionView {
             Ok(()) => {
                 self.close_control_center(cx);
                 self.reset_os_input_hooks();
-                self.show_banner_note("已打开远程持久化终端窗口", cx);
+                self.show_banner_note(crate::i18n::t("session.actions.remote_terminal_opened"), cx);
             }
             Err(err) => {
                 if let Some(window) = window {
@@ -285,7 +285,10 @@ impl RemoteSessionView {
             Ok(()) => {
                 self.close_control_center(cx);
                 self.reset_os_input_hooks();
-                self.show_banner_note("已打开主控台快捷键配置页", cx);
+                self.show_banner_note(
+                    crate::i18n::t("session.actions.shortcut_settings_opened"),
+                    cx,
+                );
             }
             Err(err) => {
                 self.close_control_center_with_focus(window, cx);
@@ -317,7 +320,10 @@ impl RemoteSessionView {
         cx: &mut Context<Self>,
     ) {
         if self.granted_access_mode == AccessMode::ViewOnly {
-            self.show_error_banner("当前会话由被控端限定为仅观看权限，无法切回控制模式", cx);
+            self.show_error_banner(
+                crate::i18n::t("session.actions.view_only_locked_by_host"),
+                cx,
+            );
             return;
         }
         if self.snapshot.access_mode == AccessMode::FullControl {
@@ -327,7 +333,7 @@ impl RemoteSessionView {
             if let Some(window) = window {
                 self.sync_os_input_hooks(window);
             }
-            self.show_banner_note("已启用观看模式（屏蔽远端键鼠输入）", cx);
+            self.show_banner_note(crate::i18n::t("session.actions.view_only_enabled"), cx);
         } else {
             self.local_view_only_override = false;
             self.snapshot.access_mode = self.granted_access_mode;
@@ -336,7 +342,7 @@ impl RemoteSessionView {
             if let Some(window) = window {
                 self.sync_os_input_hooks(window);
             }
-            self.show_banner_note("已退出观看模式，恢复完全控制", cx);
+            self.show_banner_note(crate::i18n::t("session.actions.view_only_disabled"), cx);
         }
     }
 
@@ -357,9 +363,9 @@ impl RemoteSessionView {
         }
         self.show_banner_note(
             if self.capture_system_combos {
-                "已开启发送系统快捷键到被控端"
+                crate::i18n::t("session.actions.syskeys_enabled")
             } else {
-                "已关闭发送系统快捷键到被控端"
+                crate::i18n::t("session.actions.syskeys_disabled")
             },
             cx,
         );
@@ -401,9 +407,9 @@ impl RemoteSessionView {
         let decision = self.feature_capability(SessionFeature::CtrlAltDel);
         if !decision.enabled {
             self.show_error_banner(
-                decision
-                    .disabled_reason
-                    .unwrap_or_else(|| "远端不支持 Ctrl+Alt+Del 安全组合键".to_owned()),
+                decision.disabled_reason.unwrap_or_else(|| {
+                    crate::i18n::t("session.actions.cad_unsupported").to_owned()
+                }),
                 cx,
             );
             return;
@@ -414,7 +420,7 @@ impl RemoteSessionView {
         {
             Ok(()) => self.show_banner_with_tone(
                 BannerTone::Info,
-                "已发送 Ctrl+Alt+Del 安全组合键请求，等待被控端确认…",
+                crate::i18n::t("session.actions.cad_sent"),
                 cx,
             ),
             Err(err) => self.show_error_banner(err, cx),
@@ -446,7 +452,13 @@ impl RemoteSessionView {
     ) {
         let count = paths.len();
         match self.bridge.upload_dropped_files_at(paths, drop_target) {
-            Ok(()) => self.show_banner_note(format!("已加入 {count} 个拖拽文件至传输队列"), cx),
+            Ok(()) => self.show_banner_note(
+                crate::i18n::tf(
+                    "session.actions.dropped_files_queued",
+                    &[("count", &count.to_string())],
+                ),
+                cx,
+            ),
             Err(err) => self.show_error_banner(err, cx),
         }
     }

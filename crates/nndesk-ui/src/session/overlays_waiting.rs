@@ -26,10 +26,7 @@ use nndesk_domain::SessionPhase;
 
 use crate::{
     bridge::SessionCommandBridge,
-    session::{
-        RemoteSessionView, capture_policy::is_waiting_first_frame_blocking_input,
-        overlays::UIPI_ELEVATION_ACTION_LABEL,
-    },
+    session::{RemoteSessionView, capture_policy::is_waiting_first_frame_blocking_input},
     theme::ThemeTokens,
 };
 
@@ -379,14 +376,17 @@ pub(super) fn render_waiting_first_frame_card(
                             .text_size(theme.text_heading)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
-                            .child(WAITING_FIRST_FRAME_CALM_COPY),
+                            .child(crate::i18n::t("session.overlays.waiting_calm_copy")),
                     )
                     .child(
                         div()
                             .text_size(theme.text_xs)
                             .text_color(theme.muted)
                             .truncate()
-                            .child(format!("目标主机：{}", view.device_name)),
+                            .child(crate::i18n::tf(
+                                "session.overlays.target_host",
+                                &[("device", &view.device_name)],
+                            )),
                     ),
             ),
     );
@@ -404,27 +404,34 @@ pub(super) fn render_waiting_first_frame_card(
                     .bg(theme.surface_subtle)
                     .px_3()
                     .py_2p5()
-                    .children(WAITING_FIRST_FRAME_GUIDANCE.into_iter().map(|line| {
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .mt_1p5()
-                                    .size_1()
-                                    .rounded_full()
-                                    .bg(theme.muted),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .text_size(theme.text_xs)
-                                    .text_color(theme.muted)
-                                    .child(line),
-                            )
-                    })),
+                    .children(
+                        [
+                            crate::i18n::t("session.overlays.waiting_guidance_1"),
+                            crate::i18n::t("session.overlays.waiting_guidance_2"),
+                        ]
+                        .into_iter()
+                        .map(|line| {
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .mt_1p5()
+                                        .size_1()
+                                        .rounded_full()
+                                        .bg(theme.muted),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_size(theme.text_xs)
+                                        .text_color(theme.muted)
+                                        .child(line),
+                                )
+                        }),
+                    ),
             )
             .child(
                 div()
@@ -439,9 +446,9 @@ pub(super) fn render_waiting_first_frame_card(
                             .disabled(view.waiting_refresh_in_flight)
                             .loading(view.waiting_refresh_in_flight)
                             .label(if view.waiting_refresh_in_flight {
-                                WAITING_REQUEST_FRAME_PENDING_LABEL
+                                crate::i18n::t("session.overlays.waiting_request_frame_pending")
                             } else {
-                                WAITING_REQUEST_FRAME_LABEL
+                                crate::i18n::t("session.overlays.waiting_request_frame")
                             })
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.request_waiting_frame_refresh(cx);
@@ -453,9 +460,9 @@ pub(super) fn render_waiting_first_frame_card(
                             .disabled(view.reconnect_in_flight)
                             .loading(view.reconnect_in_flight)
                             .label(if view.reconnect_in_flight {
-                                WAITING_RECONNECT_PENDING_LABEL
+                                crate::i18n::t("session.overlays.waiting_reconnect_pending")
                             } else {
-                                WAITING_RECONNECT_LABEL
+                                crate::i18n::t("session.overlays.waiting_reconnect")
                             })
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.trigger_reconnect_from_overlay(cx);
@@ -484,9 +491,9 @@ pub(super) fn render_waiting_first_frame_card(
                             .disabled(elevation_pending)
                             .loading(elevation_pending)
                             .label(if elevation_pending {
-                                WAITING_REQUEST_ELEVATION_PENDING_LABEL
+                                crate::i18n::t("session.overlays.requesting_ellipsis")
                             } else {
-                                UIPI_ELEVATION_ACTION_LABEL
+                                crate::i18n::t("session.overlays.uipi_elevation_action")
                             })
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.request_remote_input_elevation(window, cx);
@@ -499,7 +506,7 @@ pub(super) fn render_waiting_first_frame_card(
                     Button::new("session-waiting-disconnect")
                         .small()
                         .ghost()
-                        .label("断开连接")
+                        .label(crate::i18n::t("session.overlays.waiting_disconnect"))
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.disconnect_session(WAITING_FIRST_FRAME_DISCONNECT_REASON, cx);
                         })),

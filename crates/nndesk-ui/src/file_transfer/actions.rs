@@ -220,7 +220,7 @@ impl FileTransferView {
         if parent_path.is_empty() {
             self.show_notice(
                 NoticeKind::Error,
-                "请先进入目标磁盘或目录后再新建文件夹",
+                crate::i18n::t("tools.file_transfer.notice.enter_dir_first"),
                 cx,
             );
             return;
@@ -231,14 +231,20 @@ impl FileTransferView {
         };
         let folder_name = input.read(cx).value().trim().to_owned();
         if folder_name.is_empty() {
-            self.show_notice(NoticeKind::Error, "文件夹名称不能为空", cx);
+            self.show_notice(
+                NoticeKind::Error,
+                crate::i18n::t("tools.file_transfer.notice.folder_name_empty"),
+                cx,
+            );
             return;
         }
 
         self.pane_mut(side).creating_folder_busy = true;
         let pending_notice = match side {
-            FilePaneSide::Local => "正在创建本地目录…",
-            FilePaneSide::Remote => "正在创建远端目录…",
+            FilePaneSide::Local => crate::i18n::t("tools.file_transfer.notice.creating_local_dir"),
+            FilePaneSide::Remote => {
+                crate::i18n::t("tools.file_transfer.notice.creating_remote_dir")
+            }
         };
         self.show_notice(NoticeKind::Info, pending_notice, cx);
 
@@ -272,7 +278,10 @@ impl FileTransferView {
                         }
                         view.show_notice(
                             NoticeKind::Success,
-                            format!("已创建文件夹「{folder_name}」"),
+                            crate::i18n::tf(
+                                "tools.file_transfer.notice.folder_created",
+                                &[("name", &folder_name)],
+                            ),
                             cx,
                         );
                     }
@@ -324,15 +333,27 @@ impl FileTransferView {
             ),
         };
         if selected.is_empty() {
-            self.show_notice(NoticeKind::Info, "请先勾选至少一个要发送的文件或文件夹", cx);
+            self.show_notice(
+                NoticeKind::Info,
+                crate::i18n::t("tools.file_transfer.notice.select_first"),
+                cx,
+            );
             return;
         }
         if target_dir.is_empty() {
-            self.show_notice(NoticeKind::Info, "请先在对侧进入目标磁盘或文件夹", cx);
+            self.show_notice(
+                NoticeKind::Info,
+                crate::i18n::t("tools.file_transfer.notice.enter_target_dir"),
+                cx,
+            );
             return;
         }
 
-        self.show_notice(NoticeKind::Info, "正在发起传输…", cx);
+        self.show_notice(
+            NoticeKind::Info,
+            crate::i18n::t("tools.file_transfer.notice.starting_transfer"),
+            cx,
+        );
 
         let bridge = Arc::clone(&self.bridge);
         let device_id = self.device_id;
@@ -356,9 +377,16 @@ impl FileTransferView {
                 Ok((count, transfers)) => {
                     view.pane_mut(source).selected_paths.clear();
                     view.apply_transfer_snapshot(transfers, cx);
+                    let count_str = count.to_string();
                     let label = match source {
-                        FilePaneSide::Local => format!("已加入 {count} 项上传任务"),
-                        FilePaneSide::Remote => format!("已加入 {count} 项下载任务"),
+                        FilePaneSide::Local => crate::i18n::tf(
+                            "tools.file_transfer.notice.upload_queued",
+                            &[("count", &count_str)],
+                        ),
+                        FilePaneSide::Remote => crate::i18n::tf(
+                            "tools.file_transfer.notice.download_queued",
+                            &[("count", &count_str)],
+                        ),
                     };
                     view.show_notice(NoticeKind::Success, label, cx);
                 }
@@ -412,7 +440,11 @@ impl FileTransferView {
             let _ = this.update(cx, |view, cx| match res {
                 Ok(items) => {
                     view.apply_transfer_snapshot(items, cx);
-                    view.show_notice(NoticeKind::Info, "已取消传输任务", cx);
+                    view.show_notice(
+                        NoticeKind::Info,
+                        crate::i18n::t("tools.file_transfer.notice.cancelled"),
+                        cx,
+                    );
                 }
                 Err(err) => view.show_notice(NoticeKind::Error, err, cx),
             });
@@ -422,7 +454,11 @@ impl FileTransferView {
 
     /// 在后台线程重试单条失败或已取消的传输任务并刷新队列，避免远端拨号与 RPC 阻塞 GPUI 主线程。
     pub(crate) fn retry_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
-        self.show_notice(NoticeKind::Info, "正在重试传输…", cx);
+        self.show_notice(
+            NoticeKind::Info,
+            crate::i18n::t("tools.file_transfer.notice.retrying"),
+            cx,
+        );
 
         let bridge = Arc::clone(&self.bridge);
         cx.spawn(async move |this, cx| {
@@ -434,7 +470,11 @@ impl FileTransferView {
                 Ok(transfers) => {
                     view.seen_completed_transfers.remove(&id);
                     view.apply_transfer_snapshot(transfers, cx);
-                    view.show_notice(NoticeKind::Success, "已重新加入传输队列", cx);
+                    view.show_notice(
+                        NoticeKind::Success,
+                        crate::i18n::t("tools.file_transfer.notice.requeued"),
+                        cx,
+                    );
                 }
                 Err(err) => view.show_notice(NoticeKind::Error, err, cx),
             });
@@ -447,7 +487,11 @@ impl FileTransferView {
         match self.bridge.pause_all_transfers() {
             Ok(()) => {
                 self.transfers = self.bridge.transfers();
-                self.show_notice(NoticeKind::Info, "已暂停全部进行中的传输任务", cx);
+                self.show_notice(
+                    NoticeKind::Info,
+                    crate::i18n::t("tools.file_transfer.notice.all_paused"),
+                    cx,
+                );
             }
             Err(err) => self.show_notice(NoticeKind::Error, err, cx),
         }
@@ -458,7 +502,11 @@ impl FileTransferView {
         match self.bridge.resume_all_transfers() {
             Ok(()) => {
                 self.transfers = self.bridge.transfers();
-                self.show_notice(NoticeKind::Info, "已恢复全部暂停任务", cx);
+                self.show_notice(
+                    NoticeKind::Info,
+                    crate::i18n::t("tools.file_transfer.notice.all_resumed"),
+                    cx,
+                );
             }
             Err(err) => self.show_notice(NoticeKind::Error, err, cx),
         }
@@ -476,7 +524,11 @@ impl FileTransferView {
             let _ = this.update(cx, |view, cx| match res {
                 Ok(items) => {
                     view.apply_transfer_snapshot(items, cx);
-                    view.show_notice(NoticeKind::Info, "已取消全部未完结传输任务", cx);
+                    view.show_notice(
+                        NoticeKind::Info,
+                        crate::i18n::t("tools.file_transfer.notice.all_cancelled"),
+                        cx,
+                    );
                 }
                 Err(err) => view.show_notice(NoticeKind::Error, err, cx),
             });
@@ -491,7 +543,11 @@ impl FileTransferView {
                 self.transfers = self.bridge.transfers();
                 self.seen_completed_transfers
                     .retain(|id| self.transfers.iter().any(|item| item.task.id == *id));
-                self.show_notice(NoticeKind::Info, "已清除完结任务记录", cx);
+                self.show_notice(
+                    NoticeKind::Info,
+                    crate::i18n::t("tools.file_transfer.notice.cleared_finished"),
+                    cx,
+                );
             }
             Err(err) => self.show_notice(NoticeKind::Error, err, cx),
         }
@@ -500,8 +556,19 @@ impl FileTransferView {
     /// 复制传输路径到系统剪贴板并弹出结果提示。
     pub(crate) fn copy_transfer_path(&mut self, path: &str, cx: &mut Context<Self>) {
         match self.bridge.copy_to_clipboard(path) {
-            Ok(()) => self.show_notice(NoticeKind::Success, format!("已复制路径：{path}"), cx),
-            Err(err) => self.show_notice(NoticeKind::Error, format!("复制路径失败：{err}"), cx),
+            Ok(()) => self.show_notice(
+                NoticeKind::Success,
+                crate::i18n::tf("tools.file_transfer.notice.copy_path_ok", &[("path", path)]),
+                cx,
+            ),
+            Err(err) => self.show_notice(
+                NoticeKind::Error,
+                crate::i18n::tf(
+                    "tools.file_transfer.notice.copy_path_failed",
+                    &[("err", &err)],
+                ),
+                cx,
+            ),
         }
     }
 

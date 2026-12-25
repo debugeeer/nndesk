@@ -12,6 +12,7 @@ pub mod app_window;
 pub mod bridge;
 pub mod console;
 pub mod file_transfer;
+pub mod i18n;
 pub mod link_diagnostics_panel;
 pub mod session;
 pub mod terminal;

@@ -41,7 +41,7 @@ pub fn render(
     let target_name = target_device_id
         .and_then(|id| view.devices.iter().find(|item| item.id == id))
         .map(|device| device.name.clone())
-        .unwrap_or_else(|| "当前设备".to_owned());
+        .unwrap_or_else(|| crate::i18n::t("console.file_drawer.current_device").to_owned());
 
     let visible_transfers: Vec<&TransferProgressItem> = view
         .transfers
@@ -68,10 +68,10 @@ pub fn render(
         list = list.child(empty_state(
             theme,
             IconName::FolderOpen,
-            "暂无文件传输任务",
-            Some(SharedString::from(
-                "点击下方“发送文件”或直接将文件拖入远程桌面窗口，大文件全程流式断点续传",
-            )),
+            crate::i18n::t("console.file_drawer.empty_title"),
+            Some(SharedString::from(crate::i18n::t(
+                "console.file_drawer.empty_desc",
+            ))),
         ));
     } else {
         for item in visible_transfers {
@@ -91,7 +91,10 @@ pub fn render(
         .bg(theme.scrim)
         .flex()
         .justify_end()
-        .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
         .on_click(cx.listener(|view, _, _, cx| {
             cx.stop_propagation();
             view.close_file_drawer(cx);
@@ -128,7 +131,10 @@ pub fn render(
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(theme.foreground)
                                 .truncate()
-                                .child(format!("文件传输 · {target_name}")),
+                                .child(crate::i18n::tf(
+                                    "console.file_drawer.title",
+                                    &[("name", &target_name)],
+                                )),
                         )
                         .child(
                             div()
@@ -140,7 +146,9 @@ pub fn render(
                                         Button::new("file-drawer-clear-finished")
                                             .ghost()
                                             .xsmall()
-                                            .label("清除已完结")
+                                            .label(crate::i18n::t(
+                                                "console.file_drawer.clear_finished",
+                                            ))
                                             .on_click(cx.listener(|view, _, _, cx| {
                                                 let bridge = Arc::clone(&view.bridge);
                                                 cx.spawn(async move |this, cx| {
@@ -184,7 +192,7 @@ pub fn render(
                     div()
                         .text_size(theme.text_xs)
                         .text_color(theme.muted)
-                        .child("独立低优先级 QUIC 流式传输与增量 BLAKE3 校验，绝不阻塞远控画面与键鼠输入。"),
+                        .child(crate::i18n::t("console.file_drawer.stream_hint")),
                 )
                 .child(list)
                 .child(
@@ -200,9 +208,9 @@ pub fn render(
                                 .disabled(upload_busy)
                                 .icon(IconName::Upload)
                                 .label(if upload_busy {
-                                    "正在建立传输通道…"
+                                    crate::i18n::t("console.file_drawer.opening_channel")
                                 } else {
-                                    "发送文件…"
+                                    crate::i18n::t("console.file_drawer.send_file")
                                 })
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     if view.file_upload_busy {
@@ -211,7 +219,9 @@ pub fn render(
                                     let Some(device_id) = target_device_id else {
                                         view.show_notice(
                                             NoticeKind::Error,
-                                            "请先选择目标设备再发起文件传输",
+                                            crate::i18n::t(
+                                                "console.file_drawer.select_device_first",
+                                            ),
                                             cx,
                                         );
                                         return;
@@ -222,7 +232,9 @@ pub fn render(
                                         files: true,
                                         directories: false,
                                         multiple: true,
-                                        prompt: Some(SharedString::from("选择要发送至远端的文件")),
+                                        prompt: Some(SharedString::from(crate::i18n::t(
+                                            "console.file_drawer.pick_files_prompt",
+                                        ))),
                                     });
                                     cx.spawn(async move |this, cx| {
                                         let Ok(Ok(Some(paths))) = prompt.await else {
@@ -243,16 +255,16 @@ pub fn render(
                                             });
                                             return;
                                         }
-                                        let Ok(bridge) = this.update(cx, |view, _cx| {
-                                            Arc::clone(&view.bridge)
-                                        }) else {
+                                        let Ok(bridge) =
+                                            this.update(cx, |view, _cx| Arc::clone(&view.bridge))
+                                        else {
                                             return;
                                         };
                                         let result = cx
                                             .background_executor()
                                             .spawn(async move {
-                                                let added =
-                                                    bridge.start_file_upload(device_id, local_paths)?;
+                                                let added = bridge
+                                                    .start_file_upload(device_id, local_paths)?;
                                                 Ok::<_, String>((added.len(), bridge.transfers()))
                                             })
                                             .await;
@@ -263,7 +275,10 @@ pub fn render(
                                                     view.transfers = transfers;
                                                     view.show_notice(
                                                         NoticeKind::Success,
-                                                        format!("已加入 {count} 项流式文件发送队列"),
+                                                        crate::i18n::tf(
+                                                            "console.file_drawer.queued_notice",
+                                                            &[("count", &count.to_string())],
+                                                        ),
                                                         cx,
                                                     );
                                                 }
@@ -278,7 +293,7 @@ pub fn render(
                         )
                         .child(
                             Button::new("file-drawer-collapse")
-                                .label("收起")
+                                .label(crate::i18n::t("console.file_drawer.collapse"))
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.close_file_drawer(cx);
                                 })),

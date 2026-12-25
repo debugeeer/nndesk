@@ -6,7 +6,10 @@
 use std::{cell::RefCell, collections::HashSet};
 
 use image::{ImageFormat, imageops::FilterType};
-use nndesk_ui::IncomingControllerSession;
+use nndesk_ui::{
+    IncomingControllerSession,
+    i18n::{Locale, current_locale, t, tf},
+};
 use tracing::warn;
 use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder, TrayIconEvent,
@@ -19,7 +22,6 @@ const TRAY_MENU_SHOW_ID: &str = "nndesk.tray.show";
 const TRAY_MENU_BEING_CONTROLLED_ID: &str = "nndesk.tray.being-controlled";
 const TRAY_MENU_DISCONNECT_ALL_ID: &str = "nndesk.tray.disconnect-all";
 const TRAY_MENU_QUIT_ID: &str = "nndesk.tray.quit";
-const TRAY_IDLE_TOOLTIP: &str = "nnDesk 远程桌面（后台运行中）";
 const MAX_TRAY_TOOLTIP_UTF16_UNITS: usize = 127;
 
 /// 品牌 2B 陶瓷白·苹果蓝 256×256 高清图标编译期内嵌字节（与标题栏、任务栏图标 100% 统一）。
@@ -46,10 +48,12 @@ struct TrayMenuIds {
 }
 
 /// 托盘各显示元素最近一次成功应用的值；失败项保留旧值，供后续同步重试。
+/// `last_locale` 记录菜单与提示最近一次同步时的界面语言，语言切换后即使受控状态未变也会强制重建。
 struct TrayAppliedState {
     icon_active: Option<bool>,
     menu_active: Option<bool>,
     tooltip: Option<String>,
+    last_locale: Option<Locale>,
 }
 
 /// 进程级系统托盘句柄：持有两态图标、稳定菜单 ID 与最近同步状态，随主事件循环退出自动释放。
@@ -111,8 +115,10 @@ impl DesktopTray {
             }
         };
 
+        let initial_tooltip = t("desktop.tray.tooltip_idle");
+        let initial_locale = current_locale();
         match TrayIconBuilder::new()
-            .with_tooltip(TRAY_IDLE_TOOLTIP)
+            .with_tooltip(initial_tooltip)
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(cfg!(target_os = "macos"))
             .with_icon(normal_icon.clone())
@@ -127,7 +133,8 @@ impl DesktopTray {
                 state: RefCell::new(TrayAppliedState {
                     icon_active: Some(false),
                     menu_active: Some(false),
-                    tooltip: Some(TRAY_IDLE_TOOLTIP.to_owned()),
+                    tooltip: Some(initial_tooltip.to_owned()),
+                    last_locale: Some(initial_locale),
                 }),
             }),
             Err(err) => {
@@ -146,19 +153,57 @@ impl DesktopTray {
         self.sni_available
     }
 
-    /// 将入站控制器快照同步到图标、菜单和提示；状态未变时不触发系统托盘更新。
+    /// 将入站控制器快照同步到图标、菜单和提示；状态与界面语言均未变时不触发系统托盘更新。
     pub fn sync_incoming_controllers(&self, controllers: &[IncomingControllerSession]) {
         let next_active = !controllers.is_empty();
         let next_tooltip = format_tray_tooltip(controllers);
+        let locale = current_locale();
         let (icon_changed, menu_changed, tooltip_changed) = {
             let state = self.state.borrow();
+            let locale_changed = state.last_locale != Some(locale);
             (
                 state.icon_active != Some(next_active),
-                state.menu_active != Some(next_active),
-                state.tooltip.as_deref() != Some(next_tooltip.as_str()),
+                state.menu_active != Some(next_active) || locale_changed,
+                state.tooltip.as_deref() != Some(next_tooltip.as_str()) || locale_changed,
             )
         };
 
+        self.apply_tray_updates(
+            next_active,
+            next_tooltip,
+            locale,
+            icon_changed,
+            menu_changed,
+            tooltip_changed,
+        );
+    }
+
+    /// 界面语言切换后立即强制重建托盘菜单并刷新提示文本，不依赖受控状态缓存变化。
+    pub fn refresh_locale(&self, controllers: &[IncomingControllerSession]) {
+        let next_active = !controllers.is_empty();
+        let next_tooltip = format_tray_tooltip(controllers);
+        let locale = current_locale();
+        let icon_changed = {
+            let mut state = self.state.borrow_mut();
+            state.menu_active = None;
+            state.tooltip = None;
+            state.last_locale = None;
+            state.icon_active != Some(next_active)
+        };
+
+        self.apply_tray_updates(next_active, next_tooltip, locale, icon_changed, true, true);
+    }
+
+    /// 应用变更的图标、菜单与提示；仅当菜单与提示均成功更新后才记录当前 `last_locale`，保证失败项下轮重试。
+    fn apply_tray_updates(
+        &self,
+        next_active: bool,
+        next_tooltip: String,
+        locale: Locale,
+        icon_changed: bool,
+        menu_changed: bool,
+        tooltip_changed: bool,
+    ) {
         if icon_changed {
             let icon = if next_active {
                 self.controlled_icon.clone()
@@ -170,20 +215,29 @@ impl DesktopTray {
                 Err(err) => warn!("更新系统托盘被控状态图标失败：{err}"),
             }
         }
+        let mut menu_ok = !menu_changed;
         if menu_changed {
             match build_tray_menu(next_active) {
                 Ok((menu, _)) => {
                     self.tray.set_menu(Some(Box::new(menu)));
                     self.state.borrow_mut().menu_active = Some(next_active);
+                    menu_ok = true;
                 }
                 Err(err) => warn!("重建系统托盘被控状态菜单失败：{err}"),
             }
         }
+        let mut tooltip_ok = !tooltip_changed;
         if tooltip_changed {
             match self.tray.set_tooltip(Some(&next_tooltip)) {
-                Ok(()) => self.state.borrow_mut().tooltip = Some(next_tooltip),
+                Ok(()) => {
+                    self.state.borrow_mut().tooltip = Some(next_tooltip);
+                    tooltip_ok = true;
+                }
                 Err(err) => warn!("更新系统托盘被控状态提示失败：{err}"),
             }
+        }
+        if (menu_changed || tooltip_changed) && menu_ok && tooltip_ok {
+            self.state.borrow_mut().last_locale = Some(locale);
         }
     }
 
@@ -225,22 +279,39 @@ impl DesktopTray {
 }
 
 /// 按唯一对端设备数生成人类可读提示，重复会话不会把一台设备显示成多台。
+///
+/// 通过空 `{name}` 渲染模板先测得当前语言固定文案的 UTF-16 开销，再精准截断设备名，
+/// 避免拼接翻译片段同时确保任意语言均不超出系统托盘 127 UTF-16 单元限制。
 pub fn format_tray_tooltip(controllers: &[IncomingControllerSession]) -> String {
     let Some(first) = controllers.first() else {
-        return TRAY_IDLE_TOOLTIP.to_owned();
+        return t("desktop.tray.tooltip_idle").to_owned();
     };
     let mut peers = HashSet::with_capacity(controllers.len());
     for item in controllers {
         peers.insert(&item.peer_endpoint);
     }
-    let (prefix, suffix) = match peers.len() {
-        1 => ("nnDesk · 正在被 ", " 远控".to_owned()),
-        count => ("nnDesk · ", format!(" 等 {count} 台设备正在远控")),
-    };
-    let name_budget = MAX_TRAY_TOOLTIP_UTF16_UNITS
-        .saturating_sub(prefix.encode_utf16().count() + suffix.encode_utf16().count());
+    let count_str = peers.len().to_string();
+    let overhead = match peers.len() {
+        1 => tf("desktop.tray.tooltip_controlled_one", &[("name", "")]),
+        _ => tf(
+            "desktop.tray.tooltip_controlled_many",
+            &[("name", ""), ("count", &count_str)],
+        ),
+    }
+    .encode_utf16()
+    .count();
+    let name_budget = MAX_TRAY_TOOLTIP_UTF16_UNITS.saturating_sub(overhead);
     let client_name = truncate_utf16_with_ellipsis(&first.client_name, name_budget);
-    format!("{prefix}{client_name}{suffix}")
+    match peers.len() {
+        1 => tf(
+            "desktop.tray.tooltip_controlled_one",
+            &[("name", &client_name)],
+        ),
+        _ => tf(
+            "desktop.tray.tooltip_controlled_many",
+            &[("name", &client_name), ("count", &count_str)],
+        ),
+    }
 }
 
 /// 在字符边界截断 UTF-16 文本并按预算追加省略号，避免拆分代理项或超出系统提示长度。
@@ -331,13 +402,21 @@ fn composite_rgba8(rgba: &mut [u8], offset: usize, source_rgb: [u8; 3], source_a
 /// 按当前受控状态创建系统菜单，同时为后续菜单重建保留完全相同的标识。
 fn build_tray_menu(controlled: bool) -> Result<(Menu, TrayMenuIds), String> {
     let menu = Menu::new();
-    let show_item = MenuItem::with_id(TRAY_MENU_SHOW_ID, "显示主控制台", true, None);
-    let being_controlled_item =
-        MenuItem::with_id(TRAY_MENU_BEING_CONTROLLED_ID, "查看被控详情", true, None);
-    let disconnect_all_item =
-        MenuItem::with_id(TRAY_MENU_DISCONNECT_ALL_ID, "断开全部远控", true, None);
+    let show_item = MenuItem::with_id(TRAY_MENU_SHOW_ID, t("desktop.tray.menu_show"), true, None);
+    let being_controlled_item = MenuItem::with_id(
+        TRAY_MENU_BEING_CONTROLLED_ID,
+        t("desktop.tray.menu_being_controlled"),
+        true,
+        None,
+    );
+    let disconnect_all_item = MenuItem::with_id(
+        TRAY_MENU_DISCONNECT_ALL_ID,
+        t("desktop.tray.menu_disconnect_all"),
+        true,
+        None,
+    );
     let separator = PredefinedMenuItem::separator();
-    let quit_item = MenuItem::with_id(TRAY_MENU_QUIT_ID, "退出 nnDesk", true, None);
+    let quit_item = MenuItem::with_id(TRAY_MENU_QUIT_ID, t("desktop.tray.menu_quit"), true, None);
     let menu_ids = TrayMenuIds {
         show_id: show_item.id().clone(),
         being_controlled_id: being_controlled_item.id().clone(),

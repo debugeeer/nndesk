@@ -135,44 +135,46 @@ impl AccountSyncManager {
         let _sync_guard = self.lock_sync().await;
         // 只有本次注册成功或系统服务已确认重绑定，才允许 fresh list 对账时清解绑。
         let mut rebind_confirmed = external_rebind_confirmed;
-        let (sess, scope, expected_gen, local_unbound) =
-            if let Some((expected_scope, generation)) = expected_context {
-                let (sess, scope, generation) = self
-                    .mutation_context_for_scope(&expected_scope, generation)
-                    .await?;
-                let local_unbound = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .local_host_unbound;
-                (sess, scope, generation, local_unbound)
-            } else {
-                let (sess, generation) = {
-                    let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                    let sess = guard
-                        .session
-                        .clone()
-                        .ok_or_else(|| "请先登录自建服务器账号后再同步设备".to_owned())?;
-                    (sess, self.session_generation.load(Ordering::SeqCst))
-                };
-                if account_scope_from_session(&sess).is_none() {
-                    self.ensure_account_identity(generation).await?;
-                }
+        let (sess, scope, expected_gen, local_unbound) = if let Some((expected_scope, generation)) =
+            expected_context
+        {
+            let (sess, scope, generation) = self
+                .mutation_context_for_scope(&expected_scope, generation)
+                .await?;
+            let local_unbound = self
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .local_host_unbound;
+            (sess, scope, generation, local_unbound)
+        } else {
+            let (sess, generation) = {
                 let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                if self.session_generation.load(Ordering::SeqCst) != generation {
-                    if force_rebind {
-                        return Err("账号会话已切换，操作已取消".to_string());
-                    }
-                    return Ok(0);
-                }
-                let sess = guard
-                    .session
-                    .clone()
-                    .ok_or_else(|| "账号会话已切换，操作已取消".to_string())?;
-                let scope = account_scope_from_session(&sess)
-                    .ok_or_else(|| "账号身份尚未确认，请联网同步后重试".to_string())?;
-                (sess, scope, generation, guard.local_host_unbound)
+                let sess = guard.session.clone().ok_or_else(|| {
+                    nndesk_ui::i18n::t("desktop.account.sign_in_required_to_sync").to_owned()
+                })?;
+                (sess, self.session_generation.load(Ordering::SeqCst))
             };
+            if account_scope_from_session(&sess).is_none() {
+                self.ensure_account_identity(generation).await?;
+            }
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if self.session_generation.load(Ordering::SeqCst) != generation {
+                if force_rebind {
+                    return Err(
+                        nndesk_ui::i18n::t("desktop.account.session_switched_cancelled").to_owned(),
+                    );
+                }
+                return Ok(0);
+            }
+            let sess = guard.session.clone().ok_or_else(|| {
+                nndesk_ui::i18n::t("desktop.account.session_switched_cancelled").to_owned()
+            })?;
+            let scope = account_scope_from_session(&sess).ok_or_else(|| {
+                nndesk_ui::i18n::t("desktop.account.identity_unconfirmed").to_owned()
+            })?;
+            (sess, scope, generation, guard.local_host_unbound)
+        };
         if !self.ensure_register_context(&scope, expected_gen, force_rebind)? {
             return Ok(0);
         }
@@ -261,10 +263,16 @@ impl AccountSyncManager {
             {
                 Ok(view) => {
                     let Ok(view_endpoint) = EndpointIdentity::parse(&view.endpoint_id) else {
-                        return Err("服务器返回了无效的注册端点，未确认本机绑定".to_string());
+                        return Err(nndesk_ui::i18n::t(
+                            "desktop.account.register_invalid_endpoint",
+                        )
+                        .to_owned());
                     };
                     if view_endpoint != local_id {
-                        return Err("服务器返回的注册端点与本机不一致，未确认本机绑定".to_string());
+                        return Err(nndesk_ui::i18n::t(
+                            "desktop.account.register_mismatched_endpoint",
+                        )
+                        .to_owned());
                     }
                     if !self.ensure_register_context(&scope, expected_gen, force_rebind)? {
                         debug!("账号本机注册响应到达时登录会话已切换，已丢弃旧代次结果");
@@ -281,7 +289,10 @@ impl AccountSyncManager {
                 Err(err) if is_device_unbound_error(&err) => {
                     self.set_local_host_unbound_if_generation(expected_gen, true)?;
                     if force_rebind {
-                        return Err(format!("本机设备仍被服务端解绑，请重新登录后再试：{err}"));
+                        return Err(nndesk_ui::i18n::tf(
+                            "desktop.account.device_still_unbound",
+                            &[("error", &err)],
+                        ));
                     }
                 }
                 Err(err) => {
@@ -323,7 +334,10 @@ impl AccountSyncManager {
         if !merged {
             debug!("账号设备清单响应属于已过期会话代次，已丢弃");
             if force_rebind {
-                return Err("账号会话已切换，重绑定未确认".to_string());
+                return Err(nndesk_ui::i18n::t(
+                    "desktop.account.session_switched_rebind_unconfirmed",
+                )
+                .to_owned());
             }
             return Ok(0);
         }
@@ -563,11 +577,16 @@ impl AccountSyncManager {
                     )
                     .await
                 {
-                    Ok(()) => Err(format!(
-                        "清除本地加密 Vault 账号会话失败（已写入注销墓碑）：{delete_err}"
+                    Ok(()) => Err(nndesk_ui::i18n::tf(
+                        "desktop.account.clear_vault_tombstone_written",
+                        &[("error", &delete_err.to_string())],
                     )),
-                    Err(marker_err) => Err(format!(
-                        "清除本地加密 Vault 账号会话失败：{delete_err}；写入注销墓碑也失败：{marker_err}"
+                    Err(marker_err) => Err(nndesk_ui::i18n::tf(
+                        "desktop.account.clear_vault_tombstone_failed",
+                        &[
+                            ("error", &delete_err.to_string()),
+                            ("marker_error", &marker_err.to_string()),
+                        ],
                     )),
                 }
             }
@@ -631,7 +650,7 @@ impl AccountSyncManager {
         token: String,
         attempt_gen: u64,
     ) -> Result<AccountSessionSnapshot, String> {
-        let stale_error = || "登录期间账号会话已被替代，已放弃过期登录结果".to_string();
+        let stale_error = || nndesk_ui::i18n::t("desktop.account.login_superseded").to_owned();
         if self.session_generation.load(Ordering::SeqCst) != attempt_gen {
             return Err(stale_error());
         }
@@ -674,8 +693,12 @@ impl AccountSyncManager {
                 nat_discovery: health.nat_discovery.clone(),
             })
             .unwrap_or_default();
-        let encoded =
-            serde_json::to_vec(&stored).map_err(|err| format!("编码账号会话失败：{err}"))?;
+        let encoded = serde_json::to_vec(&stored).map_err(|err| {
+            nndesk_ui::i18n::tf(
+                "desktop.account.encode_session_failed",
+                &[("error", &err.to_string())],
+            )
+        })?;
 
         // 候选阶段只做网络认证与健康探测；Vault 与内存会话必须在同一把会话锁内原子提交。
         let (installed_gen, policy_error) = {
@@ -686,7 +709,12 @@ impl AccountSyncManager {
             self.vault
                 .store_secret(ACCOUNT_SESSION_VAULT_KEY, &encoded)
                 .await
-                .map_err(|err| format!("写入加密 Vault 账号会话失败：{err}"))?;
+                .map_err(|err| {
+                    nndesk_ui::i18n::tf(
+                        "desktop.account.write_vault_failed",
+                        &[("error", &err.to_string())],
+                    )
+                })?;
             let installed_gen = {
                 let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 guard.session = Some(stored);
@@ -720,7 +748,7 @@ impl AccountSyncManager {
             Some(scope) => scope,
             None => {
                 self.rollback_failed_login(installed_gen, &scope).await;
-                return Err("登录响应缺少有效用户标识，无法确认账号设备归属".to_string());
+                return Err(nndesk_ui::i18n::t("desktop.account.login_missing_user_id").to_owned());
             }
         };
         let rollback_scope = Some(scope.clone());
@@ -937,6 +965,7 @@ impl AccountSyncManager {
                         let mut updated = saved.clone();
                         updated.launch_on_startup = cached.launch_on_startup;
                         updated.launch_minimized_on_startup = cached.launch_minimized_on_startup;
+                        updated.language = cached.language;
                         drop(cached);
                         *self
                             .cached_settings

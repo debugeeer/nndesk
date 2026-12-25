@@ -118,8 +118,11 @@ fn render_screens_card(
 
     let mut card = apple_group_card(theme).child(apple_section_header(
         theme,
-        "屏幕切换",
-        Some(SharedString::from(format!("{} 块屏幕", displays.len()))),
+        crate::i18n::t("session.control_center.display_screens_header"),
+        Some(SharedString::from(crate::i18n::tf(
+            "session.control_center.display_screen_count",
+            &[("count", &displays.len().to_string())],
+        ))),
     ));
 
     for (info, disp) in resolved.into_iter().zip(displays.iter()) {
@@ -242,9 +245,9 @@ fn render_screen_row_actions(
         .gap(px(4.0))
         .when(show_split, |actions| {
             let split_tip = if is_detached {
-                "合并回主窗口"
+                crate::i18n::t("session.topbar.merge_to_main")
             } else {
-                "拆分为独立副屏窗口"
+                crate::i18n::t("session.topbar.split_to_window")
             };
             actions.child(
                 div()
@@ -296,9 +299,9 @@ fn render_screen_row_actions(
                     .hover(move |s| s.bg(theme.hover).text_color(theme.danger))
                     .tooltip(move |w, cx| {
                         Tooltip::new(if is_exclusive {
-                            "退出独占虚拟屏"
+                            crate::i18n::t("session.control_center.display_exit_exclusive")
                         } else {
-                            "关闭此扩展虚拟屏"
+                            crate::i18n::t("session.control_center.display_close_extend")
                         })
                         .build(w, cx)
                     })
@@ -355,7 +358,7 @@ fn render_resolution_card(
     let mode_reason = mode_cap
         .disabled_reason
         .clone()
-        .unwrap_or_else(|| "远端暂不支持动态切换分辨率".to_owned());
+        .unwrap_or_else(|| crate::i18n::t("session.actions.display_mode_unsupported").to_owned());
 
     let custom_meta = selection
         .custom_selected
@@ -363,7 +366,7 @@ fn render_resolution_card(
 
     let mut card = apple_group_card(theme).child(apple_section_header(
         theme,
-        "分辨率适配",
+        crate::i18n::t("session.control_center.display_resolution_header"),
         Some(SharedString::from(format_clean_resolution_label(
             current_res.0,
             current_res.1,
@@ -382,7 +385,7 @@ fn render_resolution_card(
             apple_option_row(
                 "cc-disp-res-local",
                 theme,
-                "匹配本地屏幕",
+                crate::i18n::t("session.control_center.display_match_local"),
                 Some(SharedString::from(format_clean_resolution_label(
                     local_spec.width,
                     local_spec.height,
@@ -404,7 +407,7 @@ fn render_resolution_card(
             apple_option_row(
                 "cc-disp-res-remote",
                 theme,
-                "远端原生",
+                crate::i18n::t("session.control_center.display_remote_native"),
                 Some(SharedString::from(format_clean_resolution_label(
                     baseline_res.0,
                     baseline_res.1,
@@ -428,7 +431,7 @@ fn render_resolution_card(
             apple_option_row(
                 "cc-disp-res-adaptive",
                 theme,
-                "随窗自适应",
+                crate::i18n::t("session.control_center.display_adaptive"),
                 None,
                 selection.adaptive_window_checked,
             )
@@ -448,9 +451,9 @@ fn render_resolution_card(
                 "cc-disp-res-custom-toggle",
                 theme,
                 if view.control_center.show_more_resolutions {
-                    "指定分辨率 ▾"
+                    crate::i18n::t("session.control_center.display_custom_res_expanded")
                 } else {
-                    "指定分辨率 ▸"
+                    crate::i18n::t("session.control_center.display_custom_res_collapsed")
                 },
                 custom_meta,
                 selection.custom_selected.is_some(),

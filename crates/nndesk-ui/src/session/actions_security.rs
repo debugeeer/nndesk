@@ -45,9 +45,9 @@ impl RemoteSessionView {
         self.bridge.set_lock_on_disconnect(enabled);
         self.show_banner_note(
             if enabled {
-                "已开启远程结束后自动锁屏"
+                crate::i18n::t("session.actions.auto_lock_enabled")
             } else {
-                "已关闭远程结束后自动锁屏"
+                crate::i18n::t("session.actions.auto_lock_disabled")
             },
             cx,
         );
@@ -71,7 +71,9 @@ impl RemoteSessionView {
                 .restore_disabled_reason
                 .or(gate.disabled_reason)
                 .or(mute_cap.disabled_reason)
-                .unwrap_or_else(|| "当前不可设置断开后恢复远端声音".to_owned());
+                .unwrap_or_else(|| {
+                    crate::i18n::t("session.actions.restore_audio_unavailable").to_owned()
+                });
             self.show_error_banner(reason, cx);
             return;
         }
@@ -80,9 +82,9 @@ impl RemoteSessionView {
                 self.with_control_ack(|ack| ack.restore_host_audio = enabled);
                 self.show_banner_note(
                     if enabled {
-                        "远程结束后将自动恢复被控端声音设置"
+                        crate::i18n::t("session.actions.restore_audio_on")
                     } else {
-                        "远程结束后将保留被控端当前声音设置"
+                        crate::i18n::t("session.actions.restore_audio_off")
                     },
                     cx,
                 );
@@ -110,7 +112,9 @@ impl RemoteSessionView {
             self.show_error_banner(
                 gate.disabled_reason
                     .or(decision.disabled_reason)
-                    .unwrap_or_else(|| "当前不可切换远端扬声器静音".to_owned()),
+                    .unwrap_or_else(|| {
+                        crate::i18n::t("session.actions.host_mute_unavailable").to_owned()
+                    }),
                 cx,
             );
             return;
@@ -135,9 +139,9 @@ impl RemoteSessionView {
         let decision = self.feature_capability(SessionFeature::PrivacyScreen);
         if !decision.enabled {
             self.show_error_banner(
-                decision
-                    .disabled_reason
-                    .unwrap_or_else(|| "远端不支持隐私防窥黑屏".to_owned()),
+                decision.disabled_reason.unwrap_or_else(|| {
+                    crate::i18n::t("session.actions.privacy_unsupported").to_owned()
+                }),
                 cx,
             );
             return;
@@ -147,9 +151,9 @@ impl RemoteSessionView {
             && mode != PrivacyScreenMode::Off
         {
             let msg = if control_ack.privacy_recovery_pending {
-                "被控端防窥资源恢复未完成，仅允许显式关闭隐私屏（Off）恢复"
+                crate::i18n::t("session.actions.privacy_recovery_only_off")
             } else {
-                "被控端上一防窥请求状态待对账，仅允许显式关闭隐私屏（Off）恢复"
+                crate::i18n::t("session.actions.privacy_reconcile_only_off")
             };
             self.show_error_banner(msg.to_owned(), cx);
             return;
@@ -189,9 +193,9 @@ impl RemoteSessionView {
         let decision = self.feature_capability(SessionFeature::LockRemoteInput);
         if !decision.enabled {
             self.show_error_banner(
-                decision
-                    .disabled_reason
-                    .unwrap_or_else(|| "远端不支持锁定本地键鼠".to_owned()),
+                decision.disabled_reason.unwrap_or_else(|| {
+                    crate::i18n::t("session.actions.lock_input_unsupported").to_owned()
+                }),
                 cx,
             );
             return;
@@ -232,9 +236,11 @@ impl RemoteSessionView {
     ) {
         self.preferred_desktop_cursor_mode = mode;
         let note = match mode {
-            CursorMode::Smart => "鼠标模式：自动",
-            CursorMode::RemoteRendered => "鼠标模式：远端光标",
-            CursorMode::DesktopLocal | CursorMode::GameRelativeLocked => "鼠标模式：本地光标",
+            CursorMode::Smart => crate::i18n::t("session.actions.cursor_mode_smart"),
+            CursorMode::RemoteRendered => crate::i18n::t("session.actions.cursor_mode_remote"),
+            CursorMode::DesktopLocal | CursorMode::GameRelativeLocked => {
+                crate::i18n::t("session.actions.cursor_mode_local")
+            }
         };
         let mut next = self.snapshot.profile.clone();
         next.cursor_mode = mode;
@@ -260,12 +266,15 @@ impl RemoteSessionView {
         let mut next = self.snapshot.profile.clone();
         next.cursor_mode = next_mode;
         let note = if next_mode == CursorMode::GameRelativeLocked {
-            format!(
-                "已开启游戏相对锁鼠（按 {} 解锁）",
-                format_local_shortcut(LocalShortcutAction::ToggleCursorMode)
+            crate::i18n::tf(
+                "session.actions.game_pointer_locked",
+                &[(
+                    "shortcut",
+                    format_local_shortcut(LocalShortcutAction::ToggleCursorMode),
+                )],
             )
         } else {
-            "已解锁游戏鼠标，恢复桌面光标".to_owned()
+            crate::i18n::t("session.actions.game_pointer_unlocked").to_owned()
         };
         self.apply_profile_with_note(next, note, cx);
         if unlocking && self.snapshot.profile.cursor_mode != CursorMode::GameRelativeLocked {
@@ -322,12 +331,14 @@ impl RemoteSessionView {
         let remote_raw = self.pf_remote_port_input.read(cx).value().trim().to_owned();
 
         let Ok(local_port) = local_raw.parse::<u16>() else {
-            self.port_forward_error = Some("请输入有效的本地端口号（1~65535）".to_owned());
+            self.port_forward_error =
+                Some(crate::i18n::t("session.port_forward.err_invalid_local_port").to_owned());
             cx.notify();
             return;
         };
         if local_port == 0 {
-            self.port_forward_error = Some("本地端口不能为 0".to_owned());
+            self.port_forward_error =
+                Some(crate::i18n::t("session.port_forward.err_local_port_zero").to_owned());
             cx.notify();
             return;
         }
@@ -337,12 +348,14 @@ impl RemoteSessionView {
             host_raw
         };
         let Ok(remote_port) = remote_raw.parse::<u16>() else {
-            self.port_forward_error = Some("请输入有效的远端端口号（1~65535）".to_owned());
+            self.port_forward_error =
+                Some(crate::i18n::t("session.port_forward.err_invalid_remote_port").to_owned());
             cx.notify();
             return;
         };
         if remote_port == 0 {
-            self.port_forward_error = Some("远端端口不能为 0".to_owned());
+            self.port_forward_error =
+                Some(crate::i18n::t("session.port_forward.err_remote_port_zero").to_owned());
             cx.notify();
             return;
         }
@@ -460,7 +473,11 @@ impl RemoteSessionView {
                     Ok(rules) => {
                         view.port_forward_rules = rules;
                         view.port_forward_error = None;
-                        view.show_banner_with_tone(BannerTone::Info, "已移除端口映射规则", cx);
+                        view.show_banner_with_tone(
+                            BannerTone::Info,
+                            crate::i18n::t("session.port_forward.rule_removed"),
+                            cx,
+                        );
                     }
                     Err(err) => {
                         view.port_forward_error = Some(err.clone());
@@ -480,9 +497,9 @@ impl RemoteSessionView {
                 self.always_on_top = next;
                 self.show_banner_note(
                     if next {
-                        "已开启窗口置顶"
+                        crate::i18n::t("session.actions.always_on_top_enabled")
                     } else {
-                        "已取消窗口置顶"
+                        crate::i18n::t("session.actions.always_on_top_disabled")
                     },
                     cx,
                 );
@@ -512,9 +529,9 @@ impl RemoteSessionView {
                 self.restore_canvas_capture_state(window, cx);
                 self.show_banner_note(
                     if next {
-                        "已切换至小窗模式"
+                        crate::i18n::t("session.actions.mini_window_enabled")
                     } else {
-                        "已退出小窗模式"
+                        crate::i18n::t("session.actions.mini_window_disabled")
                     },
                     cx,
                 );
@@ -530,7 +547,13 @@ impl RemoteSessionView {
             Ok(()) => {
                 self.window_opacity = clamped;
                 let pct = (clamped * 100.0).round() as u8;
-                self.show_banner_note(format!("小窗不透明度：{pct}%"), cx);
+                self.show_banner_note(
+                    crate::i18n::tf(
+                        "session.actions.window_opacity_changed",
+                        &[("pct", &pct.to_string())],
+                    ),
+                    cx,
+                );
             }
             Err(err) => self.show_error_banner(err, cx),
         }

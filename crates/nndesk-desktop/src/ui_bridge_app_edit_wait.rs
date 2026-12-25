@@ -43,13 +43,15 @@ where
                 .is_ok()
             {
                 task.abort();
-                Err("等待后台异步操作响应超时".into())
+                Err(nndesk_ui::i18n::t("desktop.bridge.async_timeout").to_owned())
             } else {
-                receiver
-                    .recv()
-                    .unwrap_or_else(|_| Err("后台异步运行时已关闭".into()))
+                receiver.recv().unwrap_or_else(|_| {
+                    Err(nndesk_ui::i18n::t("desktop.bridge.runtime_closed").to_owned())
+                })
             }
         }
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err("后台异步运行时已关闭".into()),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(nndesk_ui::i18n::t("desktop.bridge.runtime_closed").to_owned())
+        }
     }
 }

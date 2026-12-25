@@ -32,7 +32,10 @@ impl TerminalView {
         if self.tabs.len() >= MAX_PERSISTENT_TERMINAL_SESSIONS {
             self.show_banner(
                 BannerTone::Error,
-                format!("最多同时开启 {MAX_PERSISTENT_TERMINAL_SESSIONS} 个持久化终端会话"),
+                crate::i18n::tf(
+                    "tools.terminal.notice.max_sessions",
+                    &[("max", &MAX_PERSISTENT_TERMINAL_SESSIONS.to_string())],
+                ),
                 cx,
             );
             return;
@@ -94,7 +97,11 @@ impl TerminalView {
                 if let Some(window) = window {
                     window.focus(&self.focus_handle, cx);
                 }
-                self.show_banner(BannerTone::Success, "已恢复附着后台持久化终端会话", cx);
+                self.show_banner(
+                    BannerTone::Success,
+                    crate::i18n::t("tools.terminal.notice.attached"),
+                    cx,
+                );
             }
             Err(err) => self.show_banner(BannerTone::Error, err, cx),
         }
@@ -263,7 +270,11 @@ impl TerminalView {
         match self.bridge.copy_to_clipboard(&text) {
             Ok(()) => {
                 self.selection = None;
-                self.show_banner(BannerTone::Success, "已复制选中终端内容", cx);
+                self.show_banner(
+                    BannerTone::Success,
+                    crate::i18n::t("tools.terminal.notice.copied"),
+                    cx,
+                );
             }
             Err(err) => self.show_banner(BannerTone::Error, err, cx),
         }

@@ -89,6 +89,18 @@ use crate::{
 pub(crate) const VIEWER_CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
 pub(super) const PIN_WATCHDOG_INTERVAL: Duration = Duration::from_secs(10);
 
+/// 读取操作系统当前区域设置标签（优先 `sys-locale`，缺失或为空白时回退 POSIX `LC_ALL` / `LANG`）。
+///
+/// 仅返回裁剪后的原始标签，不在此耦合 UI 文案表，由 `nndesk_ui::i18n` 统一解析并回退语言包。
+pub fn detect_system_locale_tag() -> Option<String> {
+    sys_locale::get_locale()
+        .into_iter()
+        .chain(std::env::var("LC_ALL").ok())
+        .chain(std::env::var("LANG").ok())
+        .map(|raw| raw.trim().to_owned())
+        .find(|tag| !tag.is_empty())
+}
+
 /// 加密 Vault 中持久化无人值守挑战响应密钥的命名键。
 pub const UNATTENDED_CHALLENGE_SECRET_VAULT_KEY: &str = "nndesk/unattended/challenge-secret/v1";
 /// 系统服务委派模式下桌面端作为独立主控端使用的持久化 Ed25519 种子键名（避免与系统服务复用同一 `EndpointId`）。
@@ -275,8 +287,17 @@ impl DesktopRuntime {
                 }
             } else if actual_mode.is_enabled() && !settings.launch_on_startup {
                 settings.launch_on_startup = true;
-                settings.launch_minimized_on_startup =
-                    actual_mode == AutoStartMode::MinimizedToTray;
+                // 存量用户升级后默认保持静默驻留托盘（不因旧注册表为 Interactive 而降级为 false），
+                // 并把 OS 自启命令行同步对账为当前期望模式。
+                let desired = AutoStartMode::from_flags(
+                    settings.launch_on_startup,
+                    settings.launch_minimized_on_startup,
+                );
+                if prefs.auto_start_needs_reconcile(desired).unwrap_or(false)
+                    && let Err(err) = prefs.apply_auto_start_mode(desired)
+                {
+                    warn!("启动对账更新开机自启命令行失败：{err}");
+                }
             }
         }
         let ui_prefs = prefs.ui_preferences();

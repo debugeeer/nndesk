@@ -32,6 +32,7 @@ use crate::{
             setting_status_indicator,
         },
     },
+    i18n::{t, tf},
     theme::{
         ThemeTokens,
         ui_surface::{panel_card, section_header},
@@ -60,13 +61,13 @@ pub fn describe_security_auth_section(
     if !allow_incoming {
         return SecurityAuthSectionPresentation {
             mode_controls_disabled: true,
-            subtitle: "开启「允许外部设备接入」后生效",
+            subtitle: t("settings.security.auth_disabled_subtitle"),
             subtitle_is_warning: false,
             show_password_section: false,
             password_status_label: if unattended_configured {
-                "已设置无人值守密码"
+                t("settings.security.pwd_status_configured")
             } else {
-                "尚未设置密码"
+                t("settings.security.pwd_status_unset")
             },
             password_status_is_warning: false,
             show_clear_button: false,
@@ -80,15 +81,15 @@ pub fn describe_security_auth_section(
     let missing_required_pwd =
         auth_mode == AssistAuthMode::UnattendedOnly && !unattended_configured;
     let password_status_label = if unattended_configured {
-        "已设置无人值守密码"
+        t("settings.security.pwd_status_configured")
     } else if missing_required_pwd {
-        "尚未设置密码，外部设备当前无法验证连接"
+        t("settings.security.pwd_status_missing_required")
     } else {
-        "尚未设置密码"
+        t("settings.security.pwd_status_unset")
     };
     SecurityAuthSectionPresentation {
         mode_controls_disabled: false,
-        subtitle: "选择仅临时验证码、仅无人值守密码或两者均可验证接入",
+        subtitle: t("settings.security.auth_enabled_subtitle"),
         subtitle_is_warning: false,
         show_password_section,
         password_status_label,
@@ -99,28 +100,28 @@ pub fn describe_security_auth_section(
 }
 
 /// 解析无人值守密码操作按钮展示文案：提交中按清空/写入意图切换明确进度反馈，平时区分新建与更新。
-pub const fn unattended_password_button_label(
+pub fn unattended_password_button_label(
     busy: bool,
     clearing: bool,
     configured: bool,
 ) -> &'static str {
     if busy && clearing {
-        "清除中…"
+        t("settings.security.pwd_btn_clearing")
     } else if busy {
-        "保存中…"
+        t("settings.security.pwd_btn_saving")
     } else if configured {
-        "更新密码"
+        t("settings.security.pwd_btn_update")
     } else {
-        "保存密码"
+        t("settings.security.pwd_btn_save")
     }
 }
 
 /// 根据本机是否已配置无人值守密码返回输入框占位提示文案。
-pub const fn unattended_password_placeholder(configured: bool) -> &'static str {
+pub fn unattended_password_placeholder(configured: bool) -> &'static str {
     if configured {
-        "输入新密码以更新（至少 6 位）"
+        t("settings.security.pwd_placeholder_update")
     } else {
-        "请输入至少 6 位无人值守密码"
+        t("settings.security.pwd_placeholder_new")
     }
 }
 
@@ -153,19 +154,27 @@ fn render_auth_mode_row(
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
-    const AUTH_MODE_OPTIONS: [(&str, &str, AssistAuthMode); 3] = [
-        ("settings-auth-pin", "仅临时验证码", AssistAuthMode::PinOnly),
+    let auth_mode_options = [
+        (
+            "settings-auth-pin",
+            t("settings.security.auth_pin_only"),
+            AssistAuthMode::PinOnly,
+        ),
         (
             "settings-auth-unattended",
-            "仅无人值守密码",
+            t("settings.security.auth_unattended_only"),
             AssistAuthMode::UnattendedOnly,
         ),
-        ("settings-auth-both", "两者均可", AssistAuthMode::Both),
+        (
+            "settings-auth-both",
+            t("settings.security.auth_both"),
+            AssistAuthMode::Both,
+        ),
     ];
     let disabled =
         presentation.mode_controls_disabled || view.unattended_password_pending.is_some();
     let mut group = div().flex().flex_wrap().items_center().gap(px(6.0));
-    for (id, label, target_mode) in AUTH_MODE_OPTIONS {
+    for (id, label, target_mode) in auth_mode_options {
         group = group.child(choice_button_with_disabled(
             id,
             label,
@@ -181,7 +190,7 @@ fn render_auth_mode_row(
     let show_divider = !presentation.show_password_section;
     if !presentation.subtitle_is_warning {
         return setting_row(
-            "外部验证方式",
+            t("settings.security.auth_mode_title"),
             presentation.subtitle,
             show_divider,
             theme,
@@ -204,7 +213,13 @@ fn render_auth_mode_row(
         )
         .child(presentation.subtitle)
         .into_any_element();
-    setting_row_with_desc("外部验证方式", warning_desc, show_divider, theme, controls)
+    setting_row_with_desc(
+        t("settings.security.auth_mode_title"),
+        warning_desc,
+        show_divider,
+        theme,
+        controls,
+    )
 }
 
 /// 渲染「清除…」按钮，在清除忙碌期切换自身文案为「清除中…」并禁用交互。
@@ -221,9 +236,9 @@ fn render_clear_password_button(
         .small()
         .disabled(busy)
         .label(if clearing_busy {
-            "清除中…"
+            t("settings.security.pwd_btn_clearing")
         } else {
-            "清除…"
+            t("settings.security.pwd_btn_clear")
         })
         .on_click(cx.listener(move |view, _, window, cx| {
             view.open_confirm_modal(
@@ -266,6 +281,7 @@ fn render_unattended_password_section(
     };
     let header_row = div()
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap(px(8.0))
@@ -284,10 +300,11 @@ fn render_unattended_password_section(
         });
     let input_row = div()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap(px(8.0))
         .child(
-            div().flex_1().min_w_0().child(
+            div().flex_1().min_w(px(180.0)).child(
                 Input::new(&view.unattended_password_input)
                     .small()
                     .disabled(busy),
@@ -329,7 +346,7 @@ fn render_unattended_password_section(
                         div()
                             .text_size(theme.text_xs)
                             .text_color(theme.muted)
-                            .child("密码至少需要 6 位字符"),
+                            .child(t("settings.security.pwd_too_short_hint")),
                     )
                 }),
         )
@@ -348,6 +365,7 @@ fn render_inactive_password_manage_row(
         .border_b_1()
         .border_color(theme.border)
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap(px(8.0))
@@ -355,7 +373,7 @@ fn render_inactive_password_manage_row(
             div()
                 .text_size(theme.text_xs)
                 .text_color(theme.muted)
-                .child("无人值守密码 · 已设置（当前未启用）"),
+                .child(t("settings.security.pwd_inactive_label")),
         )
         .child(render_clear_password_button(
             "settings-clear-inactive-unattended-pwd",
@@ -384,12 +402,12 @@ pub(super) fn render_security_tab(
     panel_card(theme)
         .child(section_header(
             theme,
-            "访问权限与安全校验",
-            Some(SharedString::from("敏感密码仅通过系统加密 Vault 保存")),
+            t("settings.security.section_title"),
+            Some(SharedString::from(t("settings.security.section_desc"))),
         ))
         .child(setting_row(
-            "允许同账号控制本设备",
-            "同一账号下的受信任设备可直接连接本机，无需验证码或无人值守密码",
+            t("settings.security.allow_same_account_title"),
+            t("settings.security.allow_same_account_desc"),
             true,
             theme,
             Switch::new("settings-allow-same-account")
@@ -402,8 +420,8 @@ pub(super) fn render_security_tab(
                 .into_any_element(),
         ))
         .child(setting_row(
-            "允许外部设备接入",
-            "关闭后，仅允许已授权的信任设备连接本机（拒绝外部临时验证码与无人值守密码）",
+            t("settings.security.allow_incoming_title"),
+            t("settings.security.allow_incoming_desc"),
             true,
             theme,
             Switch::new("settings-allow-incoming-assist")
@@ -418,7 +436,11 @@ pub(super) fn render_security_tab(
                         view.settings_draft.access_policy.allow_incoming =
                             view.bridge.settings().access_policy.allow_incoming;
                         if let Some(err) = view.last_settings_error().map(str::to_owned) {
-                            view.show_notice(NoticeKind::Error, format!("切换失败：{err}"), cx);
+                            view.show_notice(
+                                NoticeKind::Error,
+                                tf("settings.security.switch_failed", &[("err", err.as_str())]),
+                                cx,
+                            );
                         }
                     }
                 }))
@@ -446,8 +468,8 @@ pub(super) fn render_security_tab(
             ))
         })
         .child(setting_row(
-            "被远程协助时允许文件互传",
-            "开启后远控协助方可通过低优先级安全通道与本机互传文件",
+            t("settings.security.allow_assist_files_title"),
+            t("settings.security.allow_assist_files_desc"),
             false,
             theme,
             Switch::new("settings-allow-assist-files")

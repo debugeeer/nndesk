@@ -29,7 +29,7 @@ use crate::{
 /// - 建链握手中四阶段返回 `Some("用户按 Esc 取消连接")`；
 /// - `SessionPhase::Failed` 或携带异常原因的 `SessionPhase::Closed` 返回 `Some("用户按 Esc 关闭失败会话")`；
 /// - 正常推流、自动重连或无错空闲态返回 `None`，绝不误断正常远控会话。
-pub const fn resolve_escape_disconnect_reason(
+pub fn resolve_escape_disconnect_reason(
     phase: SessionPhase,
     has_last_error: bool,
 ) -> Option<&'static str> {
@@ -37,9 +37,13 @@ pub const fn resolve_escape_disconnect_reason(
         SessionPhase::ResolvingPeer
         | SessionPhase::ConnectingTransport
         | SessionPhase::Authenticating
-        | SessionPhase::NegotiatingStream => Some("用户按 Esc 取消连接"),
-        SessionPhase::Failed => Some("用户按 Esc 关闭失败会话"),
-        SessionPhase::Closed if has_last_error => Some("用户按 Esc 关闭失败会话"),
+        | SessionPhase::NegotiatingStream => {
+            Some(crate::i18n::t("session.lifecycle.esc_cancel_connect"))
+        }
+        SessionPhase::Failed => Some(crate::i18n::t("session.lifecycle.esc_close_failed")),
+        SessionPhase::Closed if has_last_error => {
+            Some(crate::i18n::t("session.lifecycle.esc_close_failed"))
+        }
         _ => None,
     }
 }
@@ -203,6 +207,17 @@ impl Render for RemoteSessionView {
         self.sync_local_cursor_visibility();
         self.sync_os_input_hooks(window);
 
+        let locale = crate::i18n::current_locale();
+        if self.last_locale != locale {
+            self.last_locale = locale;
+            self.pf_name_input.update(cx, |state, cx| {
+                state.set_placeholder(
+                    crate::i18n::t("session.port_forward.name_placeholder"),
+                    window,
+                    cx,
+                );
+            });
+        }
         let theme = ThemeTokens::current(window, cx);
         let fullscreen = self.fullscreen_hud.is_active();
         let elapsed_text = self.formatted_elapsed();

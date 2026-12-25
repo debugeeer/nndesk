@@ -32,38 +32,49 @@ pub fn render_power_confirm_overlay(
     let device_name = view.device_name.clone();
     let (title, body, confirm_label, sent_msg) = match action {
         RemotePowerAction::Restart => (
-            "确认重启远端设备",
-            format!(
-                "即将向「{device_name}」下发系统重启指令，远端未保存的工作可能会丢失并暂时断开本次远控。"
+            crate::i18n::t("session.overlays.power_restart_title"),
+            crate::i18n::tf(
+                "session.overlays.power_restart_body",
+                &[("device", &device_name)],
             ),
-            "确认重启",
-            "已向远端发送重启指令，等待被控端确认…",
+            crate::i18n::t("session.overlays.power_restart_confirm"),
+            crate::i18n::t("session.overlays.power_restart_sent"),
         ),
         RemotePowerAction::Shutdown => (
-            "确认关闭远端设备",
-            format!(
-                "即将向「{device_name}」下发关机指令，关机后需物理开机或通过局域网唤醒 (WoL) 重新连接。"
+            crate::i18n::t("session.overlays.power_shutdown_title"),
+            crate::i18n::tf(
+                "session.overlays.power_shutdown_body",
+                &[("device", &device_name)],
             ),
-            "确认关机",
-            "已向远端发送关机指令，等待被控端确认…",
+            crate::i18n::t("session.overlays.power_shutdown_confirm"),
+            crate::i18n::t("session.overlays.power_shutdown_sent"),
         ),
         RemotePowerAction::LockScreen => (
-            "确认锁定远端屏幕",
-            format!("即将锁定「{device_name}」的操作系统桌面。"),
-            "确认锁屏",
-            "已向远端发送锁屏指令，等待被控端确认…",
+            crate::i18n::t("session.overlays.power_lock_title"),
+            crate::i18n::tf(
+                "session.overlays.power_lock_body",
+                &[("device", &device_name)],
+            ),
+            crate::i18n::t("session.overlays.power_lock_confirm"),
+            crate::i18n::t("session.overlays.power_lock_sent"),
         ),
         RemotePowerAction::SignOut => (
-            "确认注销远端会话",
-            format!("即将注销「{device_name}」当前操作系统登录会话，未保存的应用数据可能丢失。"),
-            "确认注销",
-            "已向远端发送注销指令，等待被控端确认…",
+            crate::i18n::t("session.overlays.power_signout_title"),
+            crate::i18n::tf(
+                "session.overlays.power_signout_body",
+                &[("device", &device_name)],
+            ),
+            crate::i18n::t("session.overlays.power_signout_confirm"),
+            crate::i18n::t("session.overlays.power_signout_sent"),
         ),
         RemotePowerAction::SendCtrlAltDel => (
-            "确认发送 Ctrl+Alt+Del",
-            format!("即将向「{device_name}」发送安全组合键 Ctrl+Alt+Del。"),
-            "确认发送",
-            "已发送 Ctrl+Alt+Del 安全组合键，等待被控端确认…",
+            crate::i18n::t("session.overlays.power_cad_title"),
+            crate::i18n::tf(
+                "session.overlays.power_cad_body",
+                &[("device", &device_name)],
+            ),
+            crate::i18n::t("session.overlays.power_cad_confirm"),
+            crate::i18n::t("session.overlays.power_cad_sent"),
         ),
     };
 
@@ -124,7 +135,7 @@ pub fn render_power_confirm_overlay(
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::X)
-                                .tooltip("关闭 (Esc)")
+                                .tooltip(crate::i18n::t("session.overlays.power_close_tip"))
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.pending_power_confirm = None;
                                     view.restore_canvas_capture_state(window, cx);
@@ -148,7 +159,7 @@ pub fn render_power_confirm_overlay(
                         .child(
                             Button::new("session-power-cancel")
                                 .small()
-                                .label("取消")
+                                .label(crate::i18n::t("session.overlays.cancel"))
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.pending_power_confirm = None;
                                     view.restore_canvas_capture_state(window, cx);

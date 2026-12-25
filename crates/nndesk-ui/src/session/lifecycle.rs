@@ -180,7 +180,10 @@ impl RemoteSessionView {
                 )
             };
             if attached {
-                self.show_banner_note("虚拟屏已创建", cx);
+                self.show_banner_note(
+                    crate::i18n::t("session.lifecycle.virtual_display_created"),
+                    cx,
+                );
                 return;
             }
             if let Some(preset) = self.pending_virtual_display_preset.take() {
@@ -486,7 +489,10 @@ impl RemoteSessionView {
             self.refresh_baseline_on_next_snapshot = false;
         }
         if attached {
-            self.show_banner_note("虚拟屏已创建", cx);
+            self.show_banner_note(
+                crate::i18n::t("session.lifecycle.virtual_display_created"),
+                cx,
+            );
         }
         let has_blocking_overlay = self.has_blocking_overlay();
         sync_input_bridge_from_snapshot_with_overlay(

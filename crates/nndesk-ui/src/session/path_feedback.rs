@@ -98,22 +98,37 @@ impl PathFeedbackState {
         let previous_rtt = self.last_settled_rtt_ms;
         let banner = match (previous_path, next.path_kind) {
             (Some(Relay), DirectLan | DirectWan) => {
-                let prefix = if self.pending.take().is_some() {
-                    "已切换至 P2P 直连"
-                } else {
-                    "已自动切换至 P2P 直连"
-                };
+                let is_manual = self.pending.take().is_some();
                 self.saw_probing = false;
                 Some(match (previous_rtt, next.rtt_ms) {
-                    (0, _) | (_, 0) => prefix.into(),
-                    (before, after) => format!("{prefix}（延迟 {before}ms → {after}ms）"),
+                    (0, _) | (_, 0) => if is_manual {
+                        crate::i18n::t("session.path.switched_p2p_manual")
+                    } else {
+                        crate::i18n::t("session.path.switched_p2p_auto")
+                    }
+                    .into(),
+                    (before, after) => {
+                        let prefix = if is_manual {
+                            crate::i18n::t("session.path.switched_p2p_manual")
+                        } else {
+                            crate::i18n::t("session.path.switched_p2p_auto")
+                        };
+                        crate::i18n::tf(
+                            "session.path.switched_p2p_with_rtt",
+                            &[
+                                ("prefix", prefix),
+                                ("before", &before.to_string()),
+                                ("after", &after.to_string()),
+                            ],
+                        )
+                    }
                 })
             }
             (Some(DirectLan | DirectWan), Relay) if !forced => {
                 // 已经稳定回落中继后清除残留手动探测上下文，防止后续再补弹超时提示。
                 self.pending = None;
                 self.saw_probing = false;
-                Some("直连链路波动，已无缝切回加密中转".into())
+                Some(crate::i18n::t("session.path.fallback_relay").into())
             }
             (_, Relay) if self.pending.is_some() => {
                 let mut banner = None;
@@ -125,7 +140,7 @@ impl PathFeedbackState {
                     {
                         self.pending = None;
                         self.saw_probing = false;
-                        banner = Some("本次直连穿透未成功，当前继续使用加密中转".into());
+                        banner = Some(crate::i18n::t("session.path.manual_p2p_failed").into());
                     }
                 }
                 banner

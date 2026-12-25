@@ -107,7 +107,7 @@ impl InputElevationRequestTracker {
             self.pending_since = None;
             Some(AckOutcome::simple(
                 BannerTone::Info,
-                "等待被控端确认高权限服务超时，可再次点击重试或在被控端「设置 → 常规」手动开启",
+                crate::i18n::t("session.uipi.request_timeout"),
             ))
         } else {
             None
@@ -148,14 +148,14 @@ pub fn evaluate_input_elevation_outcome(
     if ack.action == SystemControlKind::HostServiceTakeover && ack.accepted {
         return AckOutcome::simple(
             BannerTone::Info,
-            custom_detail.unwrap_or("被控端高权限系统服务已就绪，正在自动切换至服务托管并重连…"),
+            custom_detail.unwrap_or_else(|| crate::i18n::t("session.uipi.service_takeover_ready")),
         );
     }
 
     if ack.accepted {
         AckOutcome::simple(
             BannerTone::Success,
-            custom_detail.unwrap_or("被控端已启用系统服务高权限控制"),
+            custom_detail.unwrap_or_else(|| crate::i18n::t("session.uipi.service_enabled")),
         )
     } else {
         let msg = match custom_detail {
@@ -167,9 +167,10 @@ pub fn evaluate_input_elevation_outcome(
             {
                 detail.to_owned()
             }
-            Some(detail) => format!("未能启用高权限控制：{detail}"),
-            None => "未能自动启用高权限控制，请在被控端「设置 → 常规」手动开启「后台系统服务」"
-                .to_owned(),
+            Some(detail) => {
+                crate::i18n::tf("session.uipi.enable_failed_detail", &[("detail", detail)])
+            }
+            None => crate::i18n::t("session.uipi.enable_failed_default").to_owned(),
         };
         AckOutcome::simple(BannerTone::Error, msg)
     }
@@ -229,7 +230,7 @@ impl RemoteSessionView {
         if self.snapshot.access_mode != AccessMode::FullControl {
             self.show_banner_with_tone(
                 BannerTone::Info,
-                "当前处于观看模式，请先切换为控制模式后再请求启用高权限控制",
+                crate::i18n::t("session.uipi.view_only_blocked"),
                 cx,
             );
             return;
@@ -256,7 +257,7 @@ impl RemoteSessionView {
                 .detach();
                 self.show_banner_with_tone(
                     BannerTone::Info,
-                    "已请求启用被控端系统服务，请在远端确认系统提权提示…",
+                    crate::i18n::t("session.uipi.request_sent"),
                     cx,
                 );
             }

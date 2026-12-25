@@ -59,7 +59,11 @@ impl RemoteSessionView {
     fn switch_display_step(&mut self, forward: bool, cx: &mut Context<Self>) {
         let len = self.snapshot.displays.len();
         if len <= 1 {
-            self.show_banner_with_tone(BannerTone::Info, "远端当前仅探测到单个显示器", cx);
+            self.show_banner_with_tone(
+                BannerTone::Info,
+                crate::i18n::t("session.actions.single_display_only"),
+                cx,
+            );
             return;
         }
         let current = self.snapshot.active_display_id.unwrap_or(0);
@@ -91,7 +95,7 @@ impl RemoteSessionView {
     /// 将指定显示器页签拆分为共享同一底层连接的独立副屏窗口。
     pub(crate) fn detach_display_to_window(&mut self, display_id: u16, cx: &mut Context<Self>) {
         match self.bridge.detach_display_window(display_id) {
-            Ok(()) => self.show_banner_note("已将该屏幕拆分为独立副屏窗口", cx),
+            Ok(()) => self.show_banner_note(crate::i18n::t("session.actions.display_detached"), cx),
             Err(err) => self.show_error_banner(err, cx),
         }
     }
@@ -99,7 +103,7 @@ impl RemoteSessionView {
     /// 将指定独立副屏窗口关闭并合并回主远控窗口页签。
     pub(crate) fn merge_display_to_main_window(&mut self, display_id: u16, cx: &mut Context<Self>) {
         match self.bridge.merge_display_window(display_id) {
-            Ok(()) => self.show_banner_note("已将副屏合并回主远控窗口", cx),
+            Ok(()) => self.show_banner_note(crate::i18n::t("session.actions.display_merged"), cx),
             Err(err) => self.show_error_banner(err, cx),
         }
     }
@@ -124,7 +128,7 @@ impl RemoteSessionView {
         }
         if !self.require_display_feature(
             SessionFeature::VirtualDisplay,
-            "远端不支持扩展虚拟显示器",
+            crate::i18n::t("session.actions.extend_virtual_unsupported"),
             cx,
         ) {
             return;
@@ -136,7 +140,10 @@ impl RemoteSessionView {
         let total_count = displays.len();
         if total_count >= MAX_TOTAL_DISPLAYS {
             self.show_error_banner(
-                format!("远端屏幕总数已达上限（最多 {MAX_TOTAL_DISPLAYS} 块屏幕）"),
+                crate::i18n::tf(
+                    "session.actions.display_total_limit",
+                    &[("max", &MAX_TOTAL_DISPLAYS.to_string())],
+                ),
                 cx,
             );
             return;
@@ -146,7 +153,10 @@ impl RemoteSessionView {
             find_next_available_virtual_slot(displays, &tracked_slots, MAX_EXTEND_VIRTUAL_DISPLAYS)
         else {
             self.show_error_banner(
-                format!("扩展虚拟屏已达上限（最多 {MAX_EXTEND_VIRTUAL_DISPLAYS} 块），可先点击页签 × 销毁空闲虚拟屏"),
+                crate::i18n::tf(
+                    "session.actions.virtual_display_limit",
+                    &[("max", &MAX_EXTEND_VIRTUAL_DISPLAYS.to_string())],
+                ),
                 cx,
             );
             return;
@@ -165,12 +175,14 @@ impl RemoteSessionView {
                 self.schedule_pending_ack_timeout_check(cx);
                 self.show_banner_with_tone(
                     BannerTone::Info,
-                    format!(
-                        "正在新建虚拟屏 {}（{}×{} @ {}Hz），等待被控端确认…",
-                        slot + 1,
-                        spec.width,
-                        spec.height,
-                        spec.refresh_hz
+                    crate::i18n::tf(
+                        "session.actions.creating_virtual_display",
+                        &[
+                            ("slot", &(slot + 1).to_string()),
+                            ("width", &spec.width.to_string()),
+                            ("height", &spec.height.to_string()),
+                            ("hz", &spec.refresh_hz.to_string()),
+                        ],
                     ),
                     cx,
                 );
@@ -199,7 +211,7 @@ impl RemoteSessionView {
                 self.schedule_pending_ack_timeout_check(cx);
                 self.show_banner_with_tone(
                     BannerTone::Info,
-                    "正在销毁选中的虚拟显示器，等待被控端确认…",
+                    crate::i18n::t("session.actions.destroying_virtual_display"),
                     cx,
                 );
             }
@@ -228,7 +240,7 @@ impl RemoteSessionView {
     pub(crate) fn enable_adaptive_window_resolution(&mut self, cx: &mut Context<Self>) {
         if !self.require_display_feature(
             SessionFeature::DisplayModeSwitch,
-            "远端暂不支持动态切换分辨率",
+            crate::i18n::t("session.actions.display_mode_unsupported"),
             cx,
         ) {
             return;
@@ -260,7 +272,10 @@ impl RemoteSessionView {
             self.last_adaptive_target = None;
             self.display_resolution_modes
                 .insert(active_id, DisplayResolutionMode::AdaptiveWindow);
-            self.show_banner_note("已开启自适应当前窗口分辨率", cx);
+            self.show_banner_note(
+                crate::i18n::t("session.actions.adaptive_resolution_enabled"),
+                cx,
+            );
         }
     }
 
@@ -309,7 +324,7 @@ impl RemoteSessionView {
     pub(crate) fn follow_local_display_resolution(&mut self, cx: &mut Context<Self>) {
         if !self.require_display_feature(
             SessionFeature::DisplayModeSwitch,
-            "远端暂不支持动态切换分辨率",
+            crate::i18n::t("session.actions.display_mode_unsupported"),
             cx,
         ) {
             return;
@@ -323,7 +338,10 @@ impl RemoteSessionView {
 
     /// 跟随被控端也会恢复整份拓扑，取消被替代的虚拟屏预设，保留已确认的映射直到回执到达。
     pub(crate) fn follow_remote_native_resolution(&mut self, cx: &mut Context<Self>) {
-        self.send_display_restore("正在恢复被控端原始分辨率配置…", cx);
+        self.send_display_restore(
+            crate::i18n::t("session.actions.restoring_native_resolution"),
+            cx,
+        );
     }
 
     /// 两个还原入口都在发送前拦截重复请求，允许还原打断挂载，但不能让重复回执跨越下次创建。
@@ -385,7 +403,13 @@ impl RemoteSessionView {
                 self.schedule_pending_ack_timeout_check(cx);
                 self.show_banner_with_tone(
                     BannerTone::Info,
-                    format!("正在切换分辨率至 {width} × {height}…"),
+                    crate::i18n::tf(
+                        "session.actions.switching_resolution",
+                        &[
+                            ("width", &width.to_string()),
+                            ("height", &height.to_string()),
+                        ],
+                    ),
                     cx,
                 );
                 true
@@ -406,7 +430,7 @@ impl RemoteSessionView {
     ) {
         if !self.require_display_feature(
             SessionFeature::DisplayScaleSwitch,
-            "远端暂不支持调整缩放比例",
+            crate::i18n::t("session.actions.display_scale_unsupported"),
             cx,
         ) {
             return;
@@ -417,7 +441,10 @@ impl RemoteSessionView {
                 self.schedule_pending_ack_timeout_check(cx);
                 self.show_banner_with_tone(
                     BannerTone::Info,
-                    format!("正在调整远端缩放为 {scale_percent}%…"),
+                    crate::i18n::tf(
+                        "session.actions.adjusting_scale",
+                        &[("percent", &scale_percent.to_string())],
+                    ),
                     cx,
                 );
             }
@@ -438,8 +465,11 @@ impl RemoteSessionView {
         } else {
             self.close_control_center(cx);
         }
-        if !self.require_display_feature(SessionFeature::VirtualDisplay, "远端不支持独占虚拟屏", cx)
-            || self.virtual_display_busy(cx)
+        if !self.require_display_feature(
+            SessionFeature::VirtualDisplay,
+            crate::i18n::t("session.actions.exclusive_virtual_unsupported"),
+            cx,
+        ) || self.virtual_display_busy(cx)
         {
             return false;
         }
@@ -462,9 +492,13 @@ impl RemoteSessionView {
                 self.schedule_pending_ack_timeout_check(cx);
                 self.show_banner_with_tone(
                     BannerTone::Info,
-                    format!(
-                        "正在请求独占虚拟屏 {}×{} @ {}Hz，等待被控端确认…",
-                        spec.width, spec.height, spec.refresh_hz
+                    crate::i18n::tf(
+                        "session.actions.requesting_exclusive_virtual",
+                        &[
+                            ("width", &spec.width.to_string()),
+                            ("height", &spec.height.to_string()),
+                            ("hz", &spec.refresh_hz.to_string()),
+                        ],
                     ),
                     cx,
                 );
@@ -491,13 +525,16 @@ impl RemoteSessionView {
         let decision = self.feature_capability(SessionFeature::VirtualDisplay);
         if !can_restore_physical_displays(decision.enabled, has_virtual) {
             self.show_error_banner(
-                decision
-                    .disabled_reason
-                    .unwrap_or_else(|| "远端不支持虚拟显示器管理".to_owned()),
+                decision.disabled_reason.unwrap_or_else(|| {
+                    crate::i18n::t("session.actions.virtual_display_mgmt_unsupported").to_owned()
+                }),
                 cx,
             );
             return;
         }
-        self.send_display_restore("正在恢复物理显示器，等待被控端确认…", cx);
+        self.send_display_restore(
+            crate::i18n::t("session.actions.restoring_physical_displays"),
+            cx,
+        );
     }
 }

@@ -98,7 +98,7 @@ pub fn render_signal_indicator_trigger(
     let quality = evaluate_signal_quality(telemetry);
     let signal_color = signal_tone_color(quality.tone, theme);
     let tip = SharedString::from(if disabled {
-        "会话已结束，重连后可查看链路详情".to_owned()
+        crate::i18n::t("session.network.ended_tooltip").to_owned()
     } else {
         build_signal_trigger_tooltip(telemetry)
     });
@@ -209,7 +209,9 @@ pub fn render_network_stats_popover(
         theme.foreground
     };
     let codec_accel_color = if view.control_ack_snapshot().hardware_codec_enabled
-        && (model.codec_accel_label.contains("软编") || model.codec_accel_label.contains("软解"))
+        && (model.codec_accel_label == crate::i18n::t("session.network.codec_hw_sw")
+            || model.codec_accel_label == crate::i18n::t("session.network.codec_sw_hw")
+            || model.codec_accel_label == crate::i18n::t("session.network.codec_sw_sw"))
     {
         theme.warning
     } else {
@@ -219,7 +221,7 @@ pub fn render_network_stats_popover(
     let max_body_height = (f32::from(window.viewport_size().height) - 48.0).max(80.0);
     let copy_summary = model.format_copy_summary();
 
-    let panel = popup_surface(theme, px(284.0))
+    let panel = popup_surface(theme, px(312.0))
         .id("session-network-popover-scroll")
         .px(px(8.0))
         .py(px(10.0))
@@ -246,7 +248,7 @@ pub fn render_network_stats_popover(
                                 .text_size(theme.text_sm)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
-                                .child("网络延时："),
+                                .child(crate::i18n::t("session.network.label_rtt")),
                         )
                         .child(
                             div()
@@ -270,11 +272,17 @@ pub fn render_network_stats_popover(
                         .cursor_pointer()
                         .text_color(theme.subtle)
                         .hover(move |s| s.bg(theme.hover).text_color(theme.foreground))
-                        .tooltip(|window, cx| Tooltip::new("复制网络与画面详情").build(window, cx))
+                        .tooltip(|window, cx| {
+                            Tooltip::new(crate::i18n::t("session.network.copy_tooltip"))
+                                .build(window, cx)
+                        })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |view, _, _, cx| {
                             match view.bridge.copy_to_clipboard(&copy_summary) {
-                                Ok(()) => view.show_banner_note("已复制网络与画面详情", cx),
+                                Ok(()) => view.show_banner_note(
+                                    crate::i18n::t("session.network.copied_toast"),
+                                    cx,
+                                ),
                                 Err(err) => view.show_error_banner(err, cx),
                             }
                             cx.stop_propagation();
@@ -292,19 +300,29 @@ pub fn render_network_stats_popover(
                 .px(px(6.0))
                 .py(px(4.0))
                 .child(stat_row(
-                    "帧延时：",
+                    crate::i18n::t("session.network.label_frame_delay"),
                     model.frame_delay_label,
                     frm_color,
                     theme,
                 ))
-                .child(stat_row("帧率：", model.fps_label, theme.foreground, theme))
                 .child(stat_row(
-                    "带宽占用：",
+                    crate::i18n::t("session.network.label_fps"),
+                    model.fps_label,
+                    theme.foreground,
+                    theme,
+                ))
+                .child(stat_row(
+                    crate::i18n::t("session.network.label_bandwidth"),
                     model.bandwidth_label,
                     theme.foreground,
                     theme,
                 ))
-                .child(stat_row("丢包率：", model.loss_label, loss_color, theme)),
+                .child(stat_row(
+                    crate::i18n::t("session.network.label_loss"),
+                    model.loss_label,
+                    loss_color,
+                    theme,
+                )),
         )
         .child(popup_divider(theme))
         .child(
@@ -316,7 +334,7 @@ pub fn render_network_stats_popover(
                 .px(px(6.0))
                 .py(px(4.0))
                 .child(stat_row(
-                    "加密通道：",
+                    crate::i18n::t("session.network.label_channel"),
                     model.channel_label.to_owned(),
                     channel_color,
                     theme,
@@ -331,25 +349,25 @@ pub fn render_network_stats_popover(
                     theme,
                 ))
                 .child(stat_row(
-                    "控制端 IP：",
+                    crate::i18n::t("session.network.label_local_ip"),
                     model.local_ip_label,
                     theme.foreground,
                     theme,
                 ))
                 .child(stat_row(
-                    "客户端版本：",
+                    crate::i18n::t("session.network.label_client_version"),
                     model.client_version_label,
                     theme.foreground,
                     theme,
                 ))
                 .child(stat_row(
-                    "控制端系统：",
+                    crate::i18n::t("session.network.label_local_os"),
                     model.local_os_label,
                     theme.foreground,
                     theme,
                 ))
                 .child(stat_row(
-                    "被控端系统：",
+                    crate::i18n::t("session.network.label_remote_os"),
                     model.remote_os_label.to_owned(),
                     theme.foreground,
                     theme,
@@ -365,25 +383,25 @@ pub fn render_network_stats_popover(
                 .px(px(6.0))
                 .py(px(4.0))
                 .child(stat_row(
-                    "画面分辨率：",
+                    crate::i18n::t("session.network.label_resolution"),
                     model.resolution_label,
                     theme.foreground,
                     theme,
                 ))
                 .child(stat_row(
-                    "编解码器：",
+                    crate::i18n::t("session.network.label_codec_accel"),
                     model.codec_accel_label.to_owned(),
                     codec_accel_color,
                     theme,
                 ))
                 .child(stat_row(
-                    "编码模式：",
+                    crate::i18n::t("session.network.label_codec_mode"),
                     model.codec_mode_label,
                     theme.foreground,
                     theme,
                 ))
                 .child(stat_row(
-                    "采集方式：",
+                    crate::i18n::t("session.network.label_capture_method"),
                     model.capture_method_label,
                     theme.foreground,
                     theme,
@@ -393,8 +411,11 @@ pub fn render_network_stats_popover(
         .child(popup_switch_row(
             PopupSwitchRowSpec {
                 id: "net-pop-corner-hud",
-                label: SharedString::from("右下角性能浮窗"),
-                subtitle: Some(SharedString::from(format!("快捷键 {hud_shortcut}"))),
+                label: SharedString::from(crate::i18n::t("session.network.corner_hud_label")),
+                subtitle: Some(SharedString::from(crate::i18n::tf(
+                    "session.network.shortcut_subtitle",
+                    &[("shortcut", hud_shortcut)],
+                ))),
                 checked: view.hud_visible,
                 disabled: false,
                 border_bottom: false,
@@ -457,8 +478,9 @@ fn stat_row(
         .line_height(px(18.0))
         .child(
             div()
-                .w(px(86.0))
+                .w(px(108.0))
                 .flex_shrink_0()
+                .truncate()
                 .text_size(theme.text_xs)
                 .text_color(theme.muted)
                 .child(label),

@@ -74,8 +74,8 @@ pub fn registration_policy_presentation(mode: RegistrationMode) -> RegistrationP
             show_invite_code: false,
             invite_code_required: false,
             submit_blocked: false,
-            status_badge: Some("当前服务器开放注册"),
-            invite_placeholder: UNKNOWN_INVITE_PLACEHOLDER,
+            status_badge: Some(crate::i18n::t("console.account.reg_badge_open")),
+            invite_placeholder: crate::i18n::t("console.account.invite_optional_placeholder"),
             invite_caption: None,
             notice: None,
         },
@@ -83,27 +83,27 @@ pub fn registration_policy_presentation(mode: RegistrationMode) -> RegistrationP
             show_invite_code: true,
             invite_code_required: true,
             submit_blocked: false,
-            status_badge: Some("邀请注册"),
-            invite_placeholder: INVITE_REQUIRED_PLACEHOLDER,
-            invite_caption: Some("服务器要求邀请码，请联系管理员获取"),
+            status_badge: Some(crate::i18n::t("console.account.reg_badge_invite")),
+            invite_placeholder: crate::i18n::t("console.account.invite_required_placeholder"),
+            invite_caption: Some(crate::i18n::t("console.account.invite_caption_required")),
             notice: None,
         },
         RegistrationMode::Closed => RegistrationPolicyPresentation {
             show_invite_code: false,
             invite_code_required: false,
             submit_blocked: true,
-            status_badge: Some("已关闭注册"),
-            invite_placeholder: UNKNOWN_INVITE_PLACEHOLDER,
+            status_badge: Some(crate::i18n::t("console.account.reg_badge_closed")),
+            invite_placeholder: crate::i18n::t("console.account.invite_optional_placeholder"),
             invite_caption: None,
-            notice: Some("当前服务器已关闭新账号注册，已有账号可直接登录"),
+            notice: Some(crate::i18n::t("console.account.reg_closed_notice")),
         },
         RegistrationMode::Unknown => RegistrationPolicyPresentation {
             show_invite_code: true,
             invite_code_required: false,
             submit_blocked: false,
             status_badge: None,
-            invite_placeholder: UNKNOWN_INVITE_PLACEHOLDER,
-            invite_caption: Some("旧版服务器可留空；邀请注册时填写"),
+            invite_placeholder: crate::i18n::t("console.account.invite_optional_placeholder"),
+            invite_caption: Some(crate::i18n::t("console.account.invite_caption_unknown")),
             notice: None,
         },
     }
@@ -112,17 +112,21 @@ pub fn registration_policy_presentation(mode: RegistrationMode) -> RegistrationP
 /// 将结构化注册错误映射为可操作的中文提示，已知分类不依赖服务端自然语言；
 /// 未知分类仅保留可读自然语言，原始标识符与单 token 服务端文本统一收敛。
 pub fn registration_error_guidance(error: &RegistrationError) -> String {
-    let retry = error
-        .retry_after_secs
-        .map(|secs| format!("，请 {secs} 秒后重试"))
-        .unwrap_or_default();
     match error.kind {
-        RegistrationErrorKind::InviteCodeInvalid => {
-            format!("邀请码无效或已过期，请联系管理员后重试{retry}")
-        }
-        RegistrationErrorKind::RegistrationClosed => {
-            format!("当前服务器已关闭注册，请直接登录已有账号{retry}")
-        }
+        RegistrationErrorKind::InviteCodeInvalid => match error.retry_after_secs {
+            Some(secs) => crate::i18n::tf(
+                "console.account.err_invite_invalid_retry",
+                &[("secs", &secs.to_string())],
+            ),
+            None => crate::i18n::t("console.account.err_invite_invalid").to_owned(),
+        },
+        RegistrationErrorKind::RegistrationClosed => match error.retry_after_secs {
+            Some(secs) => crate::i18n::tf(
+                "console.account.err_reg_closed_retry",
+                &[("secs", &secs.to_string())],
+            ),
+            None => crate::i18n::t("console.account.err_reg_closed").to_owned(),
+        },
         RegistrationErrorKind::Other => sanitize_account_error_message(&error.message),
     }
 }
@@ -150,7 +154,7 @@ fn sanitize_account_error_message(message: &str) -> String {
         || has_raw_identifier
         || is_raw_single_token
     {
-        "操作未完成，请检查服务器与账号信息后重试".to_owned()
+        crate::i18n::t("console.account.err_generic").to_owned()
     } else {
         trimmed.to_owned()
     }
@@ -163,12 +167,12 @@ pub fn validate_registration_submission(
 ) -> Result<(), String> {
     let presentation = registration_policy_presentation(mode);
     if presentation.submit_blocked {
-        return Err("当前服务器已关闭新账号注册，已有账号可直接登录".to_owned());
+        return Err(crate::i18n::t("console.account.reg_closed_notice").to_owned());
     }
     if presentation.invite_code_required
         && invite_code.map(str::trim).unwrap_or_default().is_empty()
     {
-        return Err("当前服务器开启邀请注册，请先填写邀请码".to_owned());
+        return Err(crate::i18n::t("console.account.err_invite_required").to_owned());
     }
     Ok(())
 }

@@ -16,8 +16,8 @@ use crate::theme::ThemeTokens;
 /// 标题、页签共用模式文案，避免同一应用在两种入口下语义不一致。
 pub(super) fn mode_label(mode: QuickAppLaunchMode) -> &'static str {
     match mode {
-        QuickAppLaunchMode::DesktopQuick => "快速启动",
-        QuickAppLaunchMode::StandaloneApp => "单独打开",
+        QuickAppLaunchMode::DesktopQuick => crate::i18n::t("console.quick_apps.mode_quick"),
+        QuickAppLaunchMode::StandaloneApp => crate::i18n::t("console.quick_apps.mode_standalone"),
     }
 }
 
@@ -57,7 +57,11 @@ impl MainConsoleView {
     /// 独立窗口自行反馈进度；重复点击只聚焦，不提示用户已经再次启动程序。
     fn launch_app(&mut self, id: DeviceId, app: QuickLaunchApp, cx: &mut Context<Self>) {
         if !self.apps_online(id) {
-            self.show_notice(NoticeKind::Info, "设备离线，无法启动远端应用", cx);
+            self.show_notice(
+                NoticeKind::Info,
+                crate::i18n::t("console.quick_apps.offline_launch_error"),
+                cx,
+            );
             return;
         }
         if app.launch_mode == QuickAppLaunchMode::StandaloneApp {
@@ -70,7 +74,11 @@ impl MainConsoleView {
         match self.bridge.launch_quick_app(id, app) {
             Ok(()) => {
                 self.refresh_snapshots(cx);
-                self.show_notice(NoticeKind::Info, format!("正在远端启动「{name}」"), cx);
+                self.show_notice(
+                    NoticeKind::Info,
+                    crate::i18n::tf("console.quick_apps.launching_notice", &[("name", &name)]),
+                    cx,
+                );
             }
             Err(error) => self.show_notice(NoticeKind::Error, error, cx),
         }
@@ -223,12 +231,12 @@ pub fn render_quick_apps_section(
             .role(Role::Button)
             .tab_index(0)
             .focus_visible(move |style| style.border_color(theme.accent))
-            .aria_label("添加应用")
+            .aria_label(crate::i18n::t("console.quick_apps.add_app"))
             .text_color(theme.muted)
             .cursor_pointer()
             .hover(move |style| style.bg(theme.hover).border_color(theme.accent))
             .child(Icon::new(IconName::Plus).size(theme.metrics.icon_size))
-            .child("添加应用")
+            .child(crate::i18n::t("console.quick_apps.add_app"))
             .on_click(
                 cx.listener(move |view, _, window, cx| view.open_apps(id, false, window, cx)),
             ),
@@ -252,13 +260,15 @@ pub fn render_quick_apps_section(
                         .truncate()
                         .text_size(theme.text_xs)
                         .text_color(theme.muted)
-                        .when(!online, |label| label.child("设备离线，无法启动")),
+                        .when(!online, |label| {
+                            label.child(crate::i18n::t("console.quick_apps.offline_hint"))
+                        }),
                 )
                 .child(
                     Button::new("quick-apps-manage-btn")
                         .outline()
                         .xsmall()
-                        .label("管理应用…")
+                        .label(crate::i18n::t("console.quick_apps.manage_button"))
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.open_apps(id, true, window, cx)
                         })),

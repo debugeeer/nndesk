@@ -25,6 +25,7 @@ pub(crate) use keyboard_tab::render_keyboard_tab;
 
 use crate::{
     console::{MainConsoleView, NoticeKind, actions::relay_policy_matches_url},
+    i18n::{t, tf},
     link_diagnostics_panel::{LinkDiagSectionSpec, render_link_diagnostics_section},
     theme::{
         ThemeTokens,
@@ -63,34 +64,43 @@ pub(crate) fn render_network_tab(
     let server_card = panel_card(theme)
         .child(section_header(
             theme,
-            "自建服务器（nnDesk Server）",
-            Some(SharedString::from(
-                "可选配置；不填仍支持局域网与 P2P 票据直连",
-            )),
+            t("settings.network.server_section_title"),
+            Some(SharedString::from(t(
+                "settings.network.server_section_desc",
+            ))),
         ))
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(8.0))
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(200.0))
                         .child(Input::new(&view.server_url_input)),
                 )
                 .child(
                     Button::new("settings-save-server-url")
                         .small()
-                        .label("保存地址")
+                        .label(t("settings.network.save_server_url"))
                         .on_click(cx.listener(|view, _, _, cx| {
                             let url = view.server_url_input.read(cx).value().trim().to_owned();
                             if view.commit_ui_prefs_change(|p| p.server_url = url.clone(), cx) {
                                 view.account_snapshot.server_url = url;
-                                view.show_notice(NoticeKind::Success, "已保存自建服务器地址", cx);
+                                view.show_notice(
+                                    NoticeKind::Success,
+                                    t("settings.network.server_url_saved"),
+                                    cx,
+                                );
                             } else if let Some(err) = view.last_settings_error().map(str::to_owned)
                             {
-                                view.show_notice(NoticeKind::Error, format!("保存失败：{err}"), cx);
+                                view.show_notice(
+                                    NoticeKind::Error,
+                                    tf("settings.network.save_failed", &[("err", err.as_str())]),
+                                    cx,
+                                );
                             }
                         })),
                 )
@@ -100,9 +110,9 @@ pub(crate) fn render_network_tab(
                         .small()
                         .disabled(probe_busy)
                         .label(if probe_busy {
-                            "探测中…"
+                            t("settings.network.test_server_busy")
                         } else {
-                            "测试连通性"
+                            t("settings.network.test_server_button")
                         })
                         .on_click(cx.listener(|view, _, _, cx| {
                             if view.server_probe_busy {
@@ -127,17 +137,34 @@ pub(crate) fn render_network_tab(
                                         Ok(probe) => {
                                             view.probed_relay_url = probe.relay_url.clone();
                                             view.probed_relay_quic_port = probe.relay_quic_port;
-                                            let port_suffix = match probe.relay_quic_port {
-                                                Some(port) => format!(" · UDP {port}"),
-                                                None => String::new(),
-                                            };
-                                            view.server_probe_note = Some((
-                                                true,
-                                                format!(
-                                                    "连通正常 · 延迟 {} ms · {}{port_suffix}",
-                                                    probe.latency_ms, probe.relay_status
+                                            let latency = probe.latency_ms.to_string();
+                                            let text = match probe.relay_quic_port {
+                                                Some(port) => {
+                                                    let port_str = port.to_string();
+                                                    tf(
+                                                        "settings.network.probe_ok_with_udp",
+                                                        &[
+                                                            ("latency_ms", latency.as_str()),
+                                                            (
+                                                                "relay_status",
+                                                                probe.relay_status.as_str(),
+                                                            ),
+                                                            ("port", port_str.as_str()),
+                                                        ],
+                                                    )
+                                                }
+                                                None => tf(
+                                                    "settings.network.probe_ok",
+                                                    &[
+                                                        ("latency_ms", latency.as_str()),
+                                                        (
+                                                            "relay_status",
+                                                            probe.relay_status.as_str(),
+                                                        ),
+                                                    ],
                                                 ),
-                                            ));
+                                            };
+                                            view.server_probe_note = Some((true, text));
                                             if view.commit_ui_prefs_change(
                                                 |p| p.server_url = url.clone(),
                                                 cx,
@@ -171,9 +198,16 @@ pub(crate) fn render_network_tab(
             if candidate_relay_active {
                 let active_label = match candidate_quic_port {
                     Some(port) => {
-                        format!("已启用该自建中继：{relay_url}（UDP {port} P2P 打洞就绪）")
+                        let port_str = port.to_string();
+                        tf(
+                            "settings.network.probed_relay_active_with_udp",
+                            &[("url", relay_url.as_str()), ("port", port_str.as_str())],
+                        )
                     }
-                    None => format!("已启用该自建中继：{relay_url}"),
+                    None => tf(
+                        "settings.network.probed_relay_active",
+                        &[("url", relay_url.as_str())],
+                    ),
                 };
                 card.child(
                     div()
@@ -188,8 +222,17 @@ pub(crate) fn render_network_tab(
             } else {
                 let relay_for_click = relay_url.clone();
                 let desc = match candidate_quic_port {
-                    Some(port) => format!("检测到可用自建中继：{relay_url}（UDP {port}）"),
-                    None => format!("检测到可用自建中继：{relay_url}"),
+                    Some(port) => {
+                        let port_str = port.to_string();
+                        tf(
+                            "settings.network.probed_relay_detected_with_udp",
+                            &[("url", relay_url.as_str()), ("port", port_str.as_str())],
+                        )
+                    }
+                    None => tf(
+                        "settings.network.probed_relay_detected",
+                        &[("url", relay_url.as_str())],
+                    ),
                 };
                 card.child(
                     div()
@@ -200,13 +243,14 @@ pub(crate) fn render_network_tab(
                         .border_color(theme.accent)
                         .bg(theme.accent_soft)
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap(px(10.0))
                         .child(
                             div()
                                 .min_w_0()
-                                .truncate()
+                                .flex_1()
                                 .font_family(ThemeTokens::mono_font_family())
                                 .text_size(theme.text_xs)
                                 .text_color(theme.foreground)
@@ -218,9 +262,9 @@ pub(crate) fn render_network_tab(
                                 .xsmall()
                                 .disabled(relay_busy)
                                 .label(if relay_busy {
-                                    "切换中…"
+                                    t("settings.network.switch_probed_relay_busy")
                                 } else {
-                                    "切换至该自建中继"
+                                    t("settings.network.switch_probed_relay_button")
                                 })
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     view.apply_custom_relay_async(
@@ -236,15 +280,19 @@ pub(crate) fn render_network_tab(
 
     let is_disabled_selected = !is_custom_relay && matches!(relay_policy, RelayPolicy::Disabled);
     let relay_policy_desc = if is_disabled_selected {
-        "mDNS 默认仅在同一链路内自动发现设备。跨 VLAN 或跨网段连接时，请使用包含对端可达 IP 和 UDP 端口的 nnd1: 完整连接票据，并确保双方路由及防火墙允许 UDP 通信。无法直连时，可启用默认 N0 或自建中继。"
+        t("settings.network.relay_policy_desc_disabled")
     } else {
-        "优先 UDP 打洞直连，仅穿透失败时自动走端到端加密中继"
+        t("settings.network.relay_policy_desc_default")
     };
 
     let relay_card = panel_card(theme)
-        .child(section_header(theme, "P2P 传输与中继策略", None))
+        .child(section_header(
+            theme,
+            t("settings.network.relay_section_title"),
+            None,
+        ))
         .child(setting_row(
-            "Iroh 中继策略",
+            t("settings.network.relay_policy_title"),
             relay_policy_desc,
             true,
             theme,
@@ -255,7 +303,7 @@ pub(crate) fn render_network_tab(
                 .gap(px(6.0))
                 .child(choice_button(
                     "settings-relay-n0",
-                    "默认公共中继 N0",
+                    t("settings.network.relay_n0"),
                     !is_custom_relay && matches!(relay_policy, RelayPolicy::DefaultN0),
                     theme,
                     cx.listener(|view, _, window, cx| {
@@ -269,7 +317,7 @@ pub(crate) fn render_network_tab(
                 ))
                 .child(choice_button(
                     "settings-relay-custom",
-                    "自建私有中继",
+                    t("settings.network.relay_custom"),
                     is_custom_relay,
                     theme,
                     cx.listener(|view, _, window, cx| {
@@ -278,7 +326,7 @@ pub(crate) fn render_network_tab(
                         if urls.is_empty() {
                             view.settings_save_error = None;
                             view.settings_status_note =
-                                Some("请输入自建 iroh-relay 地址并点击“应用地址”保存".to_owned());
+                                Some(t("settings.network.custom_relay_prompt").to_owned());
                             cx.notify();
                         } else {
                             view.commit_settings_change(
@@ -291,7 +339,7 @@ pub(crate) fn render_network_tab(
                 ))
                 .child(choice_button(
                     "settings-relay-off",
-                    "仅直连（禁用中继）",
+                    t("settings.network.relay_disabled"),
                     is_disabled_selected,
                     theme,
                     cx.listener(|view, _, window, cx| {
@@ -342,18 +390,19 @@ pub(crate) fn render_network_tab(
                     .border_b_1()
                     .border_color(theme.border)
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(8.0))
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(200.0))
                             .child(Input::new(&view.custom_relay_input)),
                     )
                     .child(
                         Button::new("settings-apply-custom-relay")
                             .small()
-                            .label("应用地址")
+                            .label(t("settings.network.apply_custom_relay"))
                             .on_click(cx.listener(|view, _, window, cx| {
                                 let urls =
                                     parse_relay_urls(&view.custom_relay_input.read(cx).value());
@@ -389,14 +438,15 @@ pub(crate) fn render_network_tab(
                                             .text_size(theme.text_sm)
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.foreground)
-                                            .child("自建中继码率上限"),
+                                            .child(t("settings.network.relay_cap_title")),
                                     )
                                     .when(!is_preset, |title_row| {
+                                        let formatted_cap = format_relay_cap_mbps(current_cap);
                                         title_row.child(mono_meta_badge(
                                             theme,
-                                            format!(
-                                                "当前配置：{}",
-                                                format_relay_cap_mbps(current_cap)
+                                            tf(
+                                                "settings.network.relay_cap_current",
+                                                &[("value", formatted_cap.as_str())],
                                             ),
                                         ))
                                     }),
@@ -405,15 +455,15 @@ pub(crate) fn render_network_tab(
                                 div()
                                     .text_size(theme.text_xs)
                                     .text_color(theme.muted)
-                                    .child("仅使用自建私有中继时生效；默认公共中继 N0 始终保持 4 Mbps 保护上限。高分屏建议按服务器上行带宽选择。"),
+                                    .child(t("settings.network.relay_cap_desc")),
                             ),
                     )
                     .child(cap_buttons),
             )
         })
         .child(setting_row(
-            "局域网 mDNS 自动发现",
-            "同子网自动探测其他 nnDesk 设备；仅在开启「允许外部设备接入」时对外广播本机",
+            t("settings.network.mdns_title"),
+            t("settings.network.mdns_desc"),
             false,
             theme,
             Switch::new("settings-mdns-switch")

@@ -15,6 +15,7 @@ use crate::{
         MainConsoleView, NoticeKind, SettingsSyncOperation,
         settings_hw_codec::{self, HardwareCodecBusyKind},
     },
+    i18n::{t, tf},
 };
 
 impl MainConsoleView {
@@ -47,13 +48,14 @@ impl MainConsoleView {
                         view.hardware_codec_status = status.clone();
                         view.settings_save_error = None;
                         view.recover_settings_sync_error_if_converged();
-                        view.settings_status_note = Some("已自动保存偏好设置".to_owned());
+                        view.settings_status_note =
+                            Some(t("settings.status.prefs_auto_saved").to_owned());
                         if enabled {
                             view.show_hardware_codec_outcome_notice(&status, cx);
                         } else {
                             view.show_notice(
                                 NoticeKind::Info,
-                                "已关闭硬件编解码加速，新会话将使用 OpenH264 软件编解码",
+                                t("settings.hw_codec.disabled_notice"),
                                 cx,
                             );
                         }
@@ -115,7 +117,8 @@ impl MainConsoleView {
                         view.complete_settings_sync_operation(
                             SettingsSyncOperation::ReprobeHardwareCodecs,
                         );
-                        view.settings_status_note = Some("已重新检测硬件编解码能力".to_owned());
+                        view.settings_status_note =
+                            Some(t("settings.hw_codec.reprobed_note").to_owned());
                         view.show_hardware_codec_outcome_notice(&status, cx);
                     }
                     Err(err) => {
@@ -126,7 +129,10 @@ impl MainConsoleView {
                         );
                         view.show_notice(
                             NoticeKind::Error,
-                            format!("重新检测硬件编解码失败：{err}"),
+                            tf(
+                                "settings.hw_codec.reprobe_failed_notice",
+                                &[("err", err.as_str())],
+                            ),
                             cx,
                         );
                     }

@@ -85,10 +85,18 @@ impl MainConsoleView {
                 match result {
                     Ok(()) => {
                         view.refresh_snapshots(cx);
-                        view.show_notice(NoticeKind::Success, "已发送局域网唤醒魔术包", cx);
+                        view.show_notice(
+                            NoticeKind::Success,
+                            crate::i18n::t("console.wol.sent_notice"),
+                            cx,
+                        );
                     }
                     Err(err) => {
-                        view.show_notice(NoticeKind::Error, format!("局域网唤醒失败：{err}"), cx);
+                        view.show_notice(
+                            NoticeKind::Error,
+                            crate::i18n::tf("console.wol.wake_failed", &[("err", &err)]),
+                            cx,
+                        );
                     }
                 }
                 cx.notify();
@@ -163,9 +171,12 @@ impl MainConsoleView {
                         }
                         view.refresh_snapshots(cx);
                         let text = if saving {
-                            format!("已保存「{}」的局域网唤醒配置", updated.name)
+                            crate::i18n::tf("console.wol.saved_notice", &[("name", &updated.name)])
                         } else {
-                            format!("已清除「{}」的局域网唤醒配置", updated.name)
+                            crate::i18n::tf(
+                                "console.wol.cleared_notice",
+                                &[("name", &updated.name)],
+                            )
                         };
                         view.show_notice(NoticeKind::Success, text, cx);
                     }

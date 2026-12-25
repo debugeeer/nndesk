@@ -69,7 +69,7 @@ pub fn render(
         .child(primary_nav_item(
             "sidebar-nav-quick-assist",
             IconName::Link2,
-            "快速连接",
+            crate::i18n::t("console.sidebar.quick_connect"),
             view.active_nav == ConsoleNav::QuickAssist,
             theme,
             cx.listener(|view, _, _, cx| view.select_nav(ConsoleNav::QuickAssist, cx)),
@@ -86,7 +86,7 @@ pub fn render(
 
     let mut device_section = div().flex().flex_col().child(section_group_header(
         "sidebar-group-devices",
-        "我的设备",
+        crate::i18n::t("console.sidebar.my_devices"),
         device_count_label,
         devices_expanded,
         theme,
@@ -104,7 +104,7 @@ pub fn render(
                     .py(px(8.0))
                     .text_size(theme.text_xs)
                     .text_color(theme.subtle)
-                    .child("暂无已保存设备，可登录同步或使用快速连接"),
+                    .child(crate::i18n::t("console.sidebar.empty_devices")),
             );
         } else {
             for device in remote_devices {
@@ -131,7 +131,7 @@ pub fn render(
             .mt(px(10.0))
             .child(section_group_header(
                 "sidebar-group-more",
-                "更多",
+                crate::i18n::t("console.sidebar.more"),
                 Some(SharedString::from(view.more_devices.len().to_string())),
                 expanded,
                 theme,
@@ -213,7 +213,7 @@ fn render_controlled_message_card(
                         .text_size(theme.text_sm)
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(Icon::new(IconName::Shield).size(px(14.0)))
-                        .child("本机被控中"),
+                        .child(crate::i18n::t("console.sidebar.being_controlled")),
                 )
                 .child(Icon::new(IconName::Maximize2).size(px(13.0))),
         )
@@ -222,7 +222,10 @@ fn render_controlled_message_card(
                 .text_size(theme.text_xs)
                 .text_color(theme.primary_foreground.opacity(0.9))
                 .truncate()
-                .child(format!("当前有 {count} 台设备正在控制此电脑")),
+                .child(crate::i18n::tf(
+                    "console.sidebar.controlled_count",
+                    &[("count", &count.to_string())],
+                )),
         )
         .into_any_element()
 }
@@ -334,7 +337,12 @@ fn more_device_nav_item(
         .child(state_dot)
         .child(platform_badge(theme, &item.platform, item.online))
         .child(div().flex_1().min_w_0().truncate().child(name))
-        .when(item.is_local, |row| row.child(soft_tag(theme, "本机")))
+        .when(item.is_local, |row| {
+            row.child(soft_tag(
+                theme,
+                crate::i18n::t("console.sidebar.local_badge"),
+            ))
+        })
         .into_any_element()
 }
 

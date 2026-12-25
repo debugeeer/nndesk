@@ -42,9 +42,12 @@ pub(crate) fn render_quality_tab(
         profile.max_bitrate_kbps
     };
     let bitrate_summary = match choice {
-        BitrateChoice::Auto => format!(
-            "自动 · {:.1} Mbps",
-            f64::from(live_kbps.max(1_000)) / 1_000.0
+        BitrateChoice::Auto => crate::i18n::tf(
+            "session.control_center.quality_bitrate_auto_live",
+            &[(
+                "mbps",
+                &format!("{:.1}", f64::from(live_kbps.max(1_000)) / 1_000.0),
+            )],
         ),
         BitrateChoice::Preset(kbps) => format!("{} Mbps", kbps / 1_000),
         BitrateChoice::Custom(_) => format!("{} Mbps", view.custom_bitrate_preview_mbps),
@@ -53,7 +56,7 @@ pub(crate) fn render_quality_tab(
     let bitrate_trough = apple_segmented_trough(theme)
         .child(bitrate_pill(
             "cc-q-br-auto",
-            "自动",
+            crate::i18n::t("session.control_center.quality_auto"),
             BitrateChoice::Auto,
             choice == BitrateChoice::Auto && !view.custom_bitrate_enabled,
             theme,
@@ -61,7 +64,7 @@ pub(crate) fn render_quality_tab(
         ))
         .child(bitrate_pill(
             "cc-q-br-smooth",
-            "流畅",
+            crate::i18n::t("session.control_center.quality_smooth"),
             BitrateChoice::Preset(BitrateChoice::HD_KBPS),
             choice == BitrateChoice::Preset(BitrateChoice::HD_KBPS),
             theme,
@@ -69,7 +72,7 @@ pub(crate) fn render_quality_tab(
         ))
         .child(bitrate_pill(
             "cc-q-br-balanced",
-            "均衡",
+            crate::i18n::t("session.control_center.quality_balanced"),
             BitrateChoice::Preset(BitrateChoice::ULTRA_HD_KBPS),
             choice == BitrateChoice::Preset(BitrateChoice::ULTRA_HD_KBPS),
             theme,
@@ -77,7 +80,7 @@ pub(crate) fn render_quality_tab(
         ))
         .child(bitrate_pill(
             "cc-q-br-high",
-            "高码率",
+            crate::i18n::t("session.control_center.quality_high"),
             BitrateChoice::Preset(BitrateChoice::ORIGINAL_KBPS),
             choice == BitrateChoice::Preset(BitrateChoice::ORIGINAL_KBPS),
             theme,
@@ -85,7 +88,7 @@ pub(crate) fn render_quality_tab(
         ))
         .child(apple_segment_item(
             "cc-q-br-custom",
-            "自定义",
+            crate::i18n::t("session.control_center.quality_custom"),
             is_custom,
             false,
             theme,
@@ -96,63 +99,61 @@ pub(crate) fn render_quality_tab(
             }),
         ));
 
-    let bitrate_card = apple_group_card(theme)
-        .child(apple_section_header(
-            theme,
-            "码率策略",
-            Some(SharedString::from(bitrate_summary)),
-        ))
-        .child(bitrate_trough)
-        .when(is_custom, |card| {
-            let preview_mbps = view.custom_bitrate_preview_mbps;
-            card.child(
-                div()
-                    .flex_shrink_0()
-                    .pt(px(4.0))
-                    .px(px(2.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(theme.muted)
-                                    .child("目标码率上限"),
-                            )
-                            .child(
-                                div()
-                                    .font_family(ThemeTokens::mono_font_family())
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.accent)
-                                    .child(format!("{preview_mbps} Mbps")),
-                            ),
-                    )
-                    .child(Slider::new(&view.custom_bitrate_slider))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .font_family(ThemeTokens::mono_font_family())
-                            .text_size(px(10.0))
-                            .text_color(theme.subtle)
-                            .child("1 Mbps")
-                            .child("拖动预览 · 松手提交")
-                            .child("500 Mbps"),
-                    ),
-            )
-        });
+    let bitrate_card =
+        apple_group_card(theme)
+            .child(apple_section_header(
+                theme,
+                crate::i18n::t("session.control_center.quality_bitrate_header"),
+                Some(SharedString::from(bitrate_summary)),
+            ))
+            .child(bitrate_trough)
+            .when(is_custom, |card| {
+                let preview_mbps = view.custom_bitrate_preview_mbps;
+                card.child(
+                    div()
+                        .flex_shrink_0()
+                        .pt(px(4.0))
+                        .px(px(2.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(div().text_size(px(11.5)).text_color(theme.muted).child(
+                                    crate::i18n::t("session.control_center.quality_target_cap"),
+                                ))
+                                .child(
+                                    div()
+                                        .font_family(ThemeTokens::mono_font_family())
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.accent)
+                                        .child(format!("{preview_mbps} Mbps")),
+                                ),
+                        )
+                        .child(Slider::new(&view.custom_bitrate_slider))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .font_family(ThemeTokens::mono_font_family())
+                                .text_size(px(10.0))
+                                .text_color(theme.subtle)
+                                .child("1 Mbps")
+                                .child(crate::i18n::t("session.control_center.quality_drag_hint"))
+                                .child("500 Mbps"),
+                        ),
+                )
+            });
 
     let fps_card = apple_group_card(theme)
         .child(apple_section_header(
             theme,
-            "目标帧率",
+            crate::i18n::t("session.control_center.quality_fps_header"),
             Some(SharedString::from(format!("{} fps", profile.target_fps))),
         ))
         .child(
@@ -207,12 +208,16 @@ pub(crate) fn render_quality_tab(
     let eff_hdr = hw_enabled && profile.color_depth == ColorDepth::Bit10;
 
     let color_codec_card = apple_group_card(theme)
-        .child(apple_section_header(theme, "色彩与编码", None))
+        .child(apple_section_header(
+            theme,
+            crate::i18n::t("session.control_center.quality_color_header"),
+            None,
+        ))
         .child(
             apple_segmented_trough(theme)
                 .child(apple_segment_item(
                     "cc-q-chroma-420",
-                    "常规 4:2:0",
+                    crate::i18n::t("session.control_center.quality_chroma_420"),
                     eff_chroma == ChromaSubsampling::Yuv420,
                     false,
                     theme,
@@ -228,7 +233,7 @@ pub(crate) fn render_quality_tab(
                 ))
                 .child(apple_segment_item(
                     "cc-q-chroma-444",
-                    "锐利 4:4:4",
+                    crate::i18n::t("session.control_center.quality_chroma_444"),
                     eff_chroma == ChromaSubsampling::Yuv444,
                     !hw_enabled,
                     theme,
@@ -277,7 +282,11 @@ pub(crate) fn render_quality_tab(
             AppleSwitchRowSpec {
                 id: "cc-q-hdr10",
                 label: SharedString::from("10-bit HDR"),
-                subtitle: (!hw_enabled).then(|| SharedString::from("需开启硬件编解码加速")),
+                subtitle: (!hw_enabled).then(|| {
+                    SharedString::from(crate::i18n::t(
+                        "session.control_center.quality_hdr_requires_hw",
+                    ))
+                }),
                 checked: eff_hdr,
                 disabled: !hw_enabled,
                 disabled_badge: None,
@@ -302,17 +311,23 @@ pub(crate) fn render_quality_tab(
                 view.apply_profile_with_note(next, note, cx);
             }),
             Some(Box::new(cx.listener(|view, _, _, cx| {
-                view.show_banner_with_tone(BannerTone::Info, SOFTWARE_CODEC_LIMIT_NOTE, cx);
+                view.show_banner_with_tone(
+                    BannerTone::Info,
+                    crate::i18n::t("session.quality.software_codec_limit_note"),
+                    cx,
+                );
             }))),
         ))
         .child(apple_switch_row(
             AppleSwitchRowSpec {
                 id: "cc-q-hwcodec",
-                label: SharedString::from("硬件编解码加速"),
+                label: SharedString::from(crate::i18n::t(
+                    "session.control_center.quality_hw_codec",
+                )),
                 subtitle: Some(SharedString::from(if hw_pending {
-                    "正在等待被控端确认编解码切换…"
+                    crate::i18n::t("session.control_center.quality_hw_pending")
                 } else {
-                    "提升高分辨率与高刷新率流畅度"
+                    crate::i18n::t("session.control_center.quality_hw_desc")
                 })),
                 checked: hw_enabled,
                 disabled: hw_pending,
@@ -325,21 +340,27 @@ pub(crate) fn render_quality_tab(
             Some(Box::new(cx.listener(|view, _, _, cx| {
                 view.show_banner_with_tone(
                     BannerTone::Info,
-                    "正在等待被控端确认硬件编解码切换…",
+                    crate::i18n::t("session.control_center.quality_hw_pending_toast"),
                     cx,
                 );
             }))),
         ));
 
     let relay_card = apple_group_card(theme)
-        .child(apple_section_header(theme, "链路策略", None))
+        .child(apple_section_header(
+            theme,
+            crate::i18n::t("session.control_center.quality_link_header"),
+            None,
+        ))
         .child(apple_switch_row(
             AppleSwitchRowSpec {
                 id: "cc-q-force-relay",
-                label: SharedString::from("优先加密中转"),
-                subtitle: Some(SharedString::from(
-                    "直连丢包或抖动时切至加密中转，仅本次会话有效",
+                label: SharedString::from(crate::i18n::t(
+                    "session.control_center.quality_force_relay",
                 )),
+                subtitle: Some(SharedString::from(crate::i18n::t(
+                    "session.control_center.quality_force_relay_desc",
+                ))),
                 checked: view.force_relay_enabled,
                 disabled: false,
                 disabled_badge: None,
@@ -401,7 +422,14 @@ fn fps_pill(
         cx.listener(move |view, _, _, cx| {
             let mut next = view.snapshot.profile.clone();
             next.target_fps = fps;
-            view.apply_profile_with_note(next, format!("目标帧率已切换为 {fps} fps"), cx);
+            view.apply_profile_with_note(
+                next,
+                crate::i18n::tf(
+                    "session.control_center.quality_fps_switched",
+                    &[("fps", &fps.to_string())],
+                ),
+                cx,
+            );
         }),
     )
 }
@@ -434,14 +462,14 @@ fn codec_pill(
             }
             let mut next = view.snapshot.profile.clone();
             next.preferred_codec = codec;
-            let mut note = "编码器已热切换生效";
+            let mut note = crate::i18n::t("session.control_center.quality_codec_switched");
             if codec == VideoCodecKind::H264 {
                 let downgraded = next.chroma == ChromaSubsampling::Yuv444
                     || next.color_depth == ColorDepth::Bit10;
                 next.chroma = ChromaSubsampling::Yuv420;
                 next.color_depth = ColorDepth::Bit8;
                 if downgraded {
-                    note = "已切换为 H.264，锐利 4:4:4 与 10-bit HDR 已自动关闭";
+                    note = crate::i18n::t("session.control_center.quality_codec_h264_downgraded");
                 }
             }
             view.apply_profile_with_note(next, note, cx);

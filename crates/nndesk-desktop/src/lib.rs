@@ -27,6 +27,7 @@ pub mod runtime;
 pub mod server_client;
 pub mod service_host_client;
 pub mod session_bridge;
+pub mod session_window_bounds;
 pub mod shared_peer;
 pub mod single_instance;
 mod standalone_viewer;
@@ -106,9 +107,7 @@ where
 
 /// 构造 `--help` / `-h` 帮助文本，确保文档与 `parse_cli_args` 支持的标志严格一致。
 pub fn format_cli_help(version: &str) -> String {
-    format!(
-        "nnDesk {version} - 跨平台低延迟点对点远程桌面客户端与被控端\n\n用法:\n  nnDesk [选项]\n\n选项:\n  -V, --version        输出版本号并退出\n  -h, --help           输出帮助说明并退出\n  --minimized, --tray  静默启动并驻留至系统托盘（不弹出主控制台窗口）\n  --disable-hw-codec   禁用 GPU 硬件编解码探测与加速，强制使用软件编解码\n\n环境变量:\n  NNDESK_DISABLE_HW_CODEC=1  同 --disable-hw-codec"
-    )
+    nndesk_ui::i18n::tf("desktop.cli.help", &[("version", version)])
 }
 
 /// 默认交互式启动入口（兼容旧调用方，委托给 `run_with_launch_mode(LaunchMode::Interactive)`）。
@@ -124,7 +123,10 @@ pub fn run_with_launch_mode(launch_mode: LaunchMode) {
     let layout = match DataDirLayout::resolve_default() {
         Ok(layout) => layout,
         Err(err) => {
-            eprintln!("NNDesk 无法解析数据目录：{err}");
+            eprintln!(
+                "{}",
+                nndesk_ui::i18n::tf("desktop.cli.data_dir_error", &[("error", &err.to_string())])
+            );
             std::process::exit(1);
         }
     };
@@ -191,7 +193,13 @@ fn run_as_primary(
     {
         Ok(rt) => rt,
         Err(err) => {
-            eprintln!("NNDesk 无法初始化 Tokio 异步运行时：{err}");
+            eprintln!(
+                "{}",
+                nndesk_ui::i18n::tf(
+                    "desktop.cli.tokio_init_error",
+                    &[("error", &err.to_string())]
+                )
+            );
             return false;
         }
     };
@@ -205,12 +213,21 @@ fn run_as_primary(
         Ok(Ok(rt)) => rt,
         Ok(Err(err)) => {
             error!("NNDesk 桌面端组合根启动失败：{err}");
-            eprintln!("NNDesk 桌面端组合根启动失败：{err}");
+            eprintln!(
+                "{}",
+                nndesk_ui::i18n::tf("desktop.cli.startup_failed", &[("error", &err.to_string())])
+            );
             return false;
         }
         Err(err) => {
             error!("NNDesk 桌面端组合根初始化任务异常终止：{err}");
-            eprintln!("NNDesk 桌面端组合根初始化任务异常终止：{err}");
+            eprintln!(
+                "{}",
+                nndesk_ui::i18n::tf(
+                    "desktop.cli.startup_panicked",
+                    &[("error", &err.to_string())]
+                )
+            );
             return false;
         }
     };

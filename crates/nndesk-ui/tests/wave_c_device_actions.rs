@@ -461,11 +461,15 @@ fn async_wake_device_surfaces_backend_error_instead_of_fake_success(
 #[test]
 fn delete_confirmation_copy_states_durable_unbinding_semantics() {
     let modals = include_str!("../src/console/modals.rs");
-    assert!(
-        modals.contains("删除后将从当前账号的所有设备列表移除，如需恢复请在目标电脑上重新绑定。")
+    assert!(modals.contains("console.modal.delete_cloud_body"));
+    assert!(modals.contains("console.modal.delete_local_body"));
+    assert_eq!(
+        nndesk_ui::i18n::t("console.modal.delete_cloud_body"),
+        "删除后将从当前账号的所有设备列表移除，如需恢复请在目标电脑上重新绑定。"
     );
-    assert!(
-        modals.contains("删除后将从本机移除，并同时删除关联的预设与快速应用，此操作不可恢复。")
+    assert_eq!(
+        nndesk_ui::i18n::t("console.modal.delete_local_body"),
+        "删除后将从本机移除，并同时删除关联的预设与快速应用，此操作不可恢复。"
     );
     assert!(!modals.contains("需通过协助票据或局域网重新发现连接"));
     let account = include_str!("../src/console/account_view.rs");

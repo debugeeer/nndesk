@@ -12,6 +12,7 @@ use crate::{
         MainConsoleView, NoticeKind, PendingUnattendedPasswordOp,
         settings_view::security_tab::sync_unattended_password_placeholder,
     },
+    i18n::{t, tf},
 };
 
 /// 判断回执是否属于当前挂起操作，防止迟到旧结果清空新输入。
@@ -31,17 +32,23 @@ pub fn unattended_password_result_notice(
         Ok(()) => (
             NoticeKind::Success,
             if cleared {
-                "无人值守密码已清除".to_owned()
+                t("settings.security.pwd_cleared_notice").to_owned()
             } else {
-                "无人值守密码已保存".to_owned()
+                t("settings.security.pwd_saved_notice").to_owned()
             },
         ),
         Err(err) => (
             NoticeKind::Error,
             if cleared {
-                format!("清除无人值守密码失败：{err}")
+                tf(
+                    "settings.security.pwd_clear_failed_notice",
+                    &[("err", err.as_str())],
+                )
             } else {
-                format!("保存无人值守密码失败：{err}，请保留输入后重试")
+                tf(
+                    "settings.security.pwd_save_failed_notice",
+                    &[("err", err.as_str())],
+                )
             },
         ),
     }
@@ -79,17 +86,15 @@ pub(crate) fn finish_unattended_password_operation(
                 pending.fallback_to_pin_only || prev_auth_mode == AssistAuthMode::UnattendedOnly;
             if need_fallback && view.ui_prefs.assist_auth_mode == AssistAuthMode::PinOnly {
                 kind = NoticeKind::Success;
-                text = "无人值守密码已清除，已自动切换为仅临时验证码".to_owned();
+                text = t("settings.security.pwd_cleared_fallback_pin").to_owned();
             } else if view.ui_prefs.assist_auth_mode == AssistAuthMode::UnattendedOnly {
                 if view.commit_ui_prefs_change(|p| p.assist_auth_mode = AssistAuthMode::PinOnly, cx)
                 {
                     kind = NoticeKind::Success;
-                    text = "无人值守密码已清除，已自动切换为仅临时验证码".to_owned();
+                    text = t("settings.security.pwd_cleared_fallback_pin").to_owned();
                 } else {
                     kind = NoticeKind::Info;
-                    text =
-                        "无人值守密码已清除，但外部验证方式未自动切回「仅临时验证码」，请手动切换"
-                            .to_owned();
+                    text = t("settings.security.pwd_cleared_fallback_manual").to_owned();
                 }
             }
         }
@@ -112,11 +117,19 @@ impl MainConsoleView {
         let pwd = self.unattended_password_input.read(cx).value().to_string();
         let trimmed = pwd.trim();
         if trimmed.is_empty() {
-            self.show_notice(NoticeKind::Info, "请输入至少 6 位无人值守密码", cx);
+            self.show_notice(
+                NoticeKind::Info,
+                t("settings.security.pwd_empty_notice"),
+                cx,
+            );
             return;
         }
         if trimmed.chars().count() < 6 {
-            self.show_notice(NoticeKind::Error, "无人值守密码长度至少需要 6 位", cx);
+            self.show_notice(
+                NoticeKind::Error,
+                t("settings.security.pwd_min_len_notice"),
+                cx,
+            );
             return;
         }
         self.submit_unattended_password_operation(pwd, false, window, cx);
@@ -186,9 +199,9 @@ impl MainConsoleView {
             ),
             Ok(false) => {
                 let msg = if clearing {
-                    "正在清除无人值守密码…"
+                    t("settings.security.pwd_clearing_notice")
                 } else {
-                    "正在保存无人值守密码…"
+                    t("settings.security.pwd_saving_notice")
                 };
                 self.show_notice(NoticeKind::Info, msg, cx);
                 cx.notify();

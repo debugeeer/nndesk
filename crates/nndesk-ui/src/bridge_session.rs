@@ -109,12 +109,12 @@ pub trait SessionCommandBridge: Send + Sync {
 
     /// 将指定 `display_id` 从主会话窗口拆分为共享同一底层连接的独立副屏窗口。
     fn detach_display_window(&self, _display_id: u16) -> Result<(), String> {
-        Err("当前宿主尚未接入多屏独立拆窗".to_owned())
+        Err(crate::i18n::t("common.session_bridge.err_detach_display_unavailable").to_owned())
     }
 
     /// 将指定 `display_id` 的独立副屏窗口关闭并合并回主远控窗口。
     fn merge_display_window(&self, _display_id: u16) -> Result<(), String> {
-        Err("当前未找到可合并的独立副屏窗口".to_owned())
+        Err(crate::i18n::t("common.session_bridge.err_merge_display_not_found").to_owned())
     }
 
     /// 返回当前已拆分为独立副屏窗口的远端 `display_id` 列表。
@@ -161,7 +161,7 @@ pub trait SessionCommandBridge: Send + Sync {
         _remote_host: String,
         _remote_port: u16,
     ) -> Result<PortForwardRuleView, String> {
-        Err("当前会话尚未接入内嵌端口映射管理服务".to_owned())
+        Err(crate::i18n::t("common.session_bridge.err_port_forward_unavailable").to_owned())
     }
 
     /// 在当前远控会话内启停指定端口映射规则。
@@ -170,12 +170,12 @@ pub trait SessionCommandBridge: Send + Sync {
         _rule_id: Uuid,
         _enabled: bool,
     ) -> Result<PortForwardRuleView, String> {
-        Err("当前会话尚未接入内嵌端口映射管理服务".to_owned())
+        Err(crate::i18n::t("common.session_bridge.err_port_forward_unavailable").to_owned())
     }
 
     /// 在当前远控会话内停止并删除指定端口映射规则。
     fn remove_port_forward_rule(&self, _rule_id: Uuid) -> Result<(), String> {
-        Err("当前会话尚未接入内嵌端口映射管理服务".to_owned())
+        Err(crate::i18n::t("common.session_bridge.err_port_forward_unavailable").to_owned())
     }
 
     /// 将文本复制到本地系统剪贴板（供会话内端口映射弹框一键复制本地入口地址）。
@@ -229,7 +229,7 @@ pub trait SessionCommandBridge: Send + Sync {
 
     /// 开关本地麦克风通过被控端物理扬声器实时语音对讲（与虚拟麦克风互斥）。
     fn set_voice_intercom(&self, _enabled: bool) -> Result<(), String> {
-        Err("当前会话不支持语音对讲".to_owned())
+        Err(crate::i18n::t("common.session_bridge.err_voice_intercom_unsupported").to_owned())
     }
 
     /// 通知底层会话运行时清理超时失效的语音通道挂起请求位（`mic_requested` / `voice_intercom_requested`），
@@ -269,7 +269,7 @@ pub trait SessionCommandBridge: Send + Sync {
 
     /// 打开独立远程终端窗口（绑定同一会话连接复用）。
     fn open_remote_terminal(&self) -> Result<(), String> {
-        Err("当前会话通道尚未就绪独立远程终端窗口".to_owned())
+        Err(crate::i18n::t("common.session_bridge.err_remote_terminal_unavailable").to_owned())
     }
 
     /// 打开主控制台「设置 → 键盘」快捷键配置页。
@@ -289,9 +289,9 @@ pub trait SessionCommandBridge: Send + Sync {
             let _ = self.send_power_action(RemotePowerAction::LockScreen);
         }
         self.disconnect(if lock_before_disconnect {
-            "用户断开会话并自动锁屏"
+            crate::i18n::t("common.session_bridge.disconnect_reason_auto_lock")
         } else {
-            "用户主动退出远控"
+            crate::i18n::t("common.session_bridge.disconnect_reason_user_exit")
         })
     }
 
@@ -419,7 +419,9 @@ pub trait SessionCommandBridge: Send + Sync {
 
     /// 列出本地可用的音频播放输出设备（默认包含「跟随系统默认扬声器」）。
     fn audio_output_devices(&self) -> Vec<AudioDeviceItem> {
-        vec![AudioDeviceItem::system_default("系统默认输出设备")]
+        vec![AudioDeviceItem::system_default(crate::i18n::t(
+            "common.session_bridge.default_audio_output",
+        ))]
     }
 
     /// 返回当前选中的本地音频输出设备 ID（`None` 或空串表示跟随系统默认）。
@@ -434,7 +436,9 @@ pub trait SessionCommandBridge: Send + Sync {
 
     /// 列出本地可用的麦克风采集输入设备（默认包含「系统默认麦克风」）。
     fn audio_input_devices(&self) -> Vec<AudioDeviceItem> {
-        vec![AudioDeviceItem::system_default("系统默认麦克风")]
+        vec![AudioDeviceItem::system_default(crate::i18n::t(
+            "common.session_bridge.default_audio_input",
+        ))]
     }
 
     /// 返回当前选中的本地麦克风输入设备 ID（`None` 或空串表示跟随系统默认）。
@@ -470,12 +474,12 @@ pub trait SessionCommandBridge: Send + Sync {
         _height: u32,
         _refresh_hz: u16,
     ) -> Result<(), String> {
-        Err("当前会话通道暂不支持动态切换远端分辨率".to_owned())
+        Err(crate::i18n::t("common.session_bridge.err_display_mode_unsupported").to_owned())
     }
 
     /// 动态调整被控端指定显示器的系统 DPI 缩放比例（如 100/125/150/175/200）。
     fn set_display_scale(&self, _display_id: u16, _scale_percent: u16) -> Result<(), String> {
-        Err("当前会话通道暂不支持修改远端缩放比例".to_owned())
+        Err(crate::i18n::t("common.session_bridge.err_display_scale_unsupported").to_owned())
     }
 
     /// 同步系统级快捷键捕获钩子状态。
@@ -504,7 +508,7 @@ pub trait SessionCommandBridge: Send + Sync {
     ///
     /// 设计原因与取舍：提供带可读错误提示的默认实现，使非 Windows 平台、内存测试桩及尚未覆盖该能力的桥接器保持零编译中断，同时绝不伪造成功态。
     fn request_input_elevation(&self) -> Result<(), String> {
-        Err("当前平台暂不支持请求远程服务提权".to_owned())
+        Err(crate::i18n::t("common.session_bridge.err_input_elevation_unsupported").to_owned())
     }
 
     /// 读取本机当前网络环境快照（供会话顶栏链路诊断折叠区合成零等待基线）。
@@ -519,7 +523,7 @@ pub trait SessionCommandBridge: Send + Sync {
 
     /// 在当前远控会话上执行 1.5s 无感双向突发链路诊断并返回 `LinkDiagReport`（在后台线程调用）。
     fn run_link_diagnostics(&self) -> Result<LinkDiagReport, String> {
-        Err("当前会话通道尚未接入无感链路诊断探针".to_owned())
+        Err(crate::i18n::t("common.session_bridge.err_link_diag_unavailable").to_owned())
     }
 
     /// 在向远端透传 `Ctrl+V` / `Cmd+V` 前执行 `<= 80ms` 微超时本地剪贴板抢同步（序列号未变时 0ms 立即返回）。
@@ -537,7 +541,7 @@ pub trait SessionCommandBridge: Send + Sync {
 
     /// 在独立 STA 线程非阻塞启动 Windows 原生 `DoDragDrop` 虚拟文件流式拖出（绝不阻塞 GPUI 主线程）。
     fn begin_virtual_file_drag_out(&self) -> Result<(), String> {
-        Err("当前平台暂不支持原生虚拟文件拖出，请点击「保存至下载」".to_owned())
+        Err(crate::i18n::t("common.session_bridge.err_virtual_drag_out_unsupported").to_owned())
     }
 
     /// 兼容旧签名的虚拟文件拖出入口。
@@ -547,6 +551,6 @@ pub trait SessionCommandBridge: Send + Sync {
 
     /// 用户显式点击「保存至下载」后，将当前远端剪贴板供给文件流式保存至本机下载目录并返回完成摘要（在后台线程调用）。
     fn save_offered_remote_files(&self) -> Result<String, String> {
-        Err("当前会话尚未接入远端剪贴板文件流式保存".to_owned())
+        Err(crate::i18n::t("common.session_bridge.err_save_offered_files_unavailable").to_owned())
     }
 }

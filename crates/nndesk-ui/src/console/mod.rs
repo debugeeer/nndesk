@@ -286,6 +286,7 @@ pub struct MainConsoleView {
     pub(crate) link_diag_has_remote: bool,
     pub(crate) notice: Option<ConsoleNotice>,
     pub(crate) notice_generation: u64,
+    pub(crate) last_locale: crate::i18n::Locale,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) pending_root_focus: bool,
     _appearance_sub: Subscription,
@@ -344,11 +345,19 @@ impl MainConsoleView {
         let (lan_connect_credential_input, lan_connect_sub) =
             quick_assist_lan_connect::init_lan_connect_input(window, cx);
 
-        let account_username_input = cx.new(|cx| InputState::new(window, cx).placeholder("用户名"));
-        let account_password_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("密码").masked(true));
+        let account_username_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::t("console.account.username_placeholder"))
+        });
+        let account_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::t("console.account.password_placeholder"))
+                .masked(true)
+        });
         let account_invite_code_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(account_view::UNKNOWN_INVITE_PLACEHOLDER)
+            InputState::new(window, cx).placeholder(crate::i18n::t(
+                "console.account.invite_optional_placeholder",
+            ))
         });
         let account_username_sub = cx.subscribe_in(
             &account_username_input,
@@ -412,7 +421,7 @@ impl MainConsoleView {
         };
         let server_url_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("https://nndesk.example.com 或 192.168.1.10:8787")
+                .placeholder(crate::i18n::t("console.account.server_url_placeholder"))
                 .default_value(initial_server_url.clone())
         });
         let account_last_server_url = initial_server_url.trim().to_owned();
@@ -463,23 +472,31 @@ impl MainConsoleView {
         };
         let custom_relay_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("https://relay.example.com（多个地址以逗号分隔）")
+                .placeholder(crate::i18n::t("console.settings.custom_relay_placeholder"))
                 .default_value(custom_relay_default)
         });
 
-        let rename_device_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入新的设备显示名称"));
+        let rename_device_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::t("console.modal.rename_placeholder"))
+        });
         let wol_mac_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("AA:BB:CC:DD:EE:FF"));
         let wol_broadcast_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("255.255.255.255"));
         let wol_port_input = cx.new(|cx| InputState::new(window, cx).placeholder("9"));
-        let quick_app_name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("例如：VS Code / Edge"));
-        let quick_app_path_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(r"C:\Program Files\... 或 msedge.exe")
+        let quick_app_name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::t("console.quick_apps.name_placeholder"))
         });
-        let quick_app_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索应用…"));
+        let quick_app_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::t("console.quick_apps.path_placeholder"))
+        });
+        let quick_app_search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::t("console.quick_apps.search_placeholder"))
+        });
         let quick_app_sub = cx.subscribe_in(
             &quick_app_search,
             window,
@@ -687,6 +704,7 @@ impl MainConsoleView {
             link_diag_has_remote: false,
             notice: None,
             notice_generation: 0,
+            last_locale: crate::i18n::current_locale(),
             focus_handle,
             pending_root_focus: false,
             _appearance_sub: appearance_sub,
@@ -704,5 +722,73 @@ impl MainConsoleView {
         self.ui_prefs = self.bridge.ui_preferences();
         self.unattended_password_configured = self.bridge.unattended_password_configured();
         self.unattended_placeholder_dirty = true;
+    }
+
+    /// 界面语言切换后即时刷新全部活跃 `InputState` 的本地化占位提示，无需重建窗口或丢失草稿。
+    pub(crate) fn refresh_input_placeholders(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let invite_placeholder =
+            account_registration::registration_policy_presentation(self.account_registration_mode)
+                .invite_placeholder;
+        let updates = [
+            (
+                &self.account_username_input,
+                crate::i18n::t("console.account.username_placeholder"),
+            ),
+            (
+                &self.account_password_input,
+                crate::i18n::t("console.account.password_placeholder"),
+            ),
+            (&self.account_invite_code_input, invite_placeholder),
+            (
+                &self.server_url_input,
+                crate::i18n::t("console.account.server_url_placeholder"),
+            ),
+            (
+                &self.custom_relay_input,
+                crate::i18n::t("console.settings.custom_relay_placeholder"),
+            ),
+            (
+                &self.rename_device_input,
+                crate::i18n::t("console.modal.rename_placeholder"),
+            ),
+            (
+                &self.quick_app_name_input,
+                crate::i18n::t("console.quick_apps.name_placeholder"),
+            ),
+            (
+                &self.quick_app_path_input,
+                crate::i18n::t("console.quick_apps.path_placeholder"),
+            ),
+            (
+                &self.quick_app_search,
+                crate::i18n::t("console.quick_apps.search_placeholder"),
+            ),
+            (
+                &self.pf_rule_name_input,
+                crate::i18n::t("console.port_forward.rule_name_placeholder"),
+            ),
+            (
+                &self.assist_target_input,
+                crate::i18n::t("console.quick_assist.target_placeholder"),
+            ),
+            (
+                &self.assist_credential_input,
+                crate::i18n::t("console.quick_assist.credential_placeholder"),
+            ),
+            (
+                &self.lan_connect_credential_input,
+                crate::i18n::t("console.lan_connect.credential_placeholder"),
+            ),
+        ];
+        for (entity, placeholder) in updates {
+            entity.update(cx, |state, cx| {
+                state.set_placeholder(placeholder, window, cx);
+            });
+        }
+        settings_view::security_tab::sync_unattended_password_placeholder(self, window, cx);
     }
 }

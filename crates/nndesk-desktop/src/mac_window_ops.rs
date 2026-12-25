@@ -295,6 +295,21 @@ pub(crate) fn set_mini_mode(
     Ok(())
 }
 
+/// 查询指定 macOS 会话窗口当前是否处于紧凑迷你窗模式。
+pub(crate) fn is_mini_mode(session_id: SessionId, secondary_display_id: Option<u16>) -> bool {
+    saved_mac_mini_rects()
+        .lock()
+        .map(|guard| guard.contains_key(&(session_id, secondary_display_id)))
+        .unwrap_or(false)
+}
+
+/// 窗口销毁时清理对应 macOS 会话窗口缓存的迷你窗矩形，防止长生命周期进程残留旧键。
+pub(crate) fn clear_saved_mini_rect(session_id: SessionId, secondary_display_id: Option<u16>) {
+    if let Ok(mut guard) = saved_mac_mini_rects().lock() {
+        guard.remove(&(session_id, secondary_display_id));
+    }
+}
+
 /// 关闭主控台窗口时调用 `NSWindow orderOut:` 隐藏到菜单栏常驻，而非退化最小化进 Dock。
 pub(crate) fn hide_console_window(window: &gpui_kit::Window) -> bool {
     let Some(ns_win) = resolve_ns_window_from_gpui(window) else {

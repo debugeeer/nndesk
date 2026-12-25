@@ -52,12 +52,12 @@ pub fn build_lan_peer_target_ticket(peer: &DiscoveredLanPeer) -> String {
 }
 
 /// 返回局域网设备的展示用系统名称，避免把 `DeviceOs` 的 Rust 枚举形式直接放到界面。
-pub(super) const fn lan_peer_os_label(os: DeviceOs) -> &'static str {
+pub(super) fn lan_peer_os_label(os: DeviceOs) -> &'static str {
     match os {
         DeviceOs::Windows => "Windows",
         DeviceOs::MacOs => "macOS",
         DeviceOs::Linux => "Linux",
-        DeviceOs::Unknown => "未知系统",
+        DeviceOs::Unknown => crate::i18n::t("console.lan_connect.os_unknown"),
     }
 }
 
@@ -87,7 +87,7 @@ pub(super) fn init_lan_connect_input(
 ) -> (Entity<InputState>, Subscription) {
     let input = cx.new(|cx| {
         InputState::new(window, cx)
-            .placeholder(LAN_CONNECT_CREDENTIAL_PLACEHOLDER)
+            .placeholder(crate::i18n::t("console.lan_connect.credential_placeholder"))
             .masked(true)
     });
     let subscription = cx.subscribe_in(
@@ -198,7 +198,10 @@ fn submit_lan_connection(
             view.close_modal_and_clear_lan_credential(window, cx);
             view.show_notice(
                 NoticeKind::Success,
-                format!("正在通过局域网直连 {peer_name}…"),
+                crate::i18n::tf(
+                    "console.lan_connect.connecting_notice",
+                    &[("name", &peer_name)],
+                ),
                 cx,
             );
         }
@@ -226,7 +229,7 @@ pub(super) fn render_lan_connect_modal(
             theme,
             IconName::Link2,
             theme.accent,
-            "连接局域网设备",
+            crate::i18n::t("console.lan_connect.modal_title"),
             "modal-lan-connect-close",
             false,
             cx,
@@ -270,13 +273,13 @@ pub(super) fn render_lan_connect_modal(
                 .text_size(theme.text_xs)
                 .line_height(gpui_kit::relative(1.45))
                 .text_color(theme.muted)
-                .child(LAN_CONNECT_CREDENTIAL_HELP),
+                .child(crate::i18n::t("console.lan_connect.credential_help")),
         )
         .child(
             div()
                 .text_size(theme.text_xs)
                 .text_color(theme.subtle)
-                .child("凭据仅用于本次连接，不会保存到设备簿或最近连接。"),
+                .child(crate::i18n::t("console.lan_connect.ephemeral_note")),
         )
         .child(Input::new(&view.lan_connect_credential_input).id("lan_connect_credential_input"))
         .when_some(error_note, |card, err| {
@@ -301,7 +304,7 @@ pub(super) fn render_lan_connect_modal(
                 .child(
                     Button::new("modal-lan-connect-cancel")
                         .small()
-                        .label("取消")
+                        .label(crate::i18n::t("console.lan_connect.cancel"))
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.close_modal_and_clear_lan_credential(window, cx);
                         })),
@@ -310,7 +313,7 @@ pub(super) fn render_lan_connect_modal(
                     Button::new("modal-lan-connect-submit")
                         .primary()
                         .small()
-                        .label("发起连接")
+                        .label(crate::i18n::t("console.lan_connect.submit"))
                         .on_click(cx.listener(|view, _, window, cx| {
                             submit_lan_connection(view, window, cx);
                         })),

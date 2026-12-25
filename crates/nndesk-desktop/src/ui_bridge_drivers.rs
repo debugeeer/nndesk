@@ -18,6 +18,7 @@ use nndesk_protocol::HostPlatformCapabilities;
 use nndesk_ui::{
     DriverChoiceOption, DriverReadiness, PeripheralDriverSnapshot, VirtualAudioDriverSummary,
     VirtualDisplayDriverSummary,
+    i18n::{t, tf},
 };
 
 use super::DesktopUiBridge;
@@ -50,9 +51,9 @@ pub fn map_driver_health_to_snapshot_with_prefs(
             label: entry.display_name.clone(),
             detail: entry.detail.clone().unwrap_or_else(|| {
                 if entry.ready {
-                    "已就绪".to_owned()
+                    t("desktop.drivers.status_ready").to_owned()
                 } else {
-                    "权限受限 · 需修复".to_owned()
+                    t("desktop.drivers.status_permission_restricted").to_owned()
                 }
             }),
             ready: entry.ready,
@@ -67,18 +68,28 @@ pub fn map_driver_health_to_snapshot_with_prefs(
                 })
             });
             let (effective_label, detail) = match matched_option {
-                Some(chosen) if chosen.ready => {
-                    (chosen.label.clone(), format!("当前生效 · {}", chosen.label))
-                }
+                Some(chosen) if chosen.ready => (
+                    chosen.label.clone(),
+                    tf("desktop.drivers.active_label", &[("name", &chosen.label)]),
+                ),
                 Some(_) => (
                     driver_name.clone(),
-                    format!("原选驱动权限受限，已自动回退 · {driver_name}"),
+                    tf(
+                        "desktop.drivers.display_fallback_restricted",
+                        &[("name", driver_name)],
+                    ),
                 ),
                 None if pref_display.is_some() => (
                     driver_name.clone(),
-                    format!("原选驱动不可用，已自动回退 · {driver_name}"),
+                    tf(
+                        "desktop.drivers.display_fallback_unavailable",
+                        &[("name", driver_name)],
+                    ),
                 ),
-                None => (driver_name.clone(), format!("已就绪 · {driver_name}")),
+                None => (
+                    driver_name.clone(),
+                    tf("desktop.drivers.ready_label", &[("name", driver_name)]),
+                ),
             };
             VirtualDisplayDriverSummary {
                 readiness: DriverReadiness::Ready,
@@ -106,9 +117,9 @@ pub fn map_driver_health_to_snapshot_with_prefs(
             readiness: DriverReadiness::NeedsInstall,
             driver_label: String::new(),
             detail: if report.bundled_vdd_available {
-                "未安装 · 可一键安装内置虚拟屏驱动，启用超级屏与无头远控".to_owned()
+                t("desktop.drivers.display_not_installed_bundled").to_owned()
             } else {
-                "未安装 · 安装后可使用超级屏与无头远控".to_owned()
+                t("desktop.drivers.display_not_installed").to_owned()
             },
             can_install_bundled: report.bundled_vdd_available,
             download_url: Some(MTT_VDD_OFFICIAL_URL.to_owned()),
@@ -132,9 +143,12 @@ pub fn map_driver_health_to_snapshot_with_prefs(
         .map(|route| DriverChoiceOption {
             id: route.capture_device_id.clone(),
             label: format_audio_driver_option_label(route.family, &route.capture_device_name),
-            detail: format!(
-                "注入 {} → 录音 {}",
-                route.render_device_name, route.capture_device_name
+            detail: tf(
+                "desktop.drivers.audio_route_detail",
+                &[
+                    ("render", &route.render_device_name),
+                    ("capture", &route.capture_device_name),
+                ],
             ),
             ready: true,
         })
@@ -166,21 +180,29 @@ pub fn map_driver_health_to_snapshot_with_prefs(
             let (effective_label, detail) = if let Some(route) = selected_route {
                 (
                     route.family.display_name().to_owned(),
-                    format!(
-                        "当前生效 · {}（{}）",
-                        route.family.display_name(),
-                        route.capture_device_name
+                    tf(
+                        "desktop.drivers.audio_active_detail",
+                        &[
+                            ("family", route.family.display_name()),
+                            ("capture", &route.capture_device_name),
+                        ],
                     ),
                 )
             } else if pref_audio.is_some() {
                 (
                     family_name.clone(),
-                    format!("原选声卡已离线，已自动回退 · {family_name}（{capture_device_name}）"),
+                    tf(
+                        "desktop.drivers.audio_fallback_offline",
+                        &[("family", family_name), ("capture", capture_device_name)],
+                    ),
                 )
             } else {
                 (
                     family_name.clone(),
-                    format!("已就绪 · {family_name}（{capture_device_name}）"),
+                    tf(
+                        "desktop.drivers.audio_ready_detail",
+                        &[("family", family_name), ("capture", capture_device_name)],
+                    ),
                 )
             };
             VirtualAudioDriverSummary {
@@ -194,8 +216,8 @@ pub fn map_driver_health_to_snapshot_with_prefs(
         }
         VirtualAudioDriverHealth::SteamDriverAvailable { .. } => VirtualAudioDriverSummary {
             readiness: DriverReadiness::ActionAvailable,
-            driver_label: "Steam 虚拟声卡".to_owned(),
-            detail: "检测到本机 Steam 驱动 · 可一键启用虚拟声卡".to_owned(),
+            driver_label: t("desktop.drivers.steam_audio_label").to_owned(),
+            detail: t("desktop.drivers.steam_audio_available_detail").to_owned(),
             can_enable_steam_audio: true,
             vb_cable_url: Some(VB_CABLE_OFFICIAL_URL.to_owned()),
             available_drivers: audio_options,
@@ -203,7 +225,7 @@ pub fn map_driver_health_to_snapshot_with_prefs(
         VirtualAudioDriverHealth::NotConfigured { download_url } => VirtualAudioDriverSummary {
             readiness: DriverReadiness::NeedsInstall,
             driver_label: String::new(),
-            detail: "未配置 · 仅可使用扬声器对讲".to_owned(),
+            detail: t("desktop.drivers.audio_not_configured").to_owned(),
             can_enable_steam_audio: report.steam_audio_available,
             vb_cable_url: Some(download_url.clone())
                 .filter(|url| !url.trim().is_empty())
@@ -263,7 +285,7 @@ fn format_audio_driver_option_label(
         VirtualAudioFamily::Voicemeeter => "VoiceMeeter",
         VirtualAudioFamily::UuRemote => "UU 远程",
         VirtualAudioFamily::ToDesk => "ToDesk",
-        VirtualAudioFamily::GenericVirtual => "虚拟声卡",
+        VirtualAudioFamily::GenericVirtual => t("desktop.drivers.family_generic_virtual"),
     };
     let trimmed = capture_device_name.trim();
     if trimmed.is_empty() {
@@ -343,7 +365,7 @@ pub fn validate_external_driver_url(url: &str) -> Result<&str, String> {
             .chars()
             .any(|ch| ch.is_whitespace() || ch.is_control())
     {
-        return Err("仅允许打开安全的 HTTPS 驱动官方页面链接".to_owned());
+        return Err(t("desktop.drivers.https_only").to_owned());
     }
     Ok(trimmed)
 }
@@ -404,43 +426,57 @@ impl DesktopUiBridge {
 
     /// 通过受控 UAC 提权执行 `nndesk-host.exe --setup-vdd` 安装/修复随包虚拟屏驱动，并实时刷新能力位。
     pub(super) fn install_virtual_display_driver_impl(&self) -> Result<String, String> {
-        launch_elevated_host_driver_setup(DriverSetupAction::SetupVdd)
-            .map_err(|err| format!("安装虚拟显示器驱动失败：{err}"))?;
+        launch_elevated_host_driver_setup(DriverSetupAction::SetupVdd).map_err(|err| {
+            tf(
+                "desktop.drivers.vdd_install_failed",
+                &[("error", &err.to_string())],
+            )
+        })?;
         let snapshot = self.refresh_peripheral_drivers_impl()?;
         if snapshot.virtual_display.readiness == DriverReadiness::Ready {
             let label = snapshot.virtual_display.driver_label.trim();
             if label.is_empty() {
-                Ok("虚拟显示器驱动已安装并就绪，无需重启即可使用".to_owned())
+                Ok(t("desktop.drivers.vdd_ready_no_restart").to_owned())
             } else {
-                Ok(format!("虚拟显示器驱动已就绪：{label}（无需重启即可使用）"))
+                Ok(tf("desktop.drivers.vdd_ready_named", &[("label", label)]))
             }
         } else {
-            Ok("已执行虚拟显示器驱动安装，若系统仍在初始化请稍后点击刷新".to_owned())
+            Ok(t("desktop.drivers.vdd_install_pending").to_owned())
         }
     }
 
     /// 通过受控 UAC 提权执行 `nndesk-host.exe --setup-steam-audio` 启用本机 Steam 虚拟声卡，并实时刷新能力位。
     pub(super) fn enable_steam_virtual_audio_impl(&self) -> Result<String, String> {
-        launch_elevated_host_driver_setup(DriverSetupAction::SetupSteamAudio)
-            .map_err(|err| format!("启用 Steam 虚拟声卡失败：{err}"))?;
+        launch_elevated_host_driver_setup(DriverSetupAction::SetupSteamAudio).map_err(|err| {
+            tf(
+                "desktop.drivers.steam_audio_enable_failed",
+                &[("error", &err.to_string())],
+            )
+        })?;
         let snapshot = self.refresh_peripheral_drivers_impl()?;
         if snapshot.virtual_audio.readiness == DriverReadiness::Ready {
             let label = snapshot.virtual_audio.driver_label.trim();
             if label.is_empty() {
-                Ok("Steam 虚拟声卡已启用并就绪，无需重启即可使用虚拟麦克风".to_owned())
+                Ok(t("desktop.drivers.steam_audio_ready_no_restart").to_owned())
             } else {
-                Ok(format!(
-                    "Steam 虚拟声卡已就绪：{label}（无需重启即可使用虚拟麦克风）"
+                Ok(tf(
+                    "desktop.drivers.steam_audio_ready_named",
+                    &[("label", label)],
                 ))
             }
         } else {
-            Ok("已执行 Steam 虚拟声卡启用，若音频端点尚未就绪请稍后点击刷新".to_owned())
+            Ok(t("desktop.drivers.steam_audio_enable_pending").to_owned())
         }
     }
 
     /// 安全校验 `https://` 协议后使用系统默认浏览器打开外部驱动官方下载页。
     pub(super) fn open_external_driver_url_impl(&self, url: &str) -> Result<(), String> {
         let safe_url = validate_external_driver_url(url)?;
-        open_url_in_browser(safe_url).map_err(|err| format!("打开外部驱动页面失败：{err}"))
+        open_url_in_browser(safe_url).map_err(|err| {
+            tf(
+                "desktop.drivers.open_url_failed",
+                &[("error", &err.to_string())],
+            )
+        })
     }
 }

@@ -98,17 +98,21 @@ pub fn format_cursor_fallback_note(
         Some(CursorFallbackReason::BackendEmbeddedOnly)
             if matches!(requested_mode, CursorMode::DesktopLocal | CursorMode::Smart) =>
         {
-            Some("当前被控端仅支持画面内光标，已自动使用远端光标")
+            Some(crate::i18n::t("session.cursor.fallback_embedded_only"))
         }
         Some(CursorFallbackReason::NativeHideUnavailable)
             if capture_mode == CursorCaptureMode::Separate =>
         {
-            Some("当前平台无法隐藏本地光标，已回退为系统原生指针")
+            Some(crate::i18n::t(
+                "session.cursor.fallback_native_hide_unavailable",
+            ))
         }
         Some(CursorFallbackReason::ShapeUnavailable) => {
-            Some("被控端未提供光标形状，已回退为系统原生指针")
+            Some(crate::i18n::t("session.cursor.fallback_shape_unavailable"))
         }
-        Some(CursorFallbackReason::LegacyPeer) => Some("被控端版本较旧，光标呈现已降级为兼容模式"),
+        Some(CursorFallbackReason::LegacyPeer) => {
+            Some(crate::i18n::t("session.cursor.fallback_legacy_peer"))
+        }
         _ => None,
     }
 }

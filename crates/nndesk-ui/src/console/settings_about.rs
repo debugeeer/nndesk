@@ -20,6 +20,7 @@ use nndesk_domain::DeviceOs;
 
 use crate::{
     console::{MainConsoleView, NoticeKind, settings_update},
+    i18n::{t, tf},
     session::input_bridge::current_local_os,
     theme::{
         ThemeTokens,
@@ -46,6 +47,7 @@ pub(crate) fn render_about_tab(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(14.0))
@@ -87,7 +89,7 @@ pub(crate) fn render_about_tab(
                                         .text_size(theme.text_xs)
                                         .text_color(theme.muted)
                                         .truncate()
-                                        .child("开源端到端加密远程桌面 · 原生低延迟 P2P 直连"),
+                                        .child(t("settings.about.tagline")),
                                 ),
                         ),
                 )
@@ -96,12 +98,15 @@ pub(crate) fn render_about_tab(
                         .ghost()
                         .small()
                         .icon(IconName::Copy)
-                        .label("复制版本信息")
+                        .label(t("settings.about.copy_version"))
                         .on_click(cx.listener(move |view, _, _, cx| {
                             match view.bridge.copy_to_clipboard(&copy_payload) {
                                 Ok(()) => view.show_notice(
                                     NoticeKind::Success,
-                                    format!("已复制版本信息：{copy_payload}"),
+                                    tf(
+                                        "settings.about.copy_version_success",
+                                        &[("payload", copy_payload.as_str())],
+                                    ),
                                     cx,
                                 ),
                                 Err(err) => view.show_notice(NoticeKind::Error, err, cx),
@@ -110,14 +115,14 @@ pub(crate) fn render_about_tab(
                 ),
         )
         .child(about_meta_row(
-            "运行平台",
+            t("settings.about.platform"),
             platform_label,
             false,
             true,
             theme,
         ))
         .child(about_meta_row(
-            "开源协议",
+            t("settings.about.license"),
             "GPL-3.0-or-later",
             true,
             false,

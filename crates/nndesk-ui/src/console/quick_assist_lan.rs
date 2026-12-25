@@ -49,17 +49,23 @@ pub fn render_lan_discovery_card(
                                 .text_size(theme.text_body)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
-                                .child("局域网附近设备 (mDNS)"),
+                                .child(crate::i18n::t("console.lan.title")),
                         )
                         .when(peer_count > 0, |row| {
-                            row.child(soft_tag(theme, format!("{peer_count} 台在线")))
+                            row.child(soft_tag(
+                                theme,
+                                crate::i18n::tf(
+                                    "console.lan.online_count",
+                                    &[("count", &peer_count.to_string())],
+                                ),
+                            ))
                         }),
                 )
                 .child(
                     div()
                         .text_size(theme.text_xs)
                         .text_color(theme.subtle)
-                        .child("同网段直连"),
+                        .child(crate::i18n::t("console.lan.same_subnet")),
                 ),
         );
 
@@ -74,10 +80,8 @@ pub fn render_lan_discovery_card(
                 .child(empty_state(
                     theme,
                     IconName::Wifi,
-                    "当前局域网暂未发现其他设备",
-                    Some(SharedString::from(
-                        "同一链路内开启 mDNS 的 nnDesk 设备将自动显示于此，可直连可达地址",
-                    )),
+                    crate::i18n::t("console.lan.empty_title"),
+                    Some(SharedString::from(crate::i18n::t("console.lan.empty_desc"))),
                 )),
         );
     } else {
@@ -142,14 +146,14 @@ pub fn render_lan_discovery_card(
                                 .items_center()
                                 .flex_shrink_0()
                                 .gap(px(6.0))
-                                .child(soft_tag(theme, "LAN 直连"))
+                                .child(soft_tag(theme, crate::i18n::t("console.lan.direct_tag")))
                                 .child(
                                     Button::new(SharedString::from(format!(
                                         "lan-connect-{}",
                                         peer.endpoint_id
                                     )))
                                     .xsmall()
-                                    .label("连接")
+                                    .label(crate::i18n::t("console.lan.connect"))
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         view.open_lan_connect_modal(
                                             &peer,
@@ -322,7 +326,7 @@ pub fn preferred_lan_address_label(addresses: &[String]) -> String {
         .iter()
         .find(|addr| is_private_lan(addr))
         .map(|addr| strip_port(addr.trim()).to_owned())
-        .unwrap_or_else(|| "同网段直连".to_owned())
+        .unwrap_or_else(|| crate::i18n::t("console.lan.same_subnet").to_owned())
 }
 
 /// 压缩过长的分享票据或节点标识以便展示，按 Unicode 字符数切分防止多字节 UTF-8 越界 panic；复制操作仍复制完整字符串。

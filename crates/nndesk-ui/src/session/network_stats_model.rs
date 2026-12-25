@@ -84,12 +84,12 @@ pub fn format_bandwidth_label(bitrate_kbps: u32) -> String {
 }
 
 /// 格式化加密传输通道可读标签，诚实区分局域网直连、公网直连与加密中继。
-pub const fn format_encrypted_channel_label(path_kind: TransportPathKind) -> &'static str {
+pub fn format_encrypted_channel_label(path_kind: TransportPathKind) -> &'static str {
     match path_kind {
-        TransportPathKind::DirectLan => "UDP P2P (局域网)",
+        TransportPathKind::DirectLan => crate::i18n::t("session.network.channel_direct_lan"),
         TransportPathKind::DirectWan => "UDP P2P",
-        TransportPathKind::Relay => "加密中继 (Relay)",
-        TransportPathKind::Connecting => "正在连接…",
+        TransportPathKind::Relay => crate::i18n::t("session.network.channel_relay"),
+        TransportPathKind::Connecting => crate::i18n::t("session.network.channel_connecting"),
     }
 }
 
@@ -140,10 +140,10 @@ pub fn format_codec_accel_label(
     };
     let decoder_hw = telemetry.hw_accelerated;
     match (encoder_hw, decoder_hw) {
-        (true, true) => "硬编 / 硬解",
-        (true, false) => "硬编 / 软解",
-        (false, true) => "软编 / 硬解",
-        (false, false) => "软编 / 软解",
+        (true, true) => crate::i18n::t("session.network.codec_hw_hw"),
+        (true, false) => crate::i18n::t("session.network.codec_hw_sw"),
+        (false, true) => crate::i18n::t("session.network.codec_sw_hw"),
+        (false, false) => crate::i18n::t("session.network.codec_sw_sw"),
     }
 }
 
@@ -159,7 +159,7 @@ pub fn format_codec_mode_label(
         Some(VideoCodecKind::Hevc) => "H.265 (HEVC)",
         Some(VideoCodecKind::H264) => "H.264",
         Some(VideoCodecKind::Av1) => "AV1",
-        None => "自动协商",
+        None => crate::i18n::t("session.network.codec_auto"),
     };
     let actual_codec = telemetry
         .codec
@@ -247,12 +247,16 @@ pub const fn format_remote_os_label(remote_os: Option<DeviceOs>) -> &'static str
 pub fn build_signal_trigger_tooltip(telemetry: &TelemetrySnapshot) -> String {
     let channel = format_encrypted_channel_label(telemetry.path_kind);
     if telemetry.path_kind == TransportPathKind::Connecting {
-        format!("{channel} · 点击查看网络与画面详情")
+        crate::i18n::tf(
+            "session.network.signal_tooltip_connecting",
+            &[("channel", channel)],
+        )
     } else {
-        format!(
-            "{channel} · 延时 {} ms · 丢包 {:.1}%（点击查看详情）",
-            telemetry.rtt_ms,
-            telemetry.packet_loss_pct.max(0.0)
+        let rtt = telemetry.rtt_ms.to_string();
+        let loss = format!("{:.1}", telemetry.packet_loss_pct.max(0.0));
+        crate::i18n::tf(
+            "session.network.signal_tooltip_active",
+            &[("channel", channel), ("rtt", &rtt), ("loss", &loss)],
         )
     }
 }
@@ -274,19 +278,19 @@ fn concise_p2p_diagnostic(raw: &str) -> &'static str {
         return "";
     }
     if tail.contains("撤销") || tail.contains("强制中继") {
-        "策略已撤销"
+        crate::i18n::t("session.network.diag_policy_revoked")
     } else if tail.contains("超时") {
-        "本轮探测超时"
+        crate::i18n::t("session.network.diag_probe_timeout")
     } else if tail.contains("信令") || tail.contains("无效") {
-        "候选或信令无效"
+        crate::i18n::t("session.network.diag_invalid_candidate")
     } else if tail.contains("维护") || tail.contains("继续") {
-        "后台维护复查"
+        crate::i18n::t("session.network.diag_background_recheck")
     } else if tail.contains("传输") {
-        "传输验证失败"
+        crate::i18n::t("session.network.diag_transport_verify_failed")
     } else if tail.contains("取消") {
-        "本轮已取消"
+        crate::i18n::t("session.network.diag_round_cancelled")
     } else if tail.contains("探测") || tail.contains("握手") {
-        "正在探测对端"
+        crate::i18n::t("session.network.diag_probing_peer")
     } else {
         ""
     }
@@ -304,12 +308,26 @@ impl P2pUpgradeActionModel {
         }
         let (status_text, button_label, button_disabled) = match telemetry.p2p_upgrade_phase {
             P2pUpgradePhase::Unavailable => return None,
-            _ if optimistic_probing => ("后台穿透中…", "穿透中…", true),
-            P2pUpgradePhase::Probing => ("后台穿透中…", "穿透中…", true),
-            P2pUpgradePhase::Cooldown => ("后台维护重试中", "尝试切换 P2P", false),
-            P2pUpgradePhase::Idle | P2pUpgradePhase::UpgradedDirect => {
-                ("直连未建立", "尝试切换 P2P", false)
-            }
+            _ if optimistic_probing => (
+                crate::i18n::t("session.network.p2p_status_probing"),
+                crate::i18n::t("session.network.p2p_btn_probing"),
+                true,
+            ),
+            P2pUpgradePhase::Probing => (
+                crate::i18n::t("session.network.p2p_status_probing"),
+                crate::i18n::t("session.network.p2p_btn_probing"),
+                true,
+            ),
+            P2pUpgradePhase::Cooldown => (
+                crate::i18n::t("session.network.p2p_status_cooldown"),
+                crate::i18n::t("session.network.p2p_btn_try_switch"),
+                false,
+            ),
+            P2pUpgradePhase::Idle | P2pUpgradePhase::UpgradedDirect => (
+                crate::i18n::t("session.network.p2p_status_not_direct"),
+                crate::i18n::t("session.network.p2p_btn_try_switch"),
+                false,
+            ),
         };
         Some(Self {
             status_text,
@@ -454,17 +472,19 @@ impl NetworkPopoverModel {
                 optimistic_probing,
             ),
             channel_phase_suffix: match (telemetry.path_kind, telemetry.p2p_upgrade_phase) {
-                (TransportPathKind::Relay, P2pUpgradePhase::Probing) if !force_relay => " · 穿透中",
+                (TransportPathKind::Relay, P2pUpgradePhase::Probing) if !force_relay => {
+                    crate::i18n::t("session.network.phase_suffix_probing")
+                }
                 (
                     TransportPathKind::DirectLan | TransportPathKind::DirectWan,
                     P2pUpgradePhase::UpgradedDirect,
-                ) => " · 已升级直连",
+                ) => crate::i18n::t("session.network.phase_suffix_upgraded"),
                 _ => "",
             },
             remote_addr_row_label: if channel_is_relay {
-                "中继节点："
+                crate::i18n::t("session.network.label_relay_node")
             } else {
-                "被控端 IP："
+                crate::i18n::t("session.network.label_remote_ip")
             },
             remote_ip_label: clean_ip(&telemetry.remote_addr),
             local_ip_label: clean_ip(&telemetry.local_addr),
@@ -484,25 +504,27 @@ impl NetworkPopoverModel {
 
     /// 生成便于粘贴反馈或排查网络问题的结构化单段纯文本摘要（一键复制功能单一真值）。
     pub fn format_copy_summary(&self) -> String {
-        let mut summary = format!(
-            "网络延时：{} | 帧延时：{} | 帧率：{} | 带宽占用：{} | 丢包率：{}\n加密通道：{}{} | {}{} | 控制端 IP：{}\n客户端版本：{} | 控制端系统：{} | 被控端系统：{}\n画面分辨率：{} | 编解码器：{} | 编码模式：{} | 采集方式：{}",
-            self.rtt_label,
-            self.frame_delay_label,
-            self.fps_label,
-            self.bandwidth_label,
-            self.loss_label,
-            self.channel_label,
-            self.channel_phase_suffix,
-            self.remote_addr_row_label,
-            self.remote_ip_label,
-            self.local_ip_label,
-            self.client_version_label,
-            self.local_os_label,
-            self.remote_os_label,
-            self.resolution_label,
-            self.codec_accel_label,
-            self.codec_mode_label,
-            self.capture_method_label,
+        let mut summary = crate::i18n::tf(
+            "session.network.copy_summary_template",
+            &[
+                ("rtt", &self.rtt_label),
+                ("frame_delay", &self.frame_delay_label),
+                ("fps", &self.fps_label),
+                ("bandwidth", &self.bandwidth_label),
+                ("loss", &self.loss_label),
+                ("channel", self.channel_label),
+                ("channel_suffix", self.channel_phase_suffix),
+                ("remote_addr_label", self.remote_addr_row_label),
+                ("remote_ip", &self.remote_ip_label),
+                ("local_ip", &self.local_ip_label),
+                ("client_version", &self.client_version_label),
+                ("local_os", &self.local_os_label),
+                ("remote_os", self.remote_os_label),
+                ("resolution", &self.resolution_label),
+                ("codec_accel", self.codec_accel_label),
+                ("codec_mode", &self.codec_mode_label),
+                ("capture_method", &self.capture_method_label),
+            ],
         );
         // 仅在有可读诊断时追加一行，保持复制文本既有格式与长度预算。
         if let Some(diagnostic) = self
@@ -511,7 +533,9 @@ impl NetworkPopoverModel {
             .map(|action| action.diagnostic)
             .filter(|diagnostic| !diagnostic.is_empty())
         {
-            summary.push_str("\nP2P 探测诊断：");
+            summary.push_str(crate::i18n::t(
+                "session.network.copy_summary_p2p_diag_prefix",
+            ));
             summary.push_str(diagnostic);
         }
         summary

@@ -19,7 +19,10 @@ use nndesk_domain::{
     AccessMode, AccountScope, Device, DeviceId, LocalDeviceProvenance, QuickLaunchPreset,
     WakeOnLanConfig,
 };
-use nndesk_ui::{DeviceActionContext, LocalNodeStatus};
+use nndesk_ui::{
+    DeviceActionContext, LocalNodeStatus,
+    i18n::{t, tf},
+};
 use tracing::warn;
 
 use super::{DesktopUiBridge, await_off_gui};
@@ -39,7 +42,7 @@ async fn resolve_device_in_scope(
             .get_account_device(scope, device_id)
             .await
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| "未找到目标设备".to_string())
+            .ok_or_else(|| t("desktop.device.not_found").to_owned())
     } else {
         // 本地操作同样只认可见本地投影；旧弹窗或直接传入的隐藏账号行主键不得成为写入入口。
         rt.device_repo
@@ -48,7 +51,7 @@ async fn resolve_device_in_scope(
             .map_err(|e| e.to_string())?
             .into_iter()
             .find(|device| device.id == device_id)
-            .ok_or_else(|| "未找到目标设备".to_string())
+            .ok_or_else(|| t("desktop.device.not_found").to_owned())
     }
 }
 
@@ -73,7 +76,7 @@ async fn resolve_device_for_action_with_context(
         || current_scope.as_ref() != expected.account_scope.as_ref()
         || expected.signed_in != current_scope.is_some()
     {
-        return Err("账号会话已切换，请重新打开设备操作".to_string());
+        return Err(t("desktop.device.session_switched_reopen").to_owned());
     }
     let device = resolve_device_in_scope(rt, device_id, expected.account_scope.as_ref()).await?;
     Ok((device, expected.account_scope.clone(), generation))
@@ -128,28 +131,34 @@ impl DesktopUiBridge {
             if scm_unavailable || !svc.is_online() {
                 let (path_summary, detail_prefix) = if scm.supported && !scm.installed {
                     (
-                        "后台系统服务未安装（需重启切回普通模式）",
-                        "Windows 后台系统服务已卸载，请重启 nnDesk 切回普通模式",
+                        t("desktop.node.service_not_installed"),
+                        t("desktop.node.service_not_installed_detail"),
                     )
                 } else if scm.supported && scm.stopping {
-                    ("后台系统服务停用中…", "Windows 后台系统服务正在停用")
+                    (
+                        t("desktop.node.service_stopping"),
+                        t("desktop.node.service_stopping_detail"),
+                    )
                 } else if scm.supported && !scm.running && !scm.starting {
                     (
-                        "后台系统服务已停止",
-                        "Windows 后台系统服务未运行，请在设置中重新启用或停用服务",
+                        t("desktop.node.service_stopped"),
+                        t("desktop.node.service_stopped_detail"),
                     )
                 } else {
                     (
-                        "正在连接后台系统服务…",
-                        "Windows 后台系统服务正在初始化控制通道",
+                        t("desktop.node.service_connecting"),
+                        t("desktop.node.service_connecting_detail"),
                     )
                 };
                 return LocalNodeStatus {
                     ready: false,
                     path_summary: path_summary.to_owned(),
-                    detail_tooltip: format!(
-                        "{detail_prefix}\n本机 EndpointId：{}",
-                        endpoint_id.as_str()
+                    detail_tooltip: tf(
+                        "desktop.node.tooltip_with_endpoint",
+                        &[
+                            ("detail", detail_prefix),
+                            ("endpoint_id", endpoint_id.as_str()),
+                        ],
                     ),
                     endpoint_id,
                 };
@@ -158,72 +167,86 @@ impl DesktopUiBridge {
             let (ready, path_summary, detail_tooltip) = match policy {
                 RelayPolicy::Disabled => (
                     true,
-                    "系统服务就绪 · 仅直连".to_owned(),
-                    format!(
-                        "Windows 后台系统服务在线（支持息屏唤醒/锁屏解锁/UAC）\n已禁用公网中继\n本机 EndpointId：{}",
-                        endpoint_id.as_str()
+                    t("desktop.node.service_ready_direct").to_owned(),
+                    tf(
+                        "desktop.node.service_ready_direct_detail",
+                        &[("endpoint_id", endpoint_id.as_str())],
                     ),
                 ),
                 RelayPolicy::DefaultN0 => {
                     if snap.relay_connected {
-                        let host = snap.relay_url.as_deref().unwrap_or("N0 默认中继");
+                        let host = snap
+                            .relay_url
+                            .as_deref()
+                            .unwrap_or_else(|| t("desktop.node.relay_default_n0"));
+                        let addrs = snap.observed_public_addrs.to_string();
                         (
                             true,
-                            "系统服务就绪 · N0 中继已连".to_owned(),
-                            format!(
-                                "Windows 后台系统服务在线（支持息屏唤醒/锁屏解锁/UAC）\n公网 N0 中继已连通：{host}（直连候选 {} 个）\n点击复制本机 EndpointId：{}",
-                                snap.observed_public_addrs,
-                                endpoint_id.as_str()
+                            t("desktop.node.service_ready_n0").to_owned(),
+                            tf(
+                                "desktop.node.service_ready_n0_detail",
+                                &[
+                                    ("host", host),
+                                    ("addrs", &addrs),
+                                    ("endpoint_id", endpoint_id.as_str()),
+                                ],
                             ),
                         )
                     } else if let Some(err) = snap.relay_last_error {
                         (
                             false,
-                            "系统服务 · N0 中继未连通".to_owned(),
-                            format!(
-                                "后台系统服务在线，但未能连接 N0 公共中继：{err}\n本机 EndpointId：{}",
-                                endpoint_id.as_str()
+                            t("desktop.node.service_n0_disconnected").to_owned(),
+                            tf(
+                                "desktop.node.service_n0_disconnected_detail",
+                                &[("error", &err), ("endpoint_id", endpoint_id.as_str())],
                             ),
                         )
                     } else {
                         (
                             true,
-                            "系统服务就绪 · 连接 N0 中继…".to_owned(),
-                            format!(
-                                "Windows 后台系统服务在线，正在连接 N0 中继\n本机 EndpointId：{}",
-                                endpoint_id.as_str()
+                            t("desktop.node.service_connecting_n0").to_owned(),
+                            tf(
+                                "desktop.node.service_connecting_n0_detail",
+                                &[("endpoint_id", endpoint_id.as_str())],
                             ),
                         )
                     }
                 }
                 RelayPolicy::Custom(_) => {
                     if snap.relay_connected {
-                        let host = snap.relay_url.as_deref().unwrap_or("自定义中继");
+                        let host = snap
+                            .relay_url
+                            .as_deref()
+                            .unwrap_or_else(|| t("desktop.node.relay_custom"));
+                        let addrs = snap.observed_public_addrs.to_string();
                         (
                             true,
-                            "系统服务就绪 · 自建中继已连".to_owned(),
-                            format!(
-                                "Windows 后台系统服务在线（支持息屏唤醒/锁屏解锁/UAC）\n自定义私有中继已连通：{host}（直连候选 {} 个）\n点击复制本机 EndpointId：{}",
-                                snap.observed_public_addrs,
-                                endpoint_id.as_str()
+                            t("desktop.node.service_ready_custom").to_owned(),
+                            tf(
+                                "desktop.node.service_ready_custom_detail",
+                                &[
+                                    ("host", host),
+                                    ("addrs", &addrs),
+                                    ("endpoint_id", endpoint_id.as_str()),
+                                ],
                             ),
                         )
                     } else if let Some(err) = snap.relay_last_error {
                         (
                             false,
-                            "系统服务 · 自建中继重试中".to_owned(),
-                            format!(
-                                "后台系统服务在线，自定义中继连接失败：{err}\n本机 EndpointId：{}",
-                                endpoint_id.as_str()
+                            t("desktop.node.service_custom_retrying").to_owned(),
+                            tf(
+                                "desktop.node.service_custom_retrying_detail",
+                                &[("error", &err), ("endpoint_id", endpoint_id.as_str())],
                             ),
                         )
                     } else {
                         (
                             true,
-                            "系统服务就绪 · 连接自建中继…".to_owned(),
-                            format!(
-                                "Windows 后台系统服务在线，正在连接自定义中继\n本机 EndpointId：{}",
-                                endpoint_id.as_str()
+                            t("desktop.node.service_connecting_custom").to_owned(),
+                            tf(
+                                "desktop.node.service_connecting_custom_detail",
+                                &[("endpoint_id", endpoint_id.as_str())],
                             ),
                         )
                     }
@@ -241,8 +264,11 @@ impl DesktopUiBridge {
         if self.runtime.endpoint.is_closed() {
             return LocalNodeStatus {
                 ready: false,
-                path_summary: "P2P 节点离线".to_owned(),
-                detail_tooltip: format!("本机 EndpointId：{}", endpoint_id.as_str()),
+                path_summary: t("desktop.node.p2p_offline").to_owned(),
+                detail_tooltip: tf(
+                    "desktop.node.local_endpoint_tooltip",
+                    &[("endpoint_id", endpoint_id.as_str())],
+                ),
                 endpoint_id,
             };
         }
@@ -252,72 +278,86 @@ impl DesktopUiBridge {
         let (ready, path_summary, detail_tooltip) = match policy {
             RelayPolicy::Disabled => (
                 true,
-                "P2P 就绪 · 仅直连".to_owned(),
-                format!(
-                    "已禁用公网中继（仅可达地址直连）\n本机 EndpointId：{}",
-                    endpoint_id.as_str()
+                t("desktop.node.p2p_ready_direct").to_owned(),
+                tf(
+                    "desktop.node.p2p_ready_direct_detail",
+                    &[("endpoint_id", endpoint_id.as_str())],
                 ),
             ),
             RelayPolicy::DefaultN0 => {
                 if relay.connected {
-                    let host = relay.home_relay_url.as_deref().unwrap_or("N0 默认中继");
+                    let host = relay
+                        .home_relay_url
+                        .as_deref()
+                        .unwrap_or_else(|| t("desktop.node.relay_default_n0"));
+                    let addrs = relay.observed_public_addrs.to_string();
                     (
                         true,
-                        "P2P 就绪 · N0 中继已连".to_owned(),
-                        format!(
-                            "公网 N0 中继已连通：{host}（已探测公网直连候选 {} 个）\n点击复制本机 EndpointId：{}",
-                            relay.observed_public_addrs,
-                            endpoint_id.as_str()
+                        t("desktop.node.p2p_ready_n0").to_owned(),
+                        tf(
+                            "desktop.node.p2p_ready_n0_detail",
+                            &[
+                                ("host", host),
+                                ("addrs", &addrs),
+                                ("endpoint_id", endpoint_id.as_str()),
+                            ],
                         ),
                     )
                 } else if let Some(err) = relay.last_error {
                     (
                         false,
-                        "N0 中继未连通 · 可尝试直连".to_owned(),
-                        format!(
-                            "未能连接海外默认 N0 公共中继：{err}\n跨家庭网建议在「设置 → 网络」改用自建中继\n本机 EndpointId：{}",
-                            endpoint_id.as_str()
+                        t("desktop.node.p2p_n0_disconnected").to_owned(),
+                        tf(
+                            "desktop.node.p2p_n0_disconnected_detail",
+                            &[("error", &err), ("endpoint_id", endpoint_id.as_str())],
                         ),
                     )
                 } else {
                     (
                         false,
-                        "正在连接 N0 公共中继…".to_owned(),
-                        format!(
-                            "正在后台探测海外 N0 公共中继\n本机 EndpointId：{}",
-                            endpoint_id.as_str()
+                        t("desktop.node.p2p_connecting_n0").to_owned(),
+                        tf(
+                            "desktop.node.p2p_connecting_n0_detail",
+                            &[("endpoint_id", endpoint_id.as_str())],
                         ),
                     )
                 }
             }
             RelayPolicy::Custom(_) => {
                 if relay.connected {
-                    let host = relay.home_relay_url.as_deref().unwrap_or("自定义中继");
+                    let host = relay
+                        .home_relay_url
+                        .as_deref()
+                        .unwrap_or_else(|| t("desktop.node.relay_custom"));
+                    let addrs = relay.observed_public_addrs.to_string();
                     (
                         true,
-                        "P2P 就绪 · 自建中继已连".to_owned(),
-                        format!(
-                            "自定义私有中继已连通：{host}（已探测公网直连候选 {} 个）\n点击复制本机 EndpointId：{}",
-                            relay.observed_public_addrs,
-                            endpoint_id.as_str()
+                        t("desktop.node.p2p_ready_custom").to_owned(),
+                        tf(
+                            "desktop.node.p2p_ready_custom_detail",
+                            &[
+                                ("host", host),
+                                ("addrs", &addrs),
+                                ("endpoint_id", endpoint_id.as_str()),
+                            ],
                         ),
                     )
                 } else if let Some(err) = relay.last_error {
                     (
                         false,
-                        "自建中继未连通 · 重试中".to_owned(),
-                        format!(
-                            "自定义中继连接失败：{err}\n本机 EndpointId：{}",
-                            endpoint_id.as_str()
+                        t("desktop.node.p2p_custom_retrying").to_owned(),
+                        tf(
+                            "desktop.node.p2p_custom_retrying_detail",
+                            &[("error", &err), ("endpoint_id", endpoint_id.as_str())],
                         ),
                     )
                 } else {
                     (
                         false,
-                        "正在连接自建中继…".to_owned(),
-                        format!(
-                            "正在连接自定义私有中继\n本机 EndpointId：{}",
-                            endpoint_id.as_str()
+                        t("desktop.node.p2p_connecting_custom").to_owned(),
+                        tf(
+                            "desktop.node.p2p_connecting_custom_detail",
+                            &[("endpoint_id", endpoint_id.as_str())],
                         ),
                     )
                 }
@@ -335,7 +375,7 @@ impl DesktopUiBridge {
     /// 发送局域网 WoL 幻数据包唤醒目标设备；仅在后台执行器运行并返回真实发送错误。
     pub(super) fn wake_device_impl(&self, device_id: DeviceId) -> Result<(), String> {
         if is_real_gui_thread() {
-            return Err("设备局域网唤醒需在后台执行器中运行，请稍后重试".to_owned());
+            return Err(t("desktop.device.wake_requires_background").to_owned());
         }
         let rt = Arc::clone(&self.runtime);
         await_off_gui(
@@ -343,9 +383,10 @@ impl DesktopUiBridge {
             Duration::from_secs(5),
             async move {
                 let (device, _, _) = resolve_device_for_action(&rt, device_id).await?;
-                let wol = device.wol.as_ref().ok_or_else(|| {
-                    "该设备尚未记录 WoL MAC 地址，无法发送局域网唤醒包".to_string()
-                })?;
+                let wol = device
+                    .wol
+                    .as_ref()
+                    .ok_or_else(|| t("desktop.device.wol_mac_missing").to_owned())?;
                 rt.directory.wake_wol(wol).await.map_err(|e| e.to_string())
             },
         )
@@ -359,7 +400,7 @@ impl DesktopUiBridge {
         context: DeviceActionContext,
     ) -> Result<Device, String> {
         if is_real_gui_thread() {
-            return Err("设备重命名需在后台执行器中运行，请稍后重试".to_owned());
+            return Err(t("desktop.device.rename_requires_background").to_owned());
         }
         let rt = Arc::clone(&self.runtime);
         await_off_gui(
@@ -402,7 +443,7 @@ impl DesktopUiBridge {
     /// 切换设备收藏：账号设备仅按账号投影值 PATCH `favorite`；本地收藏标记显式本地来源。
     pub(super) fn toggle_favorite_impl(&self, device_id: DeviceId) -> Result<Device, String> {
         if is_real_gui_thread() {
-            return Err("设备收藏变更需在后台执行器中运行，请稍后重试".to_owned());
+            return Err(t("desktop.device.favorite_requires_background").to_owned());
         }
         let rt = Arc::clone(&self.runtime);
         await_off_gui(
@@ -448,7 +489,7 @@ impl DesktopUiBridge {
         context: DeviceActionContext,
     ) -> Result<(), String> {
         if is_real_gui_thread() {
-            return Err("删除设备需在后台执行器中运行，请稍后重试".to_owned());
+            return Err(t("desktop.device.delete_requires_background").to_owned());
         }
         let rt = Arc::clone(&self.runtime);
         await_off_gui(
@@ -489,7 +530,7 @@ impl DesktopUiBridge {
         context: DeviceActionContext,
     ) -> Result<Device, String> {
         if is_real_gui_thread() {
-            return Err("配置设备 WoL 需在后台执行器中运行，请稍后重试".to_owned());
+            return Err(t("desktop.device.wol_config_requires_background").to_owned());
         }
         let rt = Arc::clone(&self.runtime);
         await_off_gui(
@@ -536,7 +577,7 @@ impl DesktopUiBridge {
     /// 显式重新绑定本机主机；委派模式通过系统服务会话 IPC 传递一次性授权。
     pub(super) fn rebind_local_host_impl(&self) -> Result<(), String> {
         if is_real_gui_thread() {
-            return Err("重新绑定本机需在后台执行器中运行，请稍后重试".to_owned());
+            return Err(t("desktop.device.rebind_requires_background").to_owned());
         }
         let rt = Arc::clone(&self.runtime);
         // 必须严格大于系统服务 IPC 的 15s 重绑定预算，避免桌面端先于服务端真实确认超时。
@@ -554,7 +595,7 @@ impl DesktopUiBridge {
         preset: QuickLaunchPreset,
     ) -> Result<Device, String> {
         if is_real_gui_thread() {
-            return Err("设备预设修改需在后台执行器中运行，请稍后重试".to_owned());
+            return Err(t("desktop.device.preset_requires_background").to_owned());
         }
         let rt = Arc::clone(&self.runtime);
         await_off_gui(
@@ -588,13 +629,13 @@ impl DesktopUiBridge {
         let session = self
             .runtime
             .find_viewer_session_for_effective_device(device_id)
-            .ok_or_else(|| "请先建立该设备的远程桌面会话再执行电源指令".to_owned())?;
+            .ok_or_else(|| t("desktop.device.power_requires_session").to_owned())?;
         if session.snapshot().access_mode == AccessMode::ViewOnly {
-            return Err("当前为观看模式，禁止执行远端电源指令".to_owned());
+            return Err(t("desktop.device.power_forbidden_view_only").to_owned());
         }
         let transport = session
             .active_transport()
-            .ok_or_else(|| "当前会话尚未连接".to_owned())?;
+            .ok_or_else(|| t("desktop.device.session_not_connected").to_owned())?;
         self.runtime.runtime_handle.spawn(async move {
             if let Err(err) = transport
                 .send_control(&ControlMessage::PowerAction(action))
@@ -614,7 +655,7 @@ impl DesktopUiBridge {
             .active_sessions_for_device(device_id, &target_ep)
             .into_iter()
             .last()
-            .ok_or_else(|| "当前未找到该设备的活跃远控窗口".to_owned())?;
+            .ok_or_else(|| t("desktop.device.active_window_not_found").to_owned())?;
         let _ = self
             .runtime
             .window_command_sender()
@@ -637,7 +678,7 @@ impl DesktopUiBridge {
             .runtime
             .force_evict_file_transport_for_device(device_id);
         if sessions.is_empty() && evicted_lightweight == 0 {
-            return Err("当前无活跃远控会话可断开".to_owned());
+            return Err(t("desktop.device.no_active_sessions").to_owned());
         }
         let tx = self.runtime.window_command_sender();
         for session in sessions {
@@ -647,7 +688,7 @@ impl DesktopUiBridge {
             self.runtime.runtime_handle.spawn(async move {
                 let _ = session
                     .disconnect_and_stop(
-                        "用户从主控制台断开全部远控会话",
+                        t("desktop.device.disconnect_reason_console"),
                         ShutdownDeadline::from_timeout(Duration::from_secs(3)),
                     )
                     .await;

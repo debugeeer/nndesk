@@ -22,7 +22,7 @@ pub(super) fn render_tab_context_menu(
     theme: ThemeTokens,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
-    let mut panel = popup_surface(theme, px(208.0));
+    let mut panel = popup_surface(theme, px(244.0));
 
     if multi_display {
         if is_detached {
@@ -31,7 +31,7 @@ pub(super) fn render_tab_context_menu(
                     "tab-ctx-merge",
                     theme,
                     IconName::Columns2,
-                    "合并回主窗口",
+                    crate::i18n::t("session.topbar.merge_to_main"),
                     None,
                     false,
                     false,
@@ -49,7 +49,7 @@ pub(super) fn render_tab_context_menu(
                     "tab-ctx-detach",
                     theme,
                     IconName::SquareArrowOutUpRight,
-                    "拆分为独立副屏窗口",
+                    crate::i18n::t("session.topbar.split_to_window"),
                     None,
                     false,
                     false,
@@ -68,7 +68,7 @@ pub(super) fn render_tab_context_menu(
                 "tab-ctx-single-hint",
                 theme,
                 IconName::Info,
-                "新建虚拟屏后可多屏分窗",
+                crate::i18n::t("session.topbar.single_tab_hint"),
                 None,
                 false,
                 false,
@@ -79,7 +79,7 @@ pub(super) fn render_tab_context_menu(
                 view.dismiss_menus_restoring_capture(window, cx);
                 view.show_banner_with_tone(
                     BannerTone::Info,
-                    "当前仅 1 块屏幕，点击右侧 [+] 新建扩展虚拟屏后即可拆分为独立副屏窗口",
+                    crate::i18n::t("session.topbar.single_tab_hint_toast"),
                     cx,
                 );
             })),
@@ -93,9 +93,9 @@ pub(super) fn render_tab_context_menu(
                 theme,
                 IconName::Trash,
                 if is_super_screen {
-                    "退出独占虚拟屏"
+                    crate::i18n::t("session.control_center.display_exit_exclusive")
                 } else {
-                    "销毁此虚拟屏"
+                    crate::i18n::t("session.topbar.destroy_virtual")
                 },
                 None,
                 false,

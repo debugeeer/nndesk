@@ -369,7 +369,7 @@ impl MainConsoleView {
         };
         let next_name = self.rename_device_input.read(cx).value().trim().to_owned();
         if next_name.is_empty() {
-            self.rename_error = Some("设备名称不能为空".to_owned());
+            self.rename_error = Some(crate::i18n::t("console.modal.rename_empty_error").to_owned());
             cx.notify();
             return;
         }
@@ -398,7 +398,10 @@ impl MainConsoleView {
                         }
                         view.show_notice(
                             NoticeKind::Success,
-                            format!("已重命名为「{}」", updated.name),
+                            crate::i18n::tf(
+                                "console.modal.renamed_notice",
+                                &[("name", &updated.name)],
+                            ),
                             cx,
                         );
                     }
@@ -545,7 +548,7 @@ fn render_confirm_modal(
                     Button::new(cancel_id)
                         .small()
                         .disabled(confirm_disabled)
-                        .label("取消")
+                        .label(crate::i18n::t("console.modal.cancel"))
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.close_modal(cx);
                         })),
@@ -582,7 +585,7 @@ pub fn render_console_modal(
                     theme,
                     IconName::Pencil,
                     theme.accent,
-                    "重命名设备",
+                    crate::i18n::t("console.modal.rename_title"),
                     "modal-rename-close",
                     busy,
                     cx,
@@ -591,7 +594,7 @@ pub fn render_console_modal(
                     div()
                         .text_size(theme.text_xs)
                         .text_color(theme.muted)
-                        .child("按回车保存修改，按 Esc 或点击右上角关闭按钮取消。"),
+                        .child(crate::i18n::t("console.modal.rename_hint")),
                 )
                 .child(
                     Input::new(&view.rename_device_input)
@@ -621,7 +624,7 @@ pub fn render_console_modal(
                             Button::new("modal-rename-cancel")
                                 .small()
                                 .disabled(busy)
-                                .label("取消")
+                                .label(crate::i18n::t("console.modal.cancel"))
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.close_modal(cx);
                                 })),
@@ -631,7 +634,11 @@ pub fn render_console_modal(
                                 .primary()
                                 .small()
                                 .disabled(busy)
-                                .label(if busy { "保存中…" } else { "保存" })
+                                .label(if busy {
+                                    crate::i18n::t("console.modal.saving")
+                                } else {
+                                    crate::i18n::t("console.modal.save")
+                                })
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     view.submit_rename_device(target_id, cx);
                                 })),
@@ -649,7 +656,7 @@ pub fn render_console_modal(
                     theme,
                     IconName::Pencil,
                     theme.accent,
-                    "修改本机名称",
+                    crate::i18n::t("console.modal.rename_local_title"),
                     "modal-rename-local-close",
                     busy,
                     cx,
@@ -658,7 +665,7 @@ pub fn render_console_modal(
                     div()
                         .text_size(theme.text_xs)
                         .text_color(theme.muted)
-                        .child("修改后将同步更新本机协助名片、局域网广播与云端设备列表。"),
+                        .child(crate::i18n::t("console.modal.rename_local_hint")),
                 )
                 .child(
                     Input::new(&view.rename_device_input)
@@ -688,7 +695,7 @@ pub fn render_console_modal(
                             Button::new("modal-rename-local-cancel")
                                 .small()
                                 .disabled(busy)
-                                .label("取消")
+                                .label(crate::i18n::t("console.modal.cancel"))
                                 .on_click(cx.listener(|view, _, _, cx| view.close_modal(cx))),
                         )
                         .child(
@@ -696,7 +703,11 @@ pub fn render_console_modal(
                                 .primary()
                                 .small()
                                 .disabled(busy)
-                                .label(if busy { "保存中…" } else { "保存" })
+                                .label(if busy {
+                                    crate::i18n::t("console.modal.saving")
+                                } else {
+                                    crate::i18n::t("console.modal.save")
+                                })
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.submit_rename_local_device(cx);
                                 })),
@@ -713,23 +724,23 @@ pub fn render_console_modal(
             let display_name = device_name.clone();
             let delete_busy = view.delete_busy;
             let confirmation_copy = if context.signed_in && context.account_scope.is_some() {
-                "删除后将从当前账号的所有设备列表移除，如需恢复请在目标电脑上重新绑定。"
+                crate::i18n::t("console.modal.delete_cloud_body")
             } else {
-                "删除后将从本机移除，并同时删除关联的预设与快速应用，此操作不可恢复。"
+                crate::i18n::t("console.modal.delete_local_body")
             };
             render_confirm_modal(
                 theme,
                 px(384.0),
                 theme.danger,
-                "删除设备",
+                crate::i18n::t("console.modal.delete_title"),
                 confirmation_copy,
                 "modal-del-close",
                 "modal-del-cancel",
                 "modal-del-confirm",
                 if delete_busy {
-                    "删除中…"
+                    crate::i18n::t("console.modal.deleting")
                 } else {
-                    "确认删除"
+                    crate::i18n::t("console.modal.delete_confirm")
                 },
                 delete_busy,
                 cx.listener(move |view, _, _, cx| {
@@ -740,7 +751,7 @@ pub fn render_console_modal(
                         view.close_modal(cx);
                         view.show_notice(
                             NoticeKind::Info,
-                            "该设备正在远控中，请先断开远控后再删除",
+                            crate::i18n::t("console.device_detail.delete_in_session_notice"),
                             cx,
                         );
                         return;
@@ -781,7 +792,10 @@ pub fn render_console_modal(
                                     view.refresh_snapshots(cx);
                                     view.show_notice(
                                         NoticeKind::Info,
-                                        format!("已删除设备「{notice_name}」"),
+                                        crate::i18n::tf(
+                                            "console.modal.deleted_notice",
+                                            &[("name", &notice_name)],
+                                        ),
                                         cx,
                                     );
                                 }
@@ -808,40 +822,37 @@ pub fn render_console_modal(
             let power_action = *action;
             let (title, body, confirm_label, done_msg) = match power_action {
                 RemotePowerAction::Restart => (
-                    "确认重启远端设备",
-                    format!(
-                        "即将向「{device_name}」下发系统重启指令，远端未保存的工作可能会丢失并中断当前远控连接。"
-                    ),
-                    "确认重启",
-                    "已向远端下发重启指令",
+                    crate::i18n::t("console.modal.power_restart_title"),
+                    crate::i18n::tf("console.modal.power_restart_body", &[("name", device_name)]),
+                    crate::i18n::t("console.modal.power_restart_confirm"),
+                    crate::i18n::t("console.modal.power_restart_done"),
                 ),
                 RemotePowerAction::Shutdown => (
-                    "确认关闭远端设备",
-                    format!(
-                        "即将向「{device_name}」下发关机指令，关机后需物理开机或通过局域网唤醒 (WoL) 才能重新连接。"
+                    crate::i18n::t("console.modal.power_shutdown_title"),
+                    crate::i18n::tf(
+                        "console.modal.power_shutdown_body",
+                        &[("name", device_name)],
                     ),
-                    "确认关机",
-                    "已向远端下发关机指令",
+                    crate::i18n::t("console.modal.power_shutdown_confirm"),
+                    crate::i18n::t("console.modal.power_shutdown_done"),
                 ),
                 RemotePowerAction::LockScreen => (
-                    "确认锁定远端屏幕",
-                    format!("即将锁定「{device_name}」的操作系统桌面。"),
-                    "确认锁屏",
-                    "已向远端下发锁屏指令",
+                    crate::i18n::t("console.modal.power_lock_title"),
+                    crate::i18n::tf("console.modal.power_lock_body", &[("name", device_name)]),
+                    crate::i18n::t("console.modal.power_lock_confirm"),
+                    crate::i18n::t("console.modal.power_lock_done"),
                 ),
                 RemotePowerAction::SignOut => (
-                    "确认注销远端会话",
-                    format!(
-                        "即将注销「{device_name}」当前操作系统登录会话，未保存的应用数据可能丢失。"
-                    ),
-                    "确认注销",
-                    "已向远端下发注销指令",
+                    crate::i18n::t("console.modal.power_signout_title"),
+                    crate::i18n::tf("console.modal.power_signout_body", &[("name", device_name)]),
+                    crate::i18n::t("console.modal.power_signout_confirm"),
+                    crate::i18n::t("console.modal.power_signout_done"),
                 ),
                 RemotePowerAction::SendCtrlAltDel => (
-                    "确认发送 Ctrl+Alt+Del",
-                    format!("即将向「{device_name}」发送安全组合键 Ctrl+Alt+Del。"),
-                    "确认发送",
-                    "已发送 Ctrl+Alt+Del",
+                    crate::i18n::t("console.modal.power_cad_title"),
+                    crate::i18n::tf("console.modal.power_cad_body", &[("name", device_name)]),
+                    crate::i18n::t("console.modal.power_cad_confirm"),
+                    crate::i18n::t("console.modal.power_cad_done"),
                 ),
             };
             render_confirm_modal(
@@ -894,20 +905,20 @@ pub fn render_console_modal(
         }
         ConsoleModal::ConfirmDisableHostService => {
             let body = if view.host_service_status.delegated_active {
-                "停用并卸载 Windows 后台系统服务后，本机将切回普通模式运行。锁屏远程解锁、息屏唤醒与 UAC 管理员窗口控制将不可用，关闭应用后也无法无人值守连接。需要管理员权限确认，完成后应用会自动重启。"
+                crate::i18n::t("console.modal.disable_service_body_delegated")
             } else {
-                "停用并卸载 Windows 后台系统服务后，本机将切回普通模式运行。锁屏远程解锁、息屏唤醒与 UAC 管理员窗口控制将不可用，关闭应用后也无法无人值守连接。需要管理员权限确认。"
+                crate::i18n::t("console.modal.disable_service_body")
             };
             render_confirm_modal(
                 theme,
                 px(384.0),
                 theme.warning,
-                "停用后台系统服务？",
+                crate::i18n::t("console.modal.disable_service_title"),
                 body,
                 "modal-disable-service-close",
                 "modal-disable-service-cancel",
                 "modal-disable-service-confirm",
-                "停用服务",
+                crate::i18n::t("console.modal.disable_service_confirm"),
                 view.host_service_busy.is_some(),
                 cx.listener(|view, _, window, cx| {
                     view.close_modal(cx);
@@ -921,20 +932,20 @@ pub fn render_console_modal(
         } => {
             let fallback = *fallback_to_pin_only;
             let body = if fallback {
-                "当前外部验证方式为「仅无人值守密码」。清除密码后，将自动切换为「仅临时验证码」以防外部设备无法验证连接。"
+                crate::i18n::t("console.modal.clear_unattended_body_fallback")
             } else {
-                "清除后，外部设备将无法使用固定无人值守密码连接本机。"
+                crate::i18n::t("console.modal.clear_unattended_body")
             };
             render_confirm_modal(
                 theme,
                 px(384.0),
                 theme.warning,
-                "清除无人值守密码？",
+                crate::i18n::t("console.modal.clear_unattended_title"),
                 body,
                 "modal-clear-unattended-close",
                 "modal-clear-unattended-cancel",
                 "modal-clear-unattended-confirm",
-                "清除密码",
+                crate::i18n::t("console.modal.clear_unattended_confirm"),
                 view.unattended_password_pending.is_some(),
                 cx.listener(move |view, _, window, cx| {
                     view.close_modal(cx);

@@ -13,23 +13,9 @@ use crate::{
     session::{capabilities::localize_permission_label, input_bridge::current_local_os},
 };
 
-/// 已暂停外部接入时在凭证卡顶部展示的统一安全提示文案。
-const PAUSED_BANNER_TEXT: &str = "外部临时验证码与无人值守密码已暂停，仅已授权的受信任设备可连接本机；本机票据仅提供直连地址与节点身份，不包含访问授权";
-
 /// 暂停外部接入时复制票据的成功提示，明确票据只用于离线寻址而非授权。
 pub const PAUSED_TICKET_COPY_SUCCESS_NOTICE: &str =
     "已复制本机票据，仅用于已信任/同账号设备寻址；外部接入当前已暂停";
-
-/// 协助凭证尚未生成或仍为占位值时点击复制统一提示文案。
-pub(super) const CREDENTIAL_NOT_READY_NOTICE: &str = "当前协助凭证尚未就绪，请稍候";
-
-/// 委派模式下后台系统服务尚未收敛就绪时，点击复制/刷新动作的统一拦截提示文案。
-const HOST_SERVICE_CONNECTING_NOTICE: &str =
-    "后台系统服务正在连接或同步配置，就绪前暂不可操作协助凭证";
-const HOST_SERVICE_OFFLINE_NOTICE: &str = "后台系统服务当前未运行，请先恢复服务运行";
-const HOST_SERVICE_DISCONNECTED_NOTICE: &str =
-    "后台系统服务连接异常或端点校验未通过，请等待重连或前往「设置 → 常规」重试";
-const PAUSED_ACTION_NOTICE: &str = "已暂停外部设备接入，暂不可操作协助凭证";
 
 /// 左卡标题栏状态胶囊的语义色调，严格映射 `ThemeTokens` 中的强调、警告与中性令牌。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -126,7 +112,7 @@ pub fn copy_guard_rejection_notice(
     host_service: &HostServiceStatusSnapshot,
 ) -> Option<&'static str> {
     if !allow_incoming {
-        return Some(PAUSED_ACTION_NOTICE);
+        return Some(crate::i18n::t("console.assist_local.paused_action_notice"));
     }
     ticket_copy_guard_rejection_notice(host_service)
 }
@@ -140,9 +126,15 @@ pub fn ticket_copy_guard_rejection_notice(
 ) -> Option<&'static str> {
     match classify_delegated_host_readiness(host_service) {
         DelegatedHostReadiness::NotDelegated | DelegatedHostReadiness::Ready => None,
-        DelegatedHostReadiness::Connecting => Some(HOST_SERVICE_CONNECTING_NOTICE),
-        DelegatedHostReadiness::Offline => Some(HOST_SERVICE_OFFLINE_NOTICE),
-        DelegatedHostReadiness::Disconnected => Some(HOST_SERVICE_DISCONNECTED_NOTICE),
+        DelegatedHostReadiness::Connecting => Some(crate::i18n::t(
+            "console.assist_local.host_service_connecting_notice",
+        )),
+        DelegatedHostReadiness::Offline => Some(crate::i18n::t(
+            "console.assist_local.host_service_offline_notice",
+        )),
+        DelegatedHostReadiness::Disconnected => Some(crate::i18n::t(
+            "console.assist_local.host_service_disconnected_notice",
+        )),
     }
 }
 
@@ -192,86 +184,100 @@ pub fn describe_local_assist_card(
         primary_button_label,
     ) = match auth_mode {
         AssistAuthMode::PinOnly => (
-            "可被接入",
+            crate::i18n::t("console.assist_local.status_ready"),
             LocalAssistStatusTone::Ready,
             true,
             None,
             false,
             false,
             LocalAssistPrimaryAction::CopyShareBundle,
-            "复制分享口令",
+            crate::i18n::t("console.assist_local.btn_copy_share_bundle"),
         ),
         AssistAuthMode::Both => (
-            "可被接入",
+            crate::i18n::t("console.assist_local.status_ready"),
             LocalAssistStatusTone::Ready,
             true,
             Some(if unattended_configured {
-                "同时支持无人值守密码"
+                crate::i18n::t("console.assist_local.both_unattended_set")
             } else {
-                "未设无人值守密码"
+                crate::i18n::t("console.assist_local.both_unattended_unset")
             }),
             false,
             false,
             LocalAssistPrimaryAction::CopyShareBundle,
-            "复制分享口令",
+            crate::i18n::t("console.assist_local.btn_copy_share_bundle"),
         ),
         AssistAuthMode::UnattendedOnly => {
             if unattended_configured {
                 (
-                    "可被接入",
+                    crate::i18n::t("console.assist_local.status_ready"),
                     LocalAssistStatusTone::Ready,
                     false,
                     None,
                     true,
                     true,
                     LocalAssistPrimaryAction::CopyTicketOnly,
-                    "复制协助票据",
+                    crate::i18n::t("console.assist_local.btn_copy_ticket"),
                 )
             } else {
                 (
-                    "待设密码",
+                    crate::i18n::t("console.assist_local.status_need_password"),
                     LocalAssistStatusTone::Warning,
                     false,
                     None,
                     true,
                     false,
                     LocalAssistPrimaryAction::GoToSecuritySettings,
-                    "前往安全设置",
+                    crate::i18n::t("console.assist_local.btn_goto_security"),
                 )
             }
         }
     };
 
     let (status_tag, status_tone, host_service_banner_text) = if !allow_incoming {
-        ("已暂停", LocalAssistStatusTone::Muted, None)
+        (
+            crate::i18n::t("console.assist_local.status_paused"),
+            LocalAssistStatusTone::Muted,
+            None,
+        )
     } else if !host_service_ready {
         match readiness {
             DelegatedHostReadiness::Connecting => {
                 let banner = if host_service.starting {
-                    "后台系统服务正在启动，就绪前暂不可复制或使用协助凭证"
+                    crate::i18n::t("console.assist_local.banner_service_starting")
                 } else if host_service.ipc_online
                     && host_service.desired_config_revision > host_service.synced_config_revision
                 {
-                    "后台系统服务正在同步最新配置，就绪前暂不可复制或使用协助凭证"
+                    crate::i18n::t("console.assist_local.banner_service_syncing")
                 } else {
-                    "后台系统服务正在建立控制连接，就绪前暂不可复制或使用协助凭证"
+                    crate::i18n::t("console.assist_local.banner_service_connecting")
                 };
-                ("服务连接中", LocalAssistStatusTone::Muted, Some(banner))
+                (
+                    crate::i18n::t("console.assist_local.status_service_connecting"),
+                    LocalAssistStatusTone::Muted,
+                    Some(banner),
+                )
             }
             DelegatedHostReadiness::Offline => {
                 let banner = if host_service.stopping {
-                    "后台系统服务正在停用，完成前无法接收外部接入或复制有效协助凭证"
+                    crate::i18n::t("console.assist_local.banner_service_stopping")
                 } else if host_service.supported && !host_service.installed {
-                    "后台系统服务已卸载，请重启 nnDesk 切回普通模式后再分享协助凭证"
+                    crate::i18n::t("console.assist_local.banner_service_uninstalled")
                 } else {
-                    "后台系统服务当前未运行，请在「设置 → 常规」启动服务后再分享协助凭证"
+                    crate::i18n::t("console.assist_local.banner_service_stopped")
                 };
-                ("服务离线", LocalAssistStatusTone::Warning, Some(banner))
+                (
+                    crate::i18n::t("console.assist_local.status_service_offline"),
+                    LocalAssistStatusTone::Warning,
+                    Some(banner),
+                )
             }
             DelegatedHostReadiness::Disconnected => (
-                "服务断开",
+                crate::i18n::t("console.assist_local.status_service_disconnected"),
                 LocalAssistStatusTone::Warning,
-                Some("后台系统服务连接异常或端点校验未通过，请等待重连或在「设置 → 常规」重试连接"),
+                Some(crate::i18n::t(
+                    "console.assist_local.banner_service_disconnected",
+                )),
             ),
             DelegatedHostReadiness::NotDelegated | DelegatedHostReadiness::Ready => {
                 unreachable!("host_service_ready == false 仅覆盖未就绪委派态")
@@ -326,7 +332,7 @@ pub fn describe_local_assist_card(
         paused_banner_text: if allow_incoming {
             ""
         } else {
-            PAUSED_BANNER_TEXT
+            crate::i18n::t("console.assist_local.paused_banner_text")
         },
         show_temp_pin_block,
         temp_pin_secondary_note,
@@ -366,7 +372,11 @@ pub fn permission_banner_summary(state: &PlatformPermissionState) -> Option<(Str
         }
     }
     // 旧版 guidance 可能直接拼接 input_injection 等内部键；为保证 UI 零泄漏，这里不复用它。
-    let summary = format!("需授予系统权限（{}）后方可被远控", labels.join("、"));
+    let sep = crate::i18n::t("console.assist_local.permission_list_sep");
+    let summary = crate::i18n::tf(
+        "console.assist_local.permission_banner_summary",
+        &[("labels", &labels.join(sep))],
+    );
     Some((summary, primary))
 }
 
@@ -376,10 +386,8 @@ pub fn permission_banner_summary(state: &PlatformPermissionState) -> Option<(Str
 /// 将 macOS 升级恢复指引独立收口于点击「去授权」后的即时提示，既保持安全隔离又确保用户可见。
 pub fn permission_settings_opened_notice_for(os: DeviceOs) -> &'static str {
     match os {
-        DeviceOs::MacOs => {
-            "已打开系统权限设置。若升级后权限失效，请移除旧的 nnDesk 条目，重新添加并授权当前应用，然后重启 nnDesk。"
-        }
-        _ => "已打开系统权限设置，授权完成后将自动就绪",
+        DeviceOs::MacOs => crate::i18n::t("console.assist_local.permission_opened_macos"),
+        _ => crate::i18n::t("console.assist_local.permission_opened_other"),
     }
 }
 
@@ -394,9 +402,16 @@ pub(super) fn temp_pin_header_note(
     secondary_note: Option<&'static str>,
 ) -> String {
     let base = match policy {
-        PinRotationPolicy::EveryMinutes(mins) => format!("每 {mins} 分钟自动轮换 · 端到端加密"),
-        PinRotationPolicy::PerSession => "单次连接后自动轮换 · 端到端加密".to_owned(),
-        PinRotationPolicy::Disabled => "手动刷新轮换 · 端到端加密".to_owned(),
+        PinRotationPolicy::EveryMinutes(mins) => crate::i18n::tf(
+            "console.assist_local.pin_rotation_minutes",
+            &[("mins", &mins.to_string())],
+        ),
+        PinRotationPolicy::PerSession => {
+            crate::i18n::t("console.assist_local.pin_rotation_session").to_owned()
+        }
+        PinRotationPolicy::Disabled => {
+            crate::i18n::t("console.assist_local.pin_rotation_manual").to_owned()
+        }
     };
     match secondary_note {
         Some(note) => format!("{base} · {note}"),

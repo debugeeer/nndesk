@@ -4,15 +4,20 @@
 //!
 //! @author kongweiguang
 
-use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, TitlebarOptions, WeakEntity, WindowBounds,
-    WindowOptions, component::TitleBar, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Pixels, Size, TitlebarOptions, WeakEntity,
+    WindowBounds, WindowOptions, component::TitleBar, px, size,
 };
 use nndesk_application::{ControlMessage, RemotePowerAction, ShutdownDeadline};
 use nndesk_domain::{DeviceId, SessionId};
-use nndesk_ui::{ActiveThemePreferences, FileTransferView, RemoteSessionView};
+use nndesk_ui::{ActiveThemePreferences, FileTransferView, RemoteSessionView, i18n::tf};
 use tracing::warn;
 
 use super::{
@@ -20,12 +25,16 @@ use super::{
     SESSION_HEIGHT, SESSION_MIN_HEIGHT, SESSION_MIN_WIDTH, SESSION_WIDTH, WindowRegistry,
 };
 use crate::{
+    desktop_prefs::DesktopPrefsManager,
     runtime::DesktopRuntime,
     session_bridge::DesktopSessionBridge,
+    session_window_bounds::{
+        SessionWindowSlot, TrackedSessionWindowSize, resolve_session_window_bounds,
+    },
     viewer_session::{
         LiveViewerSession, SNAPSHOT_POLL_INTERVAL_MS, should_sync_snapshot_before_frame,
     },
-    win_window_ops::SessionWindowTarget,
+    win_window_ops::{SessionWindowTarget, is_session_window_in_mini_mode},
 };
 
 /// 激活已有独立文件传输窗口；若尚未打开则按 `1040×680`（最小 `860×540`）居中创建新原生窗口。
@@ -63,7 +72,7 @@ pub(super) fn open_or_focus_file_transfer_window(
         reduce_motion: settings.reduce_motion,
     };
     let bridge = desktop_runtime.ui_bridge();
-    let title = format!("文件传输 · {device_name}");
+    let title = format_file_transfer_window_title(&device_name);
 
     let window_options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -147,6 +156,100 @@ pub(super) fn open_or_focus_file_transfer_window(
     }
 }
 
+/// 按当前全局界面语言格式化独立文件传输窗口标题。
+pub(super) fn format_file_transfer_window_title(device_name: &str) -> String {
+    tf(
+        "desktop.window.file_transfer_title",
+        &[("name", device_name)],
+    )
+}
+
+/// 按当前全局界面语言格式化主会话或拆出副屏窗口标题。
+pub(super) fn format_session_window_title(
+    device_name: &str,
+    secondary_display_id: Option<u16>,
+) -> String {
+    match secondary_display_id {
+        Some(did) => {
+            let display = (did + 1).to_string();
+            tf(
+                "desktop.window.secondary_session_title",
+                &[("name", device_name), ("display", &display)],
+            )
+        }
+        None => tf("desktop.window.session_title", &[("name", device_name)]),
+    }
+}
+
+/// 界面语言切换后刷新全部主/副屏远程会话窗口标题并触发重绘，同时回收已失效句柄。
+pub(super) fn refresh_all_session_titles_and_notify(
+    desktop_runtime: &Arc<DesktopRuntime>,
+    registry: &Rc<RefCell<WindowRegistry>>,
+    cx: &mut App,
+) {
+    let sessions: Vec<(SessionId, AnyWindowHandle, WeakEntity<RemoteSessionView>)> = registry
+        .borrow()
+        .sessions
+        .iter()
+        .map(|(sid, (handle, weak))| (*sid, *handle, weak.clone()))
+        .collect();
+    let mut dead_sessions = Vec::new();
+    for (sid, handle, weak) in sessions {
+        let title = desktop_runtime
+            .find_viewer_session_by_id(sid)
+            .map(|session| format_session_window_title(&session.device_name(), None));
+        let updated = handle.update(cx, |_, window, cx| {
+            if let Some(title) = title.as_deref() {
+                window.set_window_title(title);
+            }
+            let _ = weak.update(cx, |_, cx| cx.notify());
+            window.refresh();
+        });
+        if updated.is_err() {
+            dead_sessions.push(sid);
+        }
+    }
+    if !dead_sessions.is_empty() {
+        let mut guard = registry.borrow_mut();
+        for sid in dead_sessions {
+            guard.sessions.remove(&sid);
+        }
+    }
+
+    let secondary: Vec<(
+        (SessionId, u16),
+        AnyWindowHandle,
+        WeakEntity<RemoteSessionView>,
+    )> = registry
+        .borrow()
+        .secondary_sessions
+        .iter()
+        .map(|(key, (handle, weak))| (*key, *handle, weak.clone()))
+        .collect();
+    let mut dead_secondary = Vec::new();
+    for ((sid, did), handle, weak) in secondary {
+        let title = desktop_runtime
+            .find_viewer_session_by_id(sid)
+            .map(|session| format_session_window_title(&session.device_name(), Some(did)));
+        let updated = handle.update(cx, |_, window, cx| {
+            if let Some(title) = title.as_deref() {
+                window.set_window_title(title);
+            }
+            let _ = weak.update(cx, |_, cx| cx.notify());
+            window.refresh();
+        });
+        if updated.is_err() {
+            dead_secondary.push((sid, did));
+        }
+    }
+    if !dead_secondary.is_empty() {
+        let mut guard = registry.borrow_mut();
+        for key in dead_secondary {
+            guard.secondary_sessions.remove(&key);
+        }
+    }
+}
+
 /// 增量刷新全部已打开的文件传输独立窗口队列进度。
 pub(super) fn refresh_all_transfer_windows(registry: &Rc<RefCell<WindowRegistry>>, cx: &mut App) {
     let entries: Vec<(DeviceId, AnyWindowHandle, WeakEntity<FileTransferView>)> = registry
@@ -172,6 +275,43 @@ pub(super) fn refresh_all_transfer_windows(registry: &Rc<RefCell<WindowRegistry>
             guard.file_transfer_windows.remove(&did);
         }
     }
+}
+
+/// 幂等地在窗口关闭或实体释放时把发生变化的常规窗口尺寸投递至后台阻塞线程池落盘，避免阻塞 GPUI 主线程。
+#[allow(clippy::too_many_arguments)]
+fn persist_session_window_bounds_once(
+    persisted_once: &Cell<bool>,
+    tracker: &RefCell<TrackedSessionWindowSize>,
+    prefs: &Arc<DesktopPrefsManager>,
+    rt_handle: &tokio::runtime::Handle,
+    device_id: Option<DeviceId>,
+    session_id: SessionId,
+    secondary_display_id: Option<u16>,
+    slot: SessionWindowSlot,
+    min_size: Size<Pixels>,
+    live_bounds: Option<WindowBounds>,
+) {
+    if persisted_once.replace(true) {
+        return;
+    }
+    if let Some(bounds) = live_bounds {
+        let is_mini = is_session_window_in_mini_mode(session_id, secondary_display_id);
+        tracker
+            .borrow_mut()
+            .record_observation(bounds, is_mini, min_size);
+    }
+    let Some(did) = device_id else {
+        return;
+    };
+    let Some(next_size) = tracker.borrow().snapshot_if_changed() else {
+        return;
+    };
+    let prefs = Arc::clone(prefs);
+    rt_handle.spawn_blocking(move || {
+        if let Err(err) = prefs.save_session_window_size(did, slot, next_size) {
+            warn!(%did, ?slot, "保存远程会话窗口尺寸失败：{err}");
+        }
+    });
 }
 
 /// 为指定 `LiveViewerSession` 打开原生主会话窗口（`secondary_display_id == None`）或共享同一底层会话的独立副屏窗口（`Some(display_id)`）。
@@ -207,10 +347,7 @@ pub(super) fn open_remote_session_window(
         initial_snapshot.active_display_id = Some(did);
     }
     let session_title_name = session.device_name();
-    let title = match secondary_display_id {
-        Some(did) => format!("{session_title_name} · 显示屏 {} · nnDesk 副屏", did + 1),
-        None => format!("{session_title_name} · nnDesk 远程桌面"),
-    };
+    let title = format_session_window_title(&session_title_name, secondary_display_id);
     let bridge = DesktopSessionBridge::with_desktop_hooks_and_ui_for_display(
         Arc::clone(&session),
         secondary_display_id,
@@ -221,13 +358,51 @@ pub(super) fn open_remote_session_window(
     );
     let device_name = session_title_name;
 
+    let device_id = session.device_id();
+    let slot = match secondary_display_id {
+        Some(did) => SessionWindowSlot::Secondary { display_id: did },
+        None => SessionWindowSlot::Primary,
+    };
+    let saved_size = device_id.and_then(|did| {
+        desktop_runtime
+            .prefs
+            .remembered_session_window_size(did, slot)
+    });
+    let default_size = size(px(SESSION_WIDTH), px(SESSION_HEIGHT));
+    let min_size = size(px(SESSION_MIN_WIDTH), px(SESSION_MIN_HEIGHT));
+    let work_area = cx.primary_display().and_then(|display| {
+        let visible = display.visible_bounds();
+        let candidate = if visible.size.width.as_f32() > 0.0 && visible.size.height.as_f32() > 0.0 {
+            visible
+        } else {
+            display.bounds()
+        };
+        let w = candidate.size.width.as_f32();
+        let h = candidate.size.height.as_f32();
+        (candidate.origin.x.as_f32().is_finite()
+            && candidate.origin.y.as_f32().is_finite()
+            && w.is_finite()
+            && h.is_finite()
+            && w > 0.0
+            && h > 0.0)
+            .then_some(candidate)
+    });
+    let resolved_bounds =
+        resolve_session_window_bounds(saved_size, work_area, min_size, default_size);
+    let initial_window_bounds = if work_area.is_some() {
+        resolved_bounds
+    } else {
+        let centered = Bounds::centered(None, resolved_bounds.get_bounds().size, cx);
+        match resolved_bounds {
+            WindowBounds::Maximized(_) => WindowBounds::Maximized(centered),
+            WindowBounds::Fullscreen(_) => WindowBounds::Fullscreen(centered),
+            WindowBounds::Windowed(_) => WindowBounds::Windowed(centered),
+        }
+    };
+
     let window_options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None,
-            size(px(SESSION_WIDTH), px(SESSION_HEIGHT)),
-            cx,
-        ))),
-        window_min_size: Some(size(px(SESSION_MIN_WIDTH), px(SESSION_MIN_HEIGHT))),
+        window_bounds: Some(initial_window_bounds),
+        window_min_size: Some(min_size),
         titlebar: Some(TitlebarOptions {
             title: Some(title.into()),
             ..TitleBar::title_bar_options()
@@ -236,6 +411,8 @@ pub(super) fn open_remote_session_window(
     };
 
     let rt_for_pump = Arc::clone(&desktop_runtime);
+    let prefs_for_bounds = Arc::clone(&desktop_runtime.prefs);
+    let rt_handle_for_bounds = desktop_runtime.runtime_handle.clone();
     let session_for_err = Arc::clone(&session);
     let reg_for_cleanup = Rc::clone(registry);
 
@@ -243,7 +420,29 @@ pub(super) fn open_remote_session_window(
         let win_target =
             SessionWindowTarget::from_gpui_window(session_id, secondary_display_id, window);
         bridge.attach_window_on_gui_thread(win_target);
-        nndesk_ui::register_window_should_close(window, cx, move |_window, _cx| {
+        let bounds_tracker = Rc::new(RefCell::new(TrackedSessionWindowSize::new(
+            saved_size,
+            default_size,
+        )));
+        let persisted_once = Rc::new(Cell::new(false));
+        let tracker_for_close = Rc::clone(&bounds_tracker);
+        let once_for_close = Rc::clone(&persisted_once);
+        let prefs_for_close = Arc::clone(&prefs_for_bounds);
+        let rt_handle_for_close = rt_handle_for_bounds.clone();
+        nndesk_ui::register_window_should_close(window, cx, move |window, _cx| {
+            // 必须在窗口销毁与小窗矩形清理前采样最终边界，防止丢失最后一次缩放或误存迷你窗尺寸。
+            persist_session_window_bounds_once(
+                &once_for_close,
+                &tracker_for_close,
+                &prefs_for_close,
+                &rt_handle_for_close,
+                device_id,
+                session_id,
+                secondary_display_id,
+                slot,
+                min_size,
+                Some(window.window_bounds()),
+            );
             // 在窗口 HWND 销毁前主动清回 `PKEY_AppUserModel_ID = VT_EMPTY`，防止 Shell 属性表残留。
             crate::win_taskbar_identity::clear_session_window_taskbar_identity(&win_target);
             true
@@ -251,6 +450,42 @@ pub(super) fn open_remote_session_window(
 
         let entity =
             cx.new(|cx| RemoteSessionView::new(device_name, initial_snapshot, bridge, window, cx));
+
+        if device_id.is_some() {
+            let tracker_for_observe = Rc::clone(&bounds_tracker);
+            entity.update(cx, |_, cx| {
+                cx.observe_window_bounds(window, move |_, window, _| {
+                    let is_mini = is_session_window_in_mini_mode(session_id, secondary_display_id);
+                    tracker_for_observe.borrow_mut().record_observation(
+                        window.window_bounds(),
+                        is_mini,
+                        min_size,
+                    );
+                })
+                .detach();
+            });
+        }
+
+        let tracker_for_release = Rc::clone(&bounds_tracker);
+        let once_for_release = Rc::clone(&persisted_once);
+        let prefs_for_release = Arc::clone(&prefs_for_bounds);
+        let rt_handle_for_release = rt_handle_for_bounds.clone();
+        cx.observe_release(&entity, move |_view, _cx| {
+            // 兜底覆盖未经过 `register_window_should_close` 的编程式关闭、远端断开与快捷键关闭路径。
+            persist_session_window_bounds_once(
+                &once_for_release,
+                &tracker_for_release,
+                &prefs_for_release,
+                &rt_handle_for_release,
+                device_id,
+                session_id,
+                secondary_display_id,
+                slot,
+                min_size,
+                None,
+            );
+        })
+        .detach();
 
         let weak_view = entity.downgrade();
         let session_for_pump = Arc::clone(&session);

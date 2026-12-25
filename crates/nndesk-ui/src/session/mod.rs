@@ -247,6 +247,7 @@ pub struct RemoteSessionView {
     pub(crate) pf_local_port_input: Entity<InputState>,
     pub(crate) pf_remote_host_input: Entity<InputState>,
     pub(crate) pf_remote_port_input: Entity<InputState>,
+    pub(crate) last_locale: crate::i18n::Locale,
     pub(crate) uac_secure_desktop_warning: bool,
     pub(crate) uac_warning_dismissed: bool,
     pub(crate) uipi_elevation: InputElevationRequestTracker,
@@ -368,7 +369,11 @@ impl RemoteSessionView {
             }
         });
 
-        let pf_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("选填，如 MySQL"));
+        let last_locale = crate::i18n::current_locale();
+        let pf_name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::t("session.port_forward.name_placeholder"))
+        });
         let pf_local_port_input = cx.new(|cx| InputState::new(window, cx).placeholder("15432"));
         let pf_remote_host_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -545,6 +550,7 @@ impl RemoteSessionView {
             pf_local_port_input,
             pf_remote_host_input,
             pf_remote_port_input,
+            last_locale,
             uac_secure_desktop_warning: false,
             uac_warning_dismissed: false,
             uipi_elevation: InputElevationRequestTracker::default(),

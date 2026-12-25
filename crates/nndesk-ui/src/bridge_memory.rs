@@ -43,7 +43,7 @@ fn ensure_device_action_context(
     if state.account.device_action_context() == *expected {
         Ok(())
     } else {
-        Err("账号会话已变更，请重新打开设备操作".to_string())
+        Err(crate::i18n::t("common.memory.err_account_session_changed").to_string())
     }
 }
 
@@ -100,11 +100,16 @@ impl UiAppBridge for InMemoryUiBridge {
                 return Err(err);
             }
             if !guard.account.signed_in {
-                return Err("请先登录自建服务器账号后再重新绑定本机".to_string());
+                return Err(crate::i18n::t("common.memory.err_sign_in_before_rebind").to_string());
             }
             guard.account.local_host_unbound = false;
-            if guard.account.sync_summary.contains("本机已解绑") {
-                guard.account.sync_summary = "本机已重新绑定".to_string();
+            if guard
+                .account
+                .sync_summary
+                .contains(crate::i18n::t("common.memory.local_host_unbound_marker"))
+            {
+                guard.account.sync_summary =
+                    crate::i18n::t("common.memory.local_host_rebound").to_string();
             }
             Ok(())
         })
@@ -147,7 +152,7 @@ impl UiAppBridge for InMemoryUiBridge {
 
     fn open_session(&self, request: SessionLaunchRequest) -> Result<(), String> {
         if request.target_input.trim().is_empty() && request.device_id.is_none() {
-            return Err("请输入对端 EndpointId 或协助票据".to_owned());
+            return Err(crate::i18n::t("common.memory.err_target_empty").to_owned());
         }
         self.with_mut(|guard| {
             if let Some(device_id) = request.device_id {
@@ -205,7 +210,7 @@ impl UiAppBridge for InMemoryUiBridge {
             guard.devices.retain(|item| item.id != device_id);
             (guard.devices.len() != before)
                 .then_some(())
-                .ok_or_else(|| "未找到目标设备".to_string())
+                .ok_or_else(|| crate::i18n::t("common.memory.err_device_not_found").to_string())
         })
     }
 
@@ -226,7 +231,7 @@ impl UiAppBridge for InMemoryUiBridge {
                 .devices
                 .iter_mut()
                 .find(|item| item.id == device_id)
-                .ok_or_else(|| "未找到目标设备".to_string())?;
+                .ok_or_else(|| crate::i18n::t("common.memory.err_device_not_found").to_string())?;
             device
                 .set_wol(wol, chrono::Utc::now())
                 .map_err(|err| err.to_string())?;
@@ -296,7 +301,7 @@ impl UiAppBridge for InMemoryUiBridge {
 
     fn focus_device_session(&self, device_id: &DeviceId) -> Result<(), String> {
         if self.active_session_count(device_id) == 0 {
-            return Err("当前未找到该设备的活跃远控窗口".to_owned());
+            return Err(crate::i18n::t("common.bridge.err_no_active_device_window").to_owned());
         }
         Ok(())
     }
@@ -304,7 +309,9 @@ impl UiAppBridge for InMemoryUiBridge {
     fn disconnect_device_sessions(&self, device_id: &DeviceId) -> Result<(), String> {
         self.with_mut(|guard| {
             if guard.active_sessions.remove(device_id).unwrap_or(0) == 0 {
-                return Err("当前无活跃远控会话可断开".to_owned());
+                return Err(
+                    crate::i18n::t("common.bridge.err_no_active_session_to_disconnect").to_owned(),
+                );
             }
             Ok(())
         })
@@ -342,7 +349,9 @@ impl UiAppBridge for InMemoryUiBridge {
         invite_code: Option<&str>,
     ) -> Result<AccountSessionSnapshot, RegistrationError> {
         if password.len() < 6 {
-            return Err(RegistrationError::other("密码长度至少为 6 位"));
+            return Err(RegistrationError::other(crate::i18n::t(
+                "common.memory.err_password_too_short",
+            )));
         }
         let _normalized_invite = invite_code.map(str::trim).filter(|s| !s.is_empty());
         self.login_account(server_url, username, password)
@@ -401,7 +410,9 @@ impl UiAppBridge for InMemoryUiBridge {
             });
         }
         if trimmed.chars().count() < 6 {
-            return Err("无人值守密码长度至少需要 6 位".to_owned());
+            return Err(
+                crate::i18n::t("common.memory.err_unattended_password_too_short").to_owned(),
+            );
         }
         self.with_mut(|guard| {
             guard.unattended_password_configured = true;
@@ -497,14 +508,14 @@ impl UiAppBridge for InMemoryUiBridge {
                 .devices
                 .iter_mut()
                 .find(|device| device.id == device_id)
-                .ok_or("未找到目标设备")?;
+                .ok_or(crate::i18n::t("common.memory.err_device_not_found"))?;
             let mut draft = device.clone();
             for app in apps {
                 if app.launch_mode != mode
                     || (mode == QuickAppLaunchMode::StandaloneApp
                         && app.app_id.as_deref().is_none_or(|id| id.trim().is_empty()))
                 {
-                    return Err("应用模式不匹配或缺少远端目录标识".into());
+                    return Err(crate::i18n::t("common.memory.err_app_mode_or_id_missing").into());
                 }
                 draft
                     .upsert_quick_app(app, chrono::Utc::now())
@@ -527,7 +538,7 @@ impl UiAppBridge for InMemoryUiBridge {
                 .devices
                 .iter_mut()
                 .find(|device| device.id == device_id)
-                .ok_or("未找到目标设备")?;
+                .ok_or(crate::i18n::t("common.memory.err_device_not_found"))?;
             device
                 .reorder_quick_apps_for_mode(mode, &ordered_ids, chrono::Utc::now())
                 .map_err(|err| err.to_string())?;
@@ -546,7 +557,7 @@ impl UiAppBridge for InMemoryUiBridge {
                 .devices
                 .iter_mut()
                 .find(|device| device.id == device_id)
-                .ok_or("未找到目标设备")?;
+                .ok_or(crate::i18n::t("common.memory.err_device_not_found"))?;
             device.last_app_tab = mode;
             Ok(())
         })
@@ -575,7 +586,7 @@ impl UiAppBridge for InMemoryUiBridge {
         self.state
             .lock()
             .map(|g| g.local_hostname.clone())
-            .unwrap_or_else(|_| "本机".to_owned())
+            .unwrap_or_else(|_| crate::i18n::t("common.local_machine").to_owned())
     }
 
     fn list_local_roots(&self) -> Result<FsDirectoryListing, String> {
@@ -690,13 +701,14 @@ impl UiAppBridge for InMemoryUiBridge {
     fn install_virtual_display_driver(&self) -> Result<String, String> {
         self.with_mut(|guard| {
             if !guard.peripheral_drivers.virtual_display.can_install_bundled {
-                let err = "未检测到随包虚拟显示器驱动安装包".to_owned();
+                let err = crate::i18n::t("common.memory.err_bundled_vdd_missing").to_owned();
                 guard.peripheral_drivers.last_error = Some(err.clone());
                 return Err(err);
             }
             guard.peripheral_drivers.virtual_display.readiness = DriverReadiness::Ready;
             guard.peripheral_drivers.virtual_display.driver_label = "MttVDD".to_owned();
-            guard.peripheral_drivers.virtual_display.detail = "已就绪 · MttVDD".to_owned();
+            guard.peripheral_drivers.virtual_display.detail =
+                crate::i18n::t("common.memory.vdd_ready_detail").to_owned();
             guard.peripheral_drivers.virtual_display.can_install_bundled = false;
             guard
                 .peripheral_drivers
@@ -718,13 +730,13 @@ impl UiAppBridge for InMemoryUiBridge {
                         DriverChoiceOption {
                             id: "mtt_vdd".to_owned(),
                             label: "Virtual Display Driver (MttVDD)".to_owned(),
-                            detail: "支持动态插拔与高刷虚拟屏".to_owned(),
+                            detail: crate::i18n::t("common.memory.vdd_choice_detail").to_owned(),
                             ready: true,
                         },
                     );
             }
             guard.peripheral_drivers.last_error = None;
-            Ok("虚拟显示器驱动已安装就绪".to_owned())
+            Ok(crate::i18n::t("common.memory.vdd_installed_ok").to_owned())
         })
     }
 
@@ -735,13 +747,15 @@ impl UiAppBridge for InMemoryUiBridge {
                 .virtual_audio
                 .can_enable_steam_audio
             {
-                let err = "本机未检测到可启用的 Steam 虚拟声卡驱动".to_owned();
+                let err = crate::i18n::t("common.memory.err_steam_audio_missing").to_owned();
                 guard.peripheral_drivers.last_error = Some(err.clone());
                 return Err(err);
             }
             guard.peripheral_drivers.virtual_audio.readiness = DriverReadiness::Ready;
-            guard.peripheral_drivers.virtual_audio.driver_label = "Steam 虚拟声卡".to_owned();
-            guard.peripheral_drivers.virtual_audio.detail = "已就绪 · Steam 虚拟声卡".to_owned();
+            guard.peripheral_drivers.virtual_audio.driver_label =
+                crate::i18n::t("common.memory.steam_audio_label").to_owned();
+            guard.peripheral_drivers.virtual_audio.detail =
+                crate::i18n::t("common.memory.steam_audio_ready_detail").to_owned();
             guard
                 .peripheral_drivers
                 .virtual_audio
@@ -761,21 +775,22 @@ impl UiAppBridge for InMemoryUiBridge {
                         0,
                         DriverChoiceOption {
                             id: "steam_streaming".to_owned(),
-                            label: "Steam 虚拟声卡 · Steam Streaming Microphone".to_owned(),
+                            label: crate::i18n::t("common.memory.steam_audio_choice_label")
+                                .to_owned(),
                             detail: "Steam Streaming Microphone".to_owned(),
                             ready: true,
                         },
                     );
             }
             guard.peripheral_drivers.last_error = None;
-            Ok("Steam 虚拟声卡已启用就绪".to_owned())
+            Ok(crate::i18n::t("common.memory.steam_audio_enabled_ok").to_owned())
         })
     }
 
     fn open_external_driver_url(&self, url: &str) -> Result<(), String> {
         let trimmed = url.trim();
         if !trimmed.starts_with("https://") {
-            return Err("仅允许打开安全的 HTTPS 外部驱动页面".to_owned());
+            return Err(crate::i18n::t("common.memory.err_driver_url_https_only").to_owned());
         }
         self.with_mut(|guard| {
             guard.opened_driver_urls.push(trimmed.to_owned());
@@ -794,15 +809,17 @@ impl UiAppBridge for InMemoryUiBridge {
                     .update_status
                     .unavailable_reason
                     .clone()
-                    .unwrap_or_else(|| "当前构建未配置更新信任根".to_owned()));
+                    .unwrap_or_else(|| {
+                        crate::i18n::t("common.memory.err_update_trust_root_missing").to_owned()
+                    }));
             }
             match guard.update_status.phase {
                 crate::bridge::UpdatePhase::Checking => Ok(()),
                 crate::bridge::UpdatePhase::Downloading { .. } => {
-                    Err("正在下载更新包，请等待下载完成或先取消下载".to_owned())
+                    Err(crate::i18n::t("common.memory.err_update_downloading").to_owned())
                 }
                 crate::bridge::UpdatePhase::Installing { .. } => {
-                    Err("正在安装更新并准备重启，请稍候".to_owned())
+                    Err(crate::i18n::t("common.memory.err_update_installing").to_owned())
                 }
                 _ => {
                     guard.update_status.phase = crate::bridge::UpdatePhase::Checking;
@@ -819,7 +836,9 @@ impl UiAppBridge for InMemoryUiBridge {
                     .update_status
                     .manual_update_reason
                     .clone()
-                    .unwrap_or_else(|| "当前安装形态需前往发布页手动更新".to_owned()));
+                    .unwrap_or_else(|| {
+                        crate::i18n::t("common.memory.err_update_manual_only").to_owned()
+                    }));
             }
             match &guard.update_status.phase {
                 crate::bridge::UpdatePhase::Available {
@@ -836,7 +855,7 @@ impl UiAppBridge for InMemoryUiBridge {
                 }
                 crate::bridge::UpdatePhase::Downloading { .. }
                 | crate::bridge::UpdatePhase::ReadyToInstall { .. } => Ok(()),
-                _ => Err("当前无待下载的更新版本".to_owned()),
+                _ => Err(crate::i18n::t("common.bridge.err_no_update_to_download").to_owned()),
             }
         })
     }
@@ -873,7 +892,7 @@ impl UiAppBridge for InMemoryUiBridge {
                 Ok(())
             }
             crate::bridge::UpdatePhase::Installing { .. } => Ok(()),
-            _ => Err("当前无已就绪的更新包可供安装".to_owned()),
+            _ => Err(crate::i18n::t("common.bridge.err_no_update_ready_to_install").to_owned()),
         })
     }
 

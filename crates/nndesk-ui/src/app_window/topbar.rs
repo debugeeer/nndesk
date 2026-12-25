@@ -32,7 +32,12 @@ pub fn decode_app_icon_png(png: &[u8]) -> Result<RgbaImage, String> {
     reader
         .decode()
         .map(|image| image.into_rgba8())
-        .map_err(|error| format!("应用图标解码失败：{error}"))
+        .map_err(|error| {
+            crate::i18n::tf(
+                "tools.app_window.error.icon_decode",
+                &[("error", &error.to_string())],
+            )
+        })
 }
 
 /// 仅在 PNG 变化时解码为 GPUI 的 BGRA 纹理，异常时让标题栏走矢量回退。
@@ -121,7 +126,7 @@ pub(super) fn render(
                     div()
                         .id("app-menu")
                         .role(Role::Button)
-                        .aria_label("更多操作")
+                        .aria_label(crate::i18n::t("tools.app_window.aria.more_actions"))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -135,7 +140,8 @@ pub(super) fn render(
                             button.bg(theme.selected)
                         })
                         .tooltip(|window, cx| {
-                            Tooltip::new("更多操作 (Ctrl+Alt+M)").build(window, cx)
+                            Tooltip::new(crate::i18n::t("tools.app_window.action.more_tooltip"))
+                                .build(window, cx)
                         })
                         .titlebar_interactive()
                         .on_click(cx.listener(|view, _, window, cx| view.toggle_menu(window, cx)))

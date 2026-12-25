@@ -104,6 +104,7 @@ pub struct TerminalView {
     pub(crate) banner_note: Option<(u64, BannerTone, String)>,
     pub(crate) banner_gen: u64,
     pub(crate) focus_handle: FocusHandle,
+    pub(crate) last_locale: crate::i18n::Locale,
     _activation_sub: Subscription,
     _appearance_sub: Subscription,
     _rename_sub: Subscription,
@@ -119,7 +120,11 @@ impl TerminalView {
     ) -> Self {
         let focus_handle = cx.focus_handle().tab_stop(true);
         window.focus(&focus_handle, cx);
-        let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("会话名称"));
+        let last_locale = crate::i18n::current_locale();
+        let rename_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::t("tools.terminal.placeholder.session_name"))
+        });
         let rename_sub = cx.subscribe_in(
             &rename_input,
             window,
@@ -155,6 +160,7 @@ impl TerminalView {
             banner_note: None,
             banner_gen: 0,
             focus_handle,
+            last_locale,
             _activation_sub: activation_sub,
             _appearance_sub: appearance_sub,
             _rename_sub: rename_sub,
@@ -219,7 +225,11 @@ impl TerminalView {
         {
             tab.info.alive = false;
             let suffix = reason.map(|r| format!(" ({r})")).unwrap_or_default();
-            let msg = format!("\r\n\x1b[33m[进程已退出，状态码 {exit_code}{suffix}]\x1b[0m\r\n");
+            let status_text = crate::i18n::tf(
+                "tools.terminal.status.process_exited",
+                &[("code", &exit_code.to_string()), ("suffix", &suffix)],
+            );
+            let msg = format!("\r\n\x1b[33m{status_text}\x1b[0m\r\n");
             tab.grid.feed_bytes(msg.as_bytes());
             cx.notify();
         }
@@ -330,6 +340,17 @@ pub const fn should_consume_terminal_escape(renaming: bool, shell_menu_open: boo
 impl Render for TerminalView {
     /// 仅在终端可透传且活动窗口没有焦点时补位，使首次 Tab 到达 PTY，并尊重本地编辑与菜单焦点。
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let current_locale = crate::i18n::current_locale();
+        if current_locale != self.last_locale {
+            self.last_locale = current_locale;
+            self.rename_input.update(cx, |state, cx| {
+                state.set_placeholder(
+                    crate::i18n::t("tools.terminal.placeholder.session_name"),
+                    window,
+                    cx,
+                );
+            });
+        }
         let theme = ThemeTokens::current(window, cx);
         self.restore_terminal_focus(window, cx);
         div()

@@ -19,7 +19,9 @@ mod tests;
 /// 系统控制回执最长等待超时（8 秒）：若被控端未在期限内返回 Ack，则清理挂起态并提示重试。
 pub const SYSTEM_CONTROL_ACK_TIMEOUT: Duration = Duration::from_secs(8);
 
-const WAITING_FOR_VIRTUAL_TOPOLOGY: &str = "请求已确认，等待新增虚拟屏…";
+pub(super) fn waiting_for_virtual_topology_message() -> &'static str {
+    crate::i18n::t("session.ack.waiting_for_virtual_topology")
+}
 
 /// 轻状态反馈条语义色级别：区分普通等待、成功确认与失败告警。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -200,9 +202,13 @@ impl SystemControlAckTracker {
             legacy_uncertain_retry,
         });
         match target {
-            PrivacyScreenMode::Off => "正在请求关闭防窥模式…",
-            PrivacyScreenMode::BlackoutCurtain => "正在请求开启隐私黑屏…",
-            PrivacyScreenMode::MonitorPowerOff => "正在请求关闭物理屏…",
+            PrivacyScreenMode::Off => crate::i18n::t("session.ack.request_privacy_off"),
+            PrivacyScreenMode::BlackoutCurtain => {
+                crate::i18n::t("session.ack.request_privacy_curtain")
+            }
+            PrivacyScreenMode::MonitorPowerOff => {
+                crate::i18n::t("session.ack.request_privacy_poweroff")
+            }
         }
     }
 
@@ -224,9 +230,9 @@ impl SystemControlAckTracker {
             legacy_uncertain_retry,
         });
         if target {
-            "正在请求锁定远端键鼠…"
+            crate::i18n::t("session.ack.request_lock_input")
         } else {
-            "正在请求解锁远端键鼠…"
+            crate::i18n::t("session.ack.request_unlock_input")
         }
     }
 
@@ -245,9 +251,9 @@ impl SystemControlAckTracker {
             legacy_uncertain_retry: false,
         });
         if target {
-            "正在请求静音被控端外放…"
+            crate::i18n::t("session.ack.request_host_mute")
         } else {
-            "正在请求取消被控端静音…"
+            crate::i18n::t("session.ack.request_host_unmute")
         }
     }
 
@@ -269,9 +275,9 @@ impl SystemControlAckTracker {
             legacy_uncertain_retry: false,
         });
         if target {
-            "正在请求开启虚拟麦克风…"
+            crate::i18n::t("session.ack.request_mic_on")
         } else {
-            "正在请求关闭虚拟麦克风…"
+            crate::i18n::t("session.ack.request_mic_off")
         }
     }
 
@@ -293,9 +299,9 @@ impl SystemControlAckTracker {
             legacy_uncertain_retry: false,
         });
         if target {
-            "正在请求开启语音对讲…"
+            crate::i18n::t("session.ack.request_intercom_on")
         } else {
-            "正在请求关闭语音对讲…"
+            crate::i18n::t("session.ack.request_intercom_off")
         }
     }
 
@@ -314,9 +320,9 @@ impl SystemControlAckTracker {
             legacy_uncertain_retry: false,
         });
         if target {
-            "正在请求启用硬件编解码…"
+            crate::i18n::t("session.ack.request_hw_codec_on")
         } else {
-            "正在请求切换为软件编解码…"
+            crate::i18n::t("session.ack.request_hw_codec_off")
         }
     }
 
@@ -413,12 +419,12 @@ impl SystemControlAckTracker {
     /// 重复点击与回执到达时共享同一等待阶段，避免已确认后仍提示用户等待回执。
     pub(super) fn virtual_display_wait_message(&self) -> Option<&'static str> {
         if self.pending_restore_displays.is_some() {
-            Some("正在恢复显示器，请稍候…")
+            Some(crate::i18n::t("session.ack.wait_restore_displays"))
         } else if self.pending_attach.as_ref().is_some_and(|op| op.accepted) {
-            Some(WAITING_FOR_VIRTUAL_TOPOLOGY)
+            Some(waiting_for_virtual_topology_message())
         } else {
             self.pending_virtual_display
-                .map(|_| "正在等待虚拟屏操作确认…")
+                .map(|_| crate::i18n::t("session.ack.wait_virtual_display"))
         }
     }
 
@@ -491,13 +497,13 @@ impl SystemControlAckTracker {
             if op.tracked {
                 outcomes.push(AckOutcome::simple(
                     BannerTone::Error,
-                    "被控端防窥模式确认超时，状态待对账；仍允许显式关闭（Off）恢复",
+                    crate::i18n::t("session.ack.timeout_privacy_tracked"),
                 ));
             } else {
                 self.legacy_privacy_uncertain = true;
                 outcomes.push(AckOutcome::simple(
                     BannerTone::Error,
-                    "被控端防窥模式确认超时且旧端无序号回执，实际状态不确定，仍允许显式关闭（Off）或重连对账",
+                    crate::i18n::t("session.ack.timeout_privacy_legacy"),
                 ));
             }
         }
@@ -510,13 +516,13 @@ impl SystemControlAckTracker {
             if op.tracked {
                 outcomes.push(AckOutcome::simple(
                     BannerTone::Error,
-                    "锁定远端键鼠确认超时，状态待对账；仍允许显式解锁（false）恢复",
+                    crate::i18n::t("session.ack.timeout_input_lock_tracked"),
                 ));
             } else {
                 self.legacy_input_lock_uncertain = true;
                 outcomes.push(AckOutcome::simple(
                     BannerTone::Error,
-                    "锁定远端键鼠确认超时且旧端无序号回执，实际状态不确定，仍允许显式解锁（false）或重连对账",
+                    crate::i18n::t("session.ack.timeout_input_lock_legacy"),
                 ));
             }
         }
@@ -526,7 +532,7 @@ impl SystemControlAckTracker {
             self.pending_host_mute = None;
             outcomes.push(AckOutcome::simple(
                 BannerTone::Error,
-                "被控端静音确认超时（超过 8 秒未响应），请重试",
+                crate::i18n::t("session.ack.timeout_host_mute"),
             ));
         }
         if let Some(op) = self.pending_mic_passthrough
@@ -535,7 +541,7 @@ impl SystemControlAckTracker {
             self.pending_mic_passthrough = None;
             outcomes.push(AckOutcome::simple(
                 BannerTone::Error,
-                "虚拟麦克风确认超时（超过 8 秒未响应），请重试",
+                crate::i18n::t("session.ack.timeout_mic"),
             ));
         }
         if let Some(op) = self.pending_voice_intercom
@@ -544,7 +550,7 @@ impl SystemControlAckTracker {
             self.pending_voice_intercom = None;
             outcomes.push(AckOutcome::simple(
                 BannerTone::Error,
-                "语音对讲确认超时（超过 8 秒未响应），请重试",
+                crate::i18n::t("session.ack.timeout_intercom"),
             ));
         }
         if let Some(op) = self.pending_hardware_codec
@@ -553,16 +559,18 @@ impl SystemControlAckTracker {
             self.pending_hardware_codec = None;
             outcomes.push(AckOutcome::simple(
                 BannerTone::Error,
-                "硬件编解码切换确认超时（超过 8 秒未响应），请重试",
+                crate::i18n::t("session.ack.timeout_hw_codec"),
             ));
         }
         if let Some(sent_at) = self.pending_virtual_display
             && is_expired(sent_at)
         {
             let message = match &self.pending_attach {
-                Some(attach) if attach.accepted => "等待新增虚拟屏超时，请重试",
-                Some(_) => "新建虚拟屏确认超时，请重试",
-                None => "虚拟屏操作确认超时，请重试",
+                Some(attach) if attach.accepted => {
+                    crate::i18n::t("session.ack.timeout_virtual_topology")
+                }
+                Some(_) => crate::i18n::t("session.ack.timeout_virtual_attach"),
+                None => crate::i18n::t("session.ack.timeout_virtual_op"),
             };
             self.clear_virtual_display();
             outcomes.push(AckOutcome::simple(BannerTone::Error, message));
@@ -573,7 +581,7 @@ impl SystemControlAckTracker {
             self.pending_restore_displays = None;
             outcomes.push(AckOutcome::simple(
                 BannerTone::Error,
-                "恢复物理显示器确认超时（超过 8 秒未响应），请重试",
+                crate::i18n::t("session.ack.timeout_restore_displays"),
             ));
         }
         if let Some(sent_at) = self.pending_display_mode
@@ -582,7 +590,7 @@ impl SystemControlAckTracker {
             self.pending_display_mode = None;
             outcomes.push(AckOutcome::simple(
                 BannerTone::Error,
-                "切换远端分辨率确认超时（超过 8 秒未响应），请重试",
+                crate::i18n::t("session.ack.timeout_display_mode"),
             ));
         }
         if let Some(sent_at) = self.pending_display_scale
@@ -591,7 +599,7 @@ impl SystemControlAckTracker {
             self.pending_display_scale = None;
             outcomes.push(AckOutcome::simple(
                 BannerTone::Error,
-                "修改远端缩放比例确认超时（超过 8 秒未响应），请重试",
+                crate::i18n::t("session.ack.timeout_display_scale"),
             ));
         }
 

@@ -124,7 +124,8 @@ pub(crate) fn submit_account_auth(
                 view.account_policy_probe_generation =
                     view.account_policy_probe_generation.wrapping_add(1);
                 view.account_busy = AccountBusyState::Idle;
-                view.account_error = Some("表单已更改，请重新提交".to_owned());
+                view.account_error =
+                    Some(crate::i18n::t("console.account.form_changed_resubmit").to_owned());
                 cx.notify();
                 return;
             }
@@ -149,9 +150,9 @@ pub(crate) fn submit_account_auth(
                     view.show_notice(
                         NoticeKind::Success,
                         if register_mode {
-                            "账号注册并登录成功"
+                            crate::i18n::t("console.account.register_and_login_success")
                         } else {
-                            "已登录自建服务器账号"
+                            crate::i18n::t("console.account.login_success")
                         },
                         cx,
                     );

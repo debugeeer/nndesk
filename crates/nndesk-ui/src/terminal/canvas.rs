@@ -72,7 +72,7 @@ pub(super) fn render_terminal_canvas(
             .justify_center()
             .text_size(theme.text_sm)
             .child(bounds_probe)
-            .child("当前无打开的终端会话，点击上方 + 新建持久化终端")
+            .child(crate::i18n::t("tools.terminal.empty"))
             .into_any_element();
     };
 
@@ -228,7 +228,10 @@ pub(super) fn render_terminal_canvas(
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.scroll_to_bottom(cx);
                     }))
-                    .child(format!("↓ 回到底部（已上翻 {scroll_offset} 行）")),
+                    .child(crate::i18n::tf(
+                        "tools.terminal.scrollback.jump_bottom",
+                        &[("lines", &scroll_offset.to_string())],
+                    )),
             )
         })
         .into_any_element()

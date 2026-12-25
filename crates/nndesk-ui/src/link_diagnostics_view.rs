@@ -128,7 +128,8 @@ where
                         })
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
-                        .child("链路诊断"),
+                        .truncate()
+                        .child(crate::i18n::t("tools.diag.title")),
                 ),
         )
         .child(
@@ -194,9 +195,17 @@ where
                 .text_color(theme.muted)
                 .child(model.detail),
         )
-        .child(diag_env_row("本机：", model.local_env_line, theme))
+        .child(diag_env_row(
+            crate::i18n::t("tools.diag.env.local_label"),
+            model.local_env_line,
+            theme,
+        ))
         .when_some(model.remote_env_line, |b, remote_line| {
-            b.child(diag_env_row("对端：", remote_line, theme))
+            b.child(diag_env_row(
+                crate::i18n::t("tools.diag.env.remote_label"),
+                remote_line,
+                theme,
+            ))
         })
         .child(
             div()
@@ -258,7 +267,7 @@ fn diag_env_row(label: &'static str, value: String, theme: ThemeTokens) -> AnyEl
         .line_height(px(16.0))
         .child(
             div()
-                .w(px(38.0))
+                .w(px(46.0))
                 .flex_shrink_0()
                 .text_size(theme.text_xs)
                 .text_color(theme.subtle)

@@ -125,7 +125,7 @@ pub(super) fn render_topbar(
                         .child(if alive {
                             label
                         } else {
-                            format!("{label} (已退出)")
+                            crate::i18n::tf("tools.terminal.tab.exited", &[("label", &label)])
                         })
                         .into_any_element()
                 })
@@ -143,7 +143,10 @@ pub(super) fn render_topbar(
                             .justify_center()
                             .text_color(theme.muted)
                             .hover(move |s| s.bg(theme.hover).text_color(theme.foreground))
-                            .tooltip(|window, cx| Tooltip::new("重命名会话").build(window, cx))
+                            .tooltip(|window, cx| {
+                                Tooltip::new(crate::i18n::t("tools.terminal.tooltip.rename"))
+                                    .build(window, cx)
+                            })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.begin_rename_session(&rename_sid, window, cx);
@@ -165,7 +168,10 @@ pub(super) fn render_topbar(
                         .justify_center()
                         .text_color(theme.muted)
                         .hover(move |s| s.bg(theme.hover).text_color(theme.danger))
-                        .tooltip(|window, cx| Tooltip::new("终止并关闭此会话").build(window, cx))
+                        .tooltip(|window, cx| {
+                            Tooltip::new(crate::i18n::t("tools.terminal.tooltip.close"))
+                                .build(window, cx)
+                        })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.kill_session_tab(&close_sid, window, cx);
@@ -206,9 +212,12 @@ pub(super) fn render_topbar(
                     })
                     .tooltip(move |window, cx| {
                         Tooltip::new(if can_open_more {
-                            "新建系统默认持久化终端会话"
+                            crate::i18n::t("tools.terminal.tooltip.new_default").to_owned()
                         } else {
-                            "已达 5 个持久化终端上限"
+                            crate::i18n::tf(
+                                "tools.terminal.tooltip.new_limit",
+                                &[("max", &MAX_PERSISTENT_TERMINAL_SESSIONS.to_string())],
+                            )
                         })
                         .build(window, cx)
                     })
@@ -238,7 +247,8 @@ pub(super) fn render_topbar(
                     .hover(move |s| s.bg(theme.hover).text_color(theme.foreground))
                     .when(!menu_open, |b| {
                         b.tooltip(|window, cx| {
-                            Tooltip::new("选择 Shell 类型或附着后台持久会话").build(window, cx)
+                            Tooltip::new(crate::i18n::t("tools.terminal.tooltip.shell_menu"))
+                                .build(window, cx)
                         })
                     })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -299,11 +309,13 @@ pub(super) fn render_topbar(
                         .text_size(px(11.5))
                         .text_color(theme.muted)
                         .truncate()
-                        .child(format!(
-                            "{} · 持久化终端 ({}/{})",
-                            view.device_name,
-                            view.tabs.len(),
-                            MAX_PERSISTENT_TERMINAL_SESSIONS
+                        .child(crate::i18n::tf(
+                            "tools.terminal.topbar.summary",
+                            &[
+                                ("device", &view.device_name),
+                                ("count", &view.tabs.len().to_string()),
+                                ("max", &MAX_PERSISTENT_TERMINAL_SESSIONS.to_string()),
+                            ],
                         )),
                 ),
         )
@@ -333,7 +345,7 @@ pub(super) fn render_topbar(
                             view.paste_from_clipboard(cx);
                         }))
                         .child(Icon::new(IconName::ClipboardPaste).size(px(12.0)))
-                        .child("粘贴"),
+                        .child(crate::i18n::t("tools.terminal.action.paste")),
                 )
                 .when(budget.show_right_window_controls, |right| {
                     right.child(native_window_controls("terminal", px(38.0), window, theme))
@@ -348,20 +360,39 @@ fn render_shell_and_attach_popover(
     theme: ThemeTokens,
     cx: &mut Context<TerminalView>,
 ) -> AnyElement {
-    let mut panel = popup_surface(theme, px(236.0)).p(px(8.0));
+    let mut panel = popup_surface(theme, px(280.0)).p(px(8.0));
     let shells = [
-        ("term-open-default", "新建系统默认 Shell（推荐）", None),
-        ("term-open-zsh", "新建 zsh（macOS / Linux）", Some("zsh")),
-        ("term-open-bash", "新建 bash（macOS / Linux）", Some("bash")),
-        ("term-open-pwsh", "新建 PowerShell（Windows）", Some("pwsh")),
+        (
+            "term-open-default",
+            crate::i18n::t("tools.terminal.menu.open_default"),
+            None,
+        ),
+        (
+            "term-open-zsh",
+            crate::i18n::t("tools.terminal.menu.open_zsh"),
+            Some("zsh"),
+        ),
+        (
+            "term-open-bash",
+            crate::i18n::t("tools.terminal.menu.open_bash"),
+            Some("bash"),
+        ),
+        (
+            "term-open-pwsh",
+            crate::i18n::t("tools.terminal.menu.open_pwsh"),
+            Some("pwsh"),
+        ),
         (
             "term-open-cmd",
-            "新建 CMD 命令提示符（Windows）",
+            crate::i18n::t("tools.terminal.menu.open_cmd"),
             Some("cmd"),
         ),
     ];
 
-    panel = panel.child(submenu_group_title(theme, "新建持久化会话"));
+    panel = panel.child(submenu_group_title(
+        theme,
+        crate::i18n::t("tools.terminal.menu.new_group"),
+    ));
     for (id, label, shell_opt) in shells {
         panel = panel.child(
             submenu_option_row(id, theme, label, false, false)
@@ -386,9 +417,10 @@ fn render_shell_and_attach_popover(
         .collect();
 
     if !detached.is_empty() {
-        panel = panel
-            .child(popup_divider(theme))
-            .child(submenu_group_title(theme, "附着后台运行会话"));
+        panel = panel.child(popup_divider(theme)).child(submenu_group_title(
+            theme,
+            crate::i18n::t("tools.terminal.menu.attach_group"),
+        ));
         for (idx, info) in detached.into_iter().enumerate() {
             let sid = info.session_id.clone();
             let row_id = SharedString::from(format!("term-attach-hist-{idx}"));

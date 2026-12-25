@@ -153,16 +153,25 @@ pub fn should_render_telemetry_hud_for_layout(
 }
 
 /// 主标签始终表示实际承载画面的路径，只有中继探测需要同行补充进度。
-pub const fn format_hud_path_badge(
+pub fn format_hud_path_badge(
     path_kind: TransportPathKind,
     phase: P2pUpgradePhase,
 ) -> (&'static str, Option<&'static str>) {
     match (path_kind, phase) {
-        (TransportPathKind::Relay, P2pUpgradePhase::Probing) => ("加密中转", Some("· 穿透中")),
-        (TransportPathKind::Relay, _) => ("加密中转", None),
-        (TransportPathKind::DirectLan, _) => ("P2P 局域网", None),
-        (TransportPathKind::DirectWan, _) => ("P2P 直连", None),
-        (TransportPathKind::Connecting, _) => ("连接中…", None),
+        (TransportPathKind::Relay, P2pUpgradePhase::Probing) => (
+            crate::i18n::t("session.telemetry.path_relay"),
+            Some(crate::i18n::t("session.telemetry.path_probing_suffix")),
+        ),
+        (TransportPathKind::Relay, _) => (crate::i18n::t("session.telemetry.path_relay"), None),
+        (TransportPathKind::DirectLan, _) => {
+            (crate::i18n::t("session.telemetry.path_direct_lan"), None)
+        }
+        (TransportPathKind::DirectWan, _) => {
+            (crate::i18n::t("session.telemetry.path_direct_wan"), None)
+        }
+        (TransportPathKind::Connecting, _) => {
+            (crate::i18n::t("session.telemetry.path_connecting"), None)
+        }
     }
 }
 
@@ -315,13 +324,13 @@ pub fn render(
                 .items_center()
                 .gap(px(10.0))
                 .child(hud_metric_cell(
-                    "帧率",
+                    crate::i18n::t("session.telemetry.metric_fps"),
                     fps_text,
                     label_color,
                     theme.telemetry_hud_foreground,
                 ))
                 .child(hud_metric_cell(
-                    "码率",
+                    crate::i18n::t("session.telemetry.metric_bitrate"),
                     bitrate_text,
                     label_color,
                     theme.telemetry_hud_foreground,
@@ -335,19 +344,19 @@ pub fn render(
                 .justify_between()
                 .gap(px(8.0))
                 .child(hud_inline_metric(
-                    "延迟",
+                    crate::i18n::t("session.telemetry.metric_rtt"),
                     rtt_text,
                     label_color,
                     theme.telemetry_hud_foreground,
                 ))
                 .child(hud_inline_metric(
-                    "帧耗时",
+                    crate::i18n::t("session.telemetry.metric_frame_delay"),
                     frm_text,
                     label_color,
                     frm_color,
                 ))
                 .child(hud_inline_metric(
-                    "丢包",
+                    crate::i18n::t("session.telemetry.metric_loss"),
                     loss_text,
                     label_color,
                     loss_color,

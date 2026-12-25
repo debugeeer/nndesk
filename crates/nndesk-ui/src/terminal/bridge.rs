@@ -260,7 +260,7 @@ impl TerminalSessionBridge for InMemoryTerminalBridge {
         let guard = self
             .state
             .lock()
-            .map_err(|_| "终端状态锁不可用".to_owned())?;
+            .map_err(|_| crate::i18n::t("tools.terminal.error.lock_unavailable").to_owned())?;
         Ok(guard.sessions.iter().map(|e| e.info.clone()).collect())
     }
 
@@ -276,11 +276,12 @@ impl TerminalSessionBridge for InMemoryTerminalBridge {
         let mut guard = self
             .state
             .lock()
-            .map_err(|_| "终端状态锁不可用".to_owned())?;
+            .map_err(|_| crate::i18n::t("tools.terminal.error.lock_unavailable").to_owned())?;
         let alive_count = guard.sessions.iter().filter(|s| s.info.alive).count();
         if alive_count >= MAX_PERSISTENT_TERMINAL_SESSIONS {
-            return Err(format!(
-                "持久化终端会话已达上限（最多 {MAX_PERSISTENT_TERMINAL_SESSIONS} 个），请先关闭空闲会话"
+            return Err(crate::i18n::tf(
+                "tools.terminal.error.limit_reached",
+                &[("max", &MAX_PERSISTENT_TERMINAL_SESSIONS.to_string())],
             ));
         }
         let resolved_shell = shell.unwrap_or_else(|| "pwsh".to_owned());
@@ -318,12 +319,12 @@ impl TerminalSessionBridge for InMemoryTerminalBridge {
         let mut guard = self
             .state
             .lock()
-            .map_err(|_| "终端状态锁不可用".to_owned())?;
+            .map_err(|_| crate::i18n::t("tools.terminal.error.lock_unavailable").to_owned())?;
         let entry = guard
             .sessions
             .iter_mut()
             .find(|s| s.info.session_id == session_id)
-            .ok_or_else(|| "未找到目标持久化终端会话".to_owned())?;
+            .ok_or_else(|| crate::i18n::t("tools.terminal.error.not_found").to_owned())?;
         entry.info.rows = rows;
         entry.info.cols = cols;
         Ok((entry.info.clone(), entry.replay_buf.clone()))
@@ -332,17 +333,17 @@ impl TerminalSessionBridge for InMemoryTerminalBridge {
     fn rename_session(&self, session_id: &str, new_name: String) -> Result<(), String> {
         let trimmed = new_name.trim();
         if trimmed.is_empty() {
-            return Err("终端会话名称不能为空".to_owned());
+            return Err(crate::i18n::t("tools.terminal.error.empty_name").to_owned());
         }
         let mut guard = self
             .state
             .lock()
-            .map_err(|_| "终端状态锁不可用".to_owned())?;
+            .map_err(|_| crate::i18n::t("tools.terminal.error.lock_unavailable").to_owned())?;
         let entry = guard
             .sessions
             .iter_mut()
             .find(|s| s.info.session_id == session_id)
-            .ok_or_else(|| "未找到目标持久化终端会话".to_owned())?;
+            .ok_or_else(|| crate::i18n::t("tools.terminal.error.not_found").to_owned())?;
         entry.info.name = trimmed.to_owned();
         Ok(())
     }
@@ -351,13 +352,13 @@ impl TerminalSessionBridge for InMemoryTerminalBridge {
         let mut guard = self
             .state
             .lock()
-            .map_err(|_| "终端状态锁不可用".to_owned())?;
+            .map_err(|_| crate::i18n::t("tools.terminal.error.lock_unavailable").to_owned())?;
         if !guard
             .sessions
             .iter()
             .any(|s| s.info.session_id == session_id && s.info.alive)
         {
-            return Err("终端会话未就绪或已退出".to_owned());
+            return Err(crate::i18n::t("tools.terminal.error.not_ready").to_owned());
         }
         guard.stdin_log.push((session_id.to_owned(), data));
         Ok(())
@@ -368,12 +369,12 @@ impl TerminalSessionBridge for InMemoryTerminalBridge {
         let mut guard = self
             .state
             .lock()
-            .map_err(|_| "终端状态锁不可用".to_owned())?;
+            .map_err(|_| crate::i18n::t("tools.terminal.error.lock_unavailable").to_owned())?;
         let entry = guard
             .sessions
             .iter_mut()
             .find(|s| s.info.session_id == session_id)
-            .ok_or_else(|| "未找到目标持久化终端会话".to_owned())?;
+            .ok_or_else(|| crate::i18n::t("tools.terminal.error.not_found").to_owned())?;
         entry.info.rows = rows;
         entry.info.cols = cols;
         Ok(())
@@ -383,11 +384,11 @@ impl TerminalSessionBridge for InMemoryTerminalBridge {
         let mut guard = self
             .state
             .lock()
-            .map_err(|_| "终端状态锁不可用".to_owned())?;
+            .map_err(|_| crate::i18n::t("tools.terminal.error.lock_unavailable").to_owned())?;
         let before = guard.sessions.len();
         guard.sessions.retain(|s| s.info.session_id != session_id);
         if guard.sessions.len() == before {
-            return Err("未找到目标持久化终端会话".to_owned());
+            return Err(crate::i18n::t("tools.terminal.error.not_found").to_owned());
         }
         Ok(())
     }
@@ -403,7 +404,7 @@ impl TerminalSessionBridge for InMemoryTerminalBridge {
         let mut guard = self
             .state
             .lock()
-            .map_err(|_| "终端状态锁不可用".to_owned())?;
+            .map_err(|_| crate::i18n::t("tools.terminal.error.lock_unavailable").to_owned())?;
         guard.clipboard = Some(text.to_owned());
         Ok(())
     }

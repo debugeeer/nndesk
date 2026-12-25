@@ -28,11 +28,48 @@ pub enum ThemePreference {
     System,
 }
 
+/// 应用界面语言偏好（`System` 按操作系统区域设置解析，未来新增语种只需扩展变体与语言包）。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum LanguagePreference {
+    #[default]
+    System,
+    ZhCn,
+    EnUs,
+}
+
+impl LanguagePreference {
+    /// 返回显式语种对应的 BCP-47 标签；`System` 返回 `None` 以交由系统区域解析。
+    pub const fn as_bcp47_tag(self) -> Option<&'static str> {
+        match self {
+            Self::System => None,
+            Self::ZhCn => Some("zh-CN"),
+            Self::EnUs => Some("en-US"),
+        }
+    }
+
+    /// 宽松解析区域标签或配置别名（忽略大小写并将 `_` 归一为 `-`），无法识别时返回 `None` 以便回退。
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        let normalized = tag.trim().to_ascii_lowercase().replace('_', "-");
+        if normalized == "system" || normalized == "auto" {
+            return Some(Self::System);
+        }
+        if normalized == "zh" || normalized.starts_with("zh-") {
+            return Some(Self::ZhCn);
+        }
+        if normalized == "en" || normalized.starts_with("en-") {
+            return Some(Self::EnUs);
+        }
+        None
+    }
+}
+
 /// 应用全局可持久化设置模型，携带单调 `revision` 用于并发写门禁与异常保留草稿。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub revision: u64,
     pub theme: ThemePreference,
+    /// 应用界面语言偏好；默认跟随系统区域设置。
+    pub language: LanguagePreference,
     pub reduce_motion: bool,
     pub device_name: String,
     pub relay_policy: RelayPolicy,
@@ -51,6 +88,7 @@ impl Default for AppSettings {
         Self {
             revision: 0,
             theme: ThemePreference::System,
+            language: LanguagePreference::System,
             reduce_motion: false,
             device_name: "NNDesk-Host".to_owned(),
             relay_policy: RelayPolicy::DefaultN0,

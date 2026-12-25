@@ -67,13 +67,13 @@ pub fn render(
                     div()
                         .text_size(theme.text_title)
                         .font_weight(FontWeight::BOLD)
-                        .child("快速连接"),
+                        .child(crate::i18n::t("console.quick_assist.title")),
                 )
                 .child(
                     div()
                         .text_size(theme.text_sm)
                         .text_color(theme.muted)
-                        .child("端到端加密 P2P 直连，粘贴分享口令自动拆填票据与验证码"),
+                        .child(crate::i18n::t("console.quick_assist.subtitle")),
                 ),
         )
         .child(render_focus_connect_card(view, theme, cx))
@@ -96,11 +96,14 @@ pub(super) fn init_assist_inputs(
     cx: &mut Context<MainConsoleView>,
 ) -> (Entity<InputState>, Entity<InputState>, Vec<Subscription>) {
     let target_input = cx.new(|cx| {
-        InputState::new(window, cx).placeholder("粘贴对端设备票据 / EndpointId / 完整分享口令")
+        InputState::new(window, cx)
+            .placeholder(crate::i18n::t("console.quick_assist.target_placeholder"))
     });
     let credential_input = cx.new(|cx| {
         InputState::new(window, cx)
-            .placeholder("验证码 / 无人值守密码")
+            .placeholder(crate::i18n::t(
+                "console.quick_assist.credential_placeholder",
+            ))
             .masked(true)
     });
     let target_sub = cx.subscribe_in(
@@ -120,7 +123,11 @@ pub(super) fn init_assist_inputs(
                         state.set_value(pin, window, cx);
                     });
                     view.assist_error = None;
-                    view.show_notice(NoticeKind::Info, "已自动识别分享口令中的票据与验证码", cx);
+                    view.show_notice(
+                        NoticeKind::Info,
+                        crate::i18n::t("console.quick_assist.share_auto_detected"),
+                        cx,
+                    );
                 }
             }
             InputEvent::PressEnter { .. }
@@ -156,7 +163,7 @@ pub(crate) fn submit_assist_connection(
     let (parsed_target, parsed_pin) = parse_assist_share_input(&raw_target);
     if parsed_target.is_empty() {
         view.assist_error =
-            Some("请输入对端 EndpointId、nnd1:... 协助票据或完整分享口令".to_owned());
+            Some(crate::i18n::t("console.quick_assist.empty_target_error").to_owned());
         cx.notify();
         return;
     }
@@ -193,7 +200,11 @@ pub(crate) fn submit_assist_connection(
         Ok(()) => {
             view.record_recent_assist_target(&parsed_target);
             view.assist_error = None;
-            view.show_notice(NoticeKind::Success, "正在建立 P2P 加密连接…", cx);
+            view.show_notice(
+                NoticeKind::Success,
+                crate::i18n::t("console.quick_assist.connecting_notice"),
+                cx,
+            );
         }
         Err(err) => {
             view.assist_error = Some(err);
@@ -251,14 +262,14 @@ fn render_focus_connect_card(
                                 .text_size(theme.text_body)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
-                                .child("连接远端设备"),
+                                .child(crate::i18n::t("console.quick_assist.connect_card_title")),
                         ),
                 )
                 .child(
                     div()
                         .text_size(theme.text_xs)
                         .text_color(theme.subtle)
-                        .child("支持粘贴微信/飞书整段分享口令自动拆填"),
+                        .child(crate::i18n::t("console.quick_assist.paste_hint")),
                 ),
         )
         .child(
@@ -284,7 +295,7 @@ fn render_focus_connect_card(
                     div().flex_shrink_0().child(
                         Button::new("assist-connect-submit")
                             .primary()
-                            .label("发起连接")
+                            .label(crate::i18n::t("console.quick_assist.connect_button"))
                             .on_click(cx.listener(|view, _, window, cx| {
                                 submit_assist_connection(view, window, cx);
                             })),

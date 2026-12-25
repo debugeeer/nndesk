@@ -27,9 +27,10 @@ pub(super) fn render(
 ) -> AnyElement {
     div()
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
-        .whitespace_nowrap()
+        .gap(px(6.0))
         .text_size(theme.text_xs)
         .text_color(theme.muted)
         .child(action.status_text)
@@ -66,9 +67,9 @@ pub(super) fn render(
                             view.path_feedback
                                 .begin_manual_p2p_upgrade(std::time::Instant::now());
                             cx.notify();
-                            "已开始尝试切换 P2P 直连…"
+                            crate::i18n::t("session.network.p2p_upgrade_started")
                         } else {
-                            "当前暂无法发起切换，请稍后再试"
+                            crate::i18n::t("session.network.p2p_upgrade_unavailable")
                         };
                         view.show_banner_with_tone(BannerTone::Info, message, cx);
                     }))

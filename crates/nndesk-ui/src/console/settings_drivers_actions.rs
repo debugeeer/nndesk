@@ -18,12 +18,15 @@ use gpui_kit::{
     prelude::*,
 };
 
-use crate::console::{
-    MainConsoleView, NoticeKind,
-    settings_drivers::{
-        DRIVER_AUTO_VALUE, DriverActionTarget, DriverBusyState, DriverSelectItem,
-        build_audio_driver_select_items, build_display_driver_select_items,
+use crate::{
+    console::{
+        MainConsoleView, NoticeKind,
+        settings_drivers::{
+            DRIVER_AUTO_VALUE, DriverActionTarget, DriverBusyState, DriverSelectItem,
+            build_audio_driver_select_items, build_display_driver_select_items,
+        },
     },
+    i18n::t,
 };
 
 /// 驱动下拉框实体句柄类型别名，简化视图结构体与初始化签名。
@@ -68,9 +71,9 @@ pub(crate) fn init_driver_select_controls(
                 view.peripheral_drivers = view.bridge.peripheral_driver_snapshot();
                 sync_driver_select_states(view, window, cx);
                 let msg = if next.is_none() {
-                    "虚拟显示器驱动已切换为自动选择（推荐）"
+                    t("settings.drivers.display_pref_auto_notice")
                 } else {
-                    "已更新首选虚拟显示器驱动，新建虚拟屏立即生效"
+                    t("settings.drivers.display_pref_updated_notice")
                 };
                 view.show_notice(NoticeKind::Success, msg, cx);
             } else {
@@ -96,9 +99,9 @@ pub(crate) fn init_driver_select_controls(
                 view.peripheral_drivers = view.bridge.peripheral_driver_snapshot();
                 sync_driver_select_states(view, window, cx);
                 let msg = if next.is_none() {
-                    "虚拟麦克风声卡已切换为自动选择（推荐）"
+                    t("settings.drivers.audio_pref_auto_notice")
                 } else {
-                    "已更新首选虚拟麦克风声卡，下次启用虚拟麦立即生效"
+                    t("settings.drivers.audio_pref_updated_notice")
                 };
                 view.show_notice(NoticeKind::Success, msg, cx);
             } else {
@@ -186,7 +189,7 @@ pub(crate) fn trigger_refresh_peripheral_drivers(
     view.driver_snapshot_generation = view.driver_snapshot_generation.wrapping_add(1);
     view.peripheral_driver_busy = Some(DriverBusyState::new(
         DriverActionTarget::Refresh,
-        "正在检测…",
+        t("settings.drivers.busy_detecting"),
     ));
     cx.notify();
 
@@ -202,7 +205,11 @@ pub(crate) fn trigger_refresh_peripheral_drivers(
                 Ok(snapshot) => {
                     view.peripheral_drivers = snapshot;
                     sync_driver_select_states(view, window, cx);
-                    view.show_notice(NoticeKind::Info, "已刷新虚拟外设驱动状态", cx);
+                    view.show_notice(
+                        NoticeKind::Info,
+                        t("settings.drivers.refresh_done_notice"),
+                        cx,
+                    );
                 }
                 Err(err) => {
                     view.peripheral_drivers.last_error = Some(err.clone());
@@ -228,18 +235,18 @@ pub(crate) fn trigger_install_virtual_display_driver(
     view.peripheral_driver_busy = Some(DriverBusyState::new(
         DriverActionTarget::VirtualDisplay,
         if is_repair {
-            "正在修复…"
+            t("settings.drivers.busy_repairing")
         } else {
-            "正在安装…"
+            t("settings.drivers.busy_installing")
         },
     ));
     view.peripheral_drivers.last_error = None;
     view.show_notice(
         NoticeKind::Info,
         if is_repair {
-            "正在修复虚拟显示器驱动…"
+            t("settings.drivers.display_repairing_notice")
         } else {
-            "正在安装虚拟显示器驱动…"
+            t("settings.drivers.display_installing_notice")
         },
         cx,
     );
@@ -288,10 +295,14 @@ pub(crate) fn trigger_enable_steam_virtual_audio(
     view.driver_snapshot_generation = view.driver_snapshot_generation.wrapping_add(1);
     view.peripheral_driver_busy = Some(DriverBusyState::new(
         DriverActionTarget::VirtualAudio,
-        "正在启用…",
+        t("settings.drivers.busy_enabling"),
     ));
     view.peripheral_drivers.last_error = None;
-    view.show_notice(NoticeKind::Info, "正在启用 Steam 虚拟声卡…", cx);
+    view.show_notice(
+        NoticeKind::Info,
+        t("settings.drivers.audio_enabling_steam_notice"),
+        cx,
+    );
 
     let bridge = Arc::clone(&view.bridge);
     cx.spawn_in(window, async move |this, cx| {
