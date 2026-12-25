@@ -132,6 +132,7 @@ impl AppPump {
                     start.vram,
                     start.config,
                     start.abr,
+                    start.relay_cap_policy_provider,
                     receiver,
                     clean,
                 ));
