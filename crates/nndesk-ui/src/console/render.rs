@@ -26,6 +26,14 @@ impl Render for MainConsoleView {
         if current_locale != self.last_locale {
             self.last_locale = current_locale;
             self.refresh_input_placeholders(window, cx);
+            // 语言切换同步刷新驱动下拉选项、未受管密码占位符与本地化快照，避免首帧残余旧语言文案。
+            self.node_status = self.bridge.local_node_status();
+            self.peripheral_drivers = self.bridge.peripheral_driver_snapshot();
+            self.account_snapshot = self.bridge.account_snapshot();
+            self.update_status = self.bridge.update_status();
+            self.host_service_status = self.bridge.host_service_status();
+            self.driver_selects_dirty = true;
+            self.unattended_placeholder_dirty = true;
         }
         let should_clear_lan_credential = !matches!(
             &self.active_modal,

@@ -370,7 +370,17 @@ pub(super) fn open_remote_session_window(
     });
     let default_size = size(px(SESSION_WIDTH), px(SESSION_HEIGHT));
     let min_size = size(px(SESSION_MIN_WIDTH), px(SESSION_MIN_HEIGHT));
-    let work_area = cx.primary_display().and_then(|display| {
+    // 优先使用主控制台所在显示器，确保多屏场景下新远程窗口在用户当前工作屏夹紧并居中。
+    let console_handle = registry.borrow().console.as_ref().map(|(h, _)| *h);
+    let target_display = console_handle
+        .and_then(|handle| {
+            handle
+                .update(cx, |_, window, cx| window.display(cx))
+                .ok()
+                .flatten()
+        })
+        .or_else(|| cx.primary_display());
+    let work_area = target_display.and_then(|display| {
         let visible = display.visible_bounds();
         let candidate = if visible.size.width.as_f32() > 0.0 && visible.size.height.as_f32() > 0.0 {
             visible
@@ -389,6 +399,7 @@ pub(super) fn open_remote_session_window(
     });
     let resolved_bounds =
         resolve_session_window_bounds(saved_size, work_area, min_size, default_size);
+    let initial_baseline_size = resolved_bounds.get_bounds().size;
     let initial_window_bounds = if work_area.is_some() {
         resolved_bounds
     } else {
@@ -422,7 +433,7 @@ pub(super) fn open_remote_session_window(
         bridge.attach_window_on_gui_thread(win_target);
         let bounds_tracker = Rc::new(RefCell::new(TrackedSessionWindowSize::new(
             saved_size,
-            default_size,
+            initial_baseline_size,
         )));
         let persisted_once = Rc::new(Cell::new(false));
         let tracker_for_close = Rc::clone(&bounds_tracker);

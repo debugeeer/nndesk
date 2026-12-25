@@ -505,4 +505,27 @@ fn tracked_session_window_size_filters_transient_states() {
 
     // 未进入迷你窗的会话默认返回 false。
     assert!(!is_session_window_in_mini_mode(SessionId::new(), None));
+
+    // 首次打开某设备且未调整默认尺寸/状态时，不应产生无效的脏写盘快照。
+    let mut fresh = TrackedSessionWindowSize::new(None, default_size);
+    assert_eq!(fresh.snapshot_if_changed(), None);
+    fresh.record_observation(
+        WindowBounds::Windowed(rect(10.0, 20.0, 1280.3, 759.7)),
+        false,
+        min_size,
+    );
+    assert_eq!(fresh.snapshot_if_changed(), None);
+    fresh.record_observation(
+        WindowBounds::Windowed(rect(10.0, 20.0, 1440.0, 860.0)),
+        false,
+        min_size,
+    );
+    assert_eq!(
+        fresh.snapshot_if_changed(),
+        Some(RememberedWindowSize {
+            width_px: 1440.0,
+            height_px: 860.0,
+            maximized: false,
+        })
+    );
 }

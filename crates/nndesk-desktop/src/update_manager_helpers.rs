@@ -12,12 +12,29 @@ use nndesk_infrastructure::updater::{
     ALLOWED_DOWNLOAD_URL_PREFIX, CurrentInstallKind, DEFAULT_MANIFEST_URL, VerifiedUpdateRelease,
     build_updater_http_client, fetch_signed_manifest, verifying_key_from_base64,
 };
+use nndesk_ui::i18n::{t, tf};
 use tokio_util::sync::CancellationToken;
 
-pub(super) const MISSING_KEY_UNAVAILABLE_REASON: &str =
-    "当前开发构建未注入更新签名公钥，请前往 GitHub Releases 获取正式版本";
-pub(super) const UNSUPPORTED_PLATFORM_REASON: &str =
-    "当前操作系统或处理器架构不在应用内更新支持矩阵内，请前往 GitHub Releases 手动下载";
+/// 应用内更新不可用原因分类，便于在界面语言切换时实时重生成本地化提示文案。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum UnavailableReasonKind {
+    MissingPublicKey,
+    InvalidPublicKey(String),
+    UnsupportedPlatform,
+}
+
+impl UnavailableReasonKind {
+    /// 按当前活跃语言格式化不可用提示文案。
+    pub(super) fn format(&self) -> String {
+        match self {
+            Self::MissingPublicKey => t("desktop.update.missing_public_key").to_owned(),
+            Self::InvalidPublicKey(err) => {
+                tf("desktop.update.invalid_public_key", &[("error", err)])
+            }
+            Self::UnsupportedPlatform => t("desktop.update.unsupported_platform").to_owned(),
+        }
+    }
+}
 
 /// 单次下载任务的取消令牌与电平触发取消信号，同时兼作活跃下载世代标识以防旧任务退出覆盖新任务状态。
 ///
@@ -69,28 +86,35 @@ pub(super) fn build_initial_state(
     raw_public_key: Option<&str>,
     platform_key: Option<&'static str>,
     install_kind: &CurrentInstallKind,
-) -> (UpdateStatusSnapshot, Option<UpdateTrustConfig>) {
+) -> (
+    UpdateStatusSnapshot,
+    Option<UpdateTrustConfig>,
+    Option<UnavailableReasonKind>,
+) {
     let Some(trimmed_key) = raw_public_key.map(str::trim).filter(|val| !val.is_empty()) else {
+        let kind = UnavailableReasonKind::MissingPublicKey;
         return (
-            UpdateStatusSnapshot::unavailable(current_version, MISSING_KEY_UNAVAILABLE_REASON),
+            UpdateStatusSnapshot::unavailable(current_version, kind.format()),
             None,
+            Some(kind),
         );
     };
 
     if let Err(err) = verifying_key_from_base64(trimmed_key) {
+        let kind = UnavailableReasonKind::InvalidPublicKey(err.to_string());
         return (
-            UpdateStatusSnapshot::unavailable(
-                current_version,
-                format!("更新签名公钥配置无效（{err}），请前往 GitHub Releases 获取正式版本"),
-            ),
+            UpdateStatusSnapshot::unavailable(current_version, kind.format()),
             None,
+            Some(kind),
         );
     }
 
     let Some(platform_key) = platform_key else {
+        let kind = UnavailableReasonKind::UnsupportedPlatform;
         return (
-            UpdateStatusSnapshot::unavailable(current_version, UNSUPPORTED_PLATFORM_REASON),
+            UpdateStatusSnapshot::unavailable(current_version, kind.format()),
             None,
+            Some(kind),
         );
     };
 
@@ -105,6 +129,7 @@ pub(super) fn build_initial_state(
             public_key_base64: trimmed_key.to_owned(),
             platform_key,
         }),
+        None,
     )
 }
 

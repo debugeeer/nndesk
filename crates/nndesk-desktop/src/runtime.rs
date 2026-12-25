@@ -239,6 +239,13 @@ impl DesktopRuntime {
         let device_repo = Arc::new(SqliteDeviceRepository::open(layout.devices_db_path())?);
         let settings_store = Arc::new(TomlSettingsStore::from_layout(&layout));
         let mut settings = settings_store.load().await?;
+        if !isolated_env {
+            // 在投影驱动/系统服务/更新管理器等包含本地化文案的初始快照之前先行锁定系统与用户语言，
+            // 消除非中文环境冷启动时缓存快照先按默认中文生成的竞态。
+            let os_locale = detect_system_locale_tag();
+            nndesk_ui::i18n::init_system_locale(os_locale.as_deref());
+            nndesk_ui::i18n::apply_language_preference(settings.language);
+        }
         let effective_name = resolve_effective_device_name(&settings.device_name);
         if settings.revision > 0 && settings.device_name != effective_name {
             let expected_rev = settings.revision;

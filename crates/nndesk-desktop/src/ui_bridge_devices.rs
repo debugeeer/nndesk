@@ -516,6 +516,17 @@ impl DesktopUiBridge {
                         .map_err(|e| e.to_string())?;
                     rt.bump_devices_data_version();
                 }
+                let prefs = Arc::clone(&rt.prefs);
+                let deleted_id = device.id;
+                if let Err(err) = tokio::task::spawn_blocking(move || {
+                    prefs.remove_session_window_sizes_for_device(deleted_id)
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|res| res)
+                {
+                    warn!(%deleted_id, "删除设备后清理记忆窗口尺寸失败：{err}");
+                }
                 rt.refresh_devices_cache_from_source().await?;
                 Ok(())
             },

@@ -14,6 +14,12 @@ fn main() {
     nndesk_media::run_codec_probe_child_and_exit_if_matched();
     nndesk_infrastructure::enable_per_monitor_dpi_awareness();
 
+    let os_locale = nndesk_desktop::runtime::detect_system_locale_tag();
+    nndesk_ui::i18n::init_system_locale(os_locale.as_deref());
+    nndesk_ui::i18n::apply_language_preference(
+        nndesk_application::ports::storage::LanguagePreference::System,
+    );
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     match nndesk_desktop::parse_cli_args(&args) {
         nndesk_desktop::CliAction::PrintVersion => {

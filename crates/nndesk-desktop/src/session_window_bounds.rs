@@ -266,7 +266,7 @@ pub fn resolve_session_window_bounds(
 /// 负责过滤迷你窗、最小化/极小尺寸与全屏瞬态，并在窗口关闭前仅当状态相对初始记录发生实质变化时产出快照。
 #[derive(Clone, Debug)]
 pub struct TrackedSessionWindowSize {
-    initial: Option<RememberedWindowSize>,
+    baseline: RememberedWindowSize,
     normal_width_px: f32,
     normal_height_px: f32,
     maximized: bool,
@@ -275,7 +275,10 @@ pub struct TrackedSessionWindowSize {
 }
 
 impl TrackedSessionWindowSize {
-    /// 以打开窗口时的初始记忆值（无效条目自动丢弃）与默认尺寸初始化跟踪器。
+    /// 以打开窗口时的初始记忆值（无效条目自动丢弃）与实际初始尺寸初始化跟踪器。
+    ///
+    /// 将初始窗口尺寸作为基线（`baseline`），确保首次打开某设备后若未做任何缩放/最大化直接关闭，
+    /// 不会无意义地写入默认尺寸文件；一旦用户实际调整大小或最大化，即会持久化并覆盖基线。
     pub fn new(initial: Option<RememberedWindowSize>, default_size: Size<Pixels>) -> Self {
         let initial = initial.filter(|item| item.is_valid());
         let (normal_width_px, normal_height_px, maximized, has_recorded_normal) = match initial {
@@ -287,8 +290,13 @@ impl TrackedSessionWindowSize {
                 false,
             ),
         };
+        let baseline = RememberedWindowSize {
+            width_px: normal_width_px,
+            height_px: normal_height_px,
+            maximized,
+        };
         Self {
-            initial,
+            baseline,
             normal_width_px,
             normal_height_px,
             maximized,
@@ -345,25 +353,17 @@ impl TrackedSessionWindowSize {
 
         if accepted {
             let current = self.current();
-            self.dirty = match self.initial {
-                Some(prev) => !current.approx_eq(prev),
-                None => current.is_valid(),
-            };
+            self.dirty = current.is_valid() && !current.approx_eq(self.baseline);
         }
     }
 
-    /// 若当前窗口尺寸/最大化状态已相对初始记录发生实质变化且合法，返回待落盘快照。
+    /// 若当前窗口尺寸/最大化状态已相对初始基线发生实质变化且合法，返回待落盘快照。
     pub fn snapshot_if_changed(&self) -> Option<RememberedWindowSize> {
         if !self.dirty {
             return None;
         }
         let current = self.current();
-        if !current.is_valid() {
-            return None;
-        }
-        if let Some(prev) = self.initial
-            && current.approx_eq(prev)
-        {
+        if !current.is_valid() || current.approx_eq(self.baseline) {
             return None;
         }
         Some(current)

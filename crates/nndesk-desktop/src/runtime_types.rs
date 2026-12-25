@@ -788,6 +788,27 @@ impl DesktopRuntime {
         });
     }
 
+    /// 界面语言切换后重建依赖当前语言投影的内存快照缓存（当前覆盖外设驱动状态与标签）。
+    pub fn refresh_localized_caches(&self) {
+        let ui_prefs = self.prefs.ui_preferences();
+        if let Some(report) = self
+            .cached_driver_report
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            let projected = crate::ui_bridge::map_driver_health_to_snapshot_with_prefs(
+                &report,
+                ui_prefs.preferred_virtual_display_driver.as_deref(),
+                ui_prefs.preferred_virtual_audio_driver.as_deref(),
+            );
+            *self
+                .cached_peripheral_drivers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = projected;
+        }
+    }
+
     /// 通知全部已打开的 GPUI 窗口立即切换界面语言偏好并刷新文案。
     pub fn notify_language_changed(&self, language: LanguagePreference) {
         let _ = self

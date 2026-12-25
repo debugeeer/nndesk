@@ -28,7 +28,7 @@ use chrono::Local;
 use crossbeam_channel::Sender;
 pub use helpers::{DownloadCancelHandle, apply_silent_check_release, is_silent_check_eligible};
 use helpers::{
-    MISSING_KEY_UNAVAILABLE_REASON, UpdateTrustConfig, build_initial_state, fetch_latest_release,
+    UnavailableReasonKind, UpdateTrustConfig, build_initial_state, fetch_latest_release,
     phase_available,
 };
 use nndesk_application::{UpdatePhase, UpdateStatusSnapshot};
@@ -40,6 +40,7 @@ use nndesk_infrastructure::{
         detect_current_install_kind, open_url_in_browser,
     },
 };
+use nndesk_ui::i18n::t;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -72,6 +73,7 @@ pub struct UpdateManager {
     current_version: String,
     pub(super) install_kind: CurrentInstallKind,
     trust_config: Option<UpdateTrustConfig>,
+    unavailable_kind: Option<UnavailableReasonKind>,
     background_cancel: CancellationToken,
     silent_loop_started: AtomicBool,
     pub(super) state: Mutex<UpdateManagerState>,
@@ -102,7 +104,7 @@ impl UpdateManager {
     ) -> Arc<Self> {
         let current_version = env!("CARGO_PKG_VERSION").to_owned();
         let install_kind = detect_current_install_kind();
-        let (snapshot, trust_config) = build_initial_state(
+        let (snapshot, trust_config, unavailable_kind) = build_initial_state(
             &current_version,
             raw_public_key,
             current_platform_key(),
@@ -115,6 +117,7 @@ impl UpdateManager {
             current_version,
             install_kind,
             trust_config,
+            unavailable_kind,
             background_cancel: CancellationToken::new(),
             silent_loop_started: AtomicBool::new(false),
             state: Mutex::new(UpdateManagerState {
@@ -266,12 +269,19 @@ impl UpdateManager {
     }
 
     /// 返回当前更新状态只读快照，供设置页与主控制台徽标轮询渲染。
+    ///
+    /// 不可用原因按当前活跃语言实时格式化，确保切换语言后不会残留冷启动语言文案。
     pub fn status_snapshot(&self) -> UpdateStatusSnapshot {
-        self.state
+        let mut snapshot = self
+            .state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .snapshot
-            .clone()
+            .clone();
+        if let Some(kind) = &self.unavailable_kind {
+            snapshot.unavailable_reason = Some(kind.format());
+        }
+        snapshot
     }
 
     /// 触发一次异步签名清单检查：防重入，命中新版本切入 `Available`，已是最新切入 `UpToDate`，失败切入 `Error`。
@@ -285,10 +295,10 @@ impl UpdateManager {
             match state.snapshot.phase {
                 UpdatePhase::Checking => return Ok(()),
                 UpdatePhase::Downloading { .. } => {
-                    return Err("正在下载更新包，请等待下载完成或先取消下载".to_owned());
+                    return Err(t("desktop.update.downloading_wait").to_owned());
                 }
                 UpdatePhase::Installing { .. } => {
-                    return Err("正在安装更新并准备重启，请稍候".to_owned());
+                    return Err(t("desktop.update.installing_wait").to_owned());
                 }
                 _ => {
                     state.preserve_startup_error = false;
@@ -352,14 +362,17 @@ impl UpdateManager {
             .send(WindowCommand::RefreshConsoleSnapshots);
     }
 
-    /// 读取不可用态提示文案，确保未配置公钥或非支持平台时向 UI 返回明确中文说明。
+    /// 读取不可用态提示文案，确保未配置公钥或非支持平台时按当前语言返回明确说明。
     fn unavailable_reason_or_default(&self) -> String {
+        if let Some(kind) = &self.unavailable_kind {
+            return kind.format();
+        }
         self.state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .snapshot
             .unavailable_reason
             .clone()
-            .unwrap_or_else(|| MISSING_KEY_UNAVAILABLE_REASON.to_owned())
+            .unwrap_or_else(|| t("desktop.update.missing_public_key").to_owned())
     }
 }

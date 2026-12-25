@@ -13,6 +13,7 @@ use nndesk_infrastructure::updater::{
     VerifiedUpdateRelease, apply_prepared_update_and_relaunch, build_updater_http_client,
     download_and_verify_archive, prepare_update_payload,
 };
+use nndesk_ui::i18n::{t, tf};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -35,16 +36,16 @@ impl UpdateManager {
                     return Ok(());
                 }
                 UpdatePhase::Checking => {
-                    return Err("正在检查更新，请稍后再下载".to_owned());
+                    return Err(t("desktop.update.checking_wait").to_owned());
                 }
                 UpdatePhase::Installing { .. } => {
-                    return Err("正在安装更新并准备重启，请稍候".to_owned());
+                    return Err(t("desktop.update.installing_wait").to_owned());
                 }
                 _ => {}
             }
 
             let Some(release) = state.available_release.clone() else {
-                return Err("当前暂无可下载的新版本，请先检查更新".to_owned());
+                return Err(t("desktop.update.no_available_release").to_owned());
             };
             let cancel_handle = DownloadCancelHandle::new();
             state.download_cancel = Some(Arc::clone(&cancel_handle));
@@ -193,7 +194,10 @@ impl UpdateManager {
                     manager.finish_download_error(
                         &cancel_handle,
                         &release,
-                        format!("校验更新包后台任务异常终止：{join_err}"),
+                        tf(
+                            "desktop.update.verify_task_aborted",
+                            &[("error", &join_err.to_string())],
+                        ),
                     );
                 }
             }
@@ -235,7 +239,10 @@ impl UpdateManager {
         }
 
         let current_exe = std::env::current_exe().map_err(|err| {
-            format!("无法获取当前程序可执行文件路径，请前往发布页手动更新：{err}")
+            tf(
+                "desktop.update.current_exe_failed",
+                &[("error", &err.to_string())],
+            )
         })?;
 
         let payload = {
@@ -244,11 +251,11 @@ impl UpdateManager {
                 UpdatePhase::Installing { .. } => return Ok(()),
                 UpdatePhase::ReadyToInstall { .. } => {}
                 _ => {
-                    return Err("当前暂无已就绪的更新包，请先完成下载与校验".to_owned());
+                    return Err(t("desktop.update.no_ready_payload").to_owned());
                 }
             }
             let Some(payload) = state.prepared_payload.clone() else {
-                return Err("当前暂无已就绪的更新包，请先完成下载与校验".to_owned());
+                return Err(t("desktop.update.no_ready_payload").to_owned());
             };
             state.snapshot.phase = UpdatePhase::Installing {
                 version: payload.version().to_owned(),
@@ -284,7 +291,10 @@ impl UpdateManager {
                         Err(err) => {
                             warn!("通知应用主循环优雅退出失败：{err}");
                             (
-                                format!("已准备更新但通知应用退出失败，请手动重启 nnDesk：{err}"),
+                                tf(
+                                    "desktop.update.quit_notify_failed",
+                                    &[("error", &err.to_string())],
+                                ),
                                 false,
                             )
                         }
@@ -296,7 +306,13 @@ impl UpdateManager {
                 }
                 Err(join_err) => {
                     warn!("执行更新安装后台任务异常终止：{join_err}");
-                    (format!("执行更新安装任务异常终止：{join_err}"), true)
+                    (
+                        tf(
+                            "desktop.update.install_task_aborted",
+                            &[("error", &join_err.to_string())],
+                        ),
+                        true,
+                    )
                 }
             };
 

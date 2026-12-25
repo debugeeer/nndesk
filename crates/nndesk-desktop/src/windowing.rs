@@ -677,11 +677,15 @@ fn handle_window_command(
         }
         WindowCommand::RefreshLanguage { language } => {
             nndesk_ui::i18n::apply_language_preference(language);
+            desktop_runtime.refresh_localized_caches();
             let console = { registry.borrow().console.clone() };
             if let Some((handle, weak_console)) = console {
                 let _ = handle.update(cx, |_, window, cx| {
                     window.set_window_title(application_title());
-                    let _ = weak_console.update(cx, |_, cx| cx.notify());
+                    let _ = weak_console.update(cx, |view, cx| {
+                        view.refresh_snapshots(cx);
+                        cx.notify();
+                    });
                     window.refresh();
                 });
             }
