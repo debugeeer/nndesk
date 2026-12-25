@@ -6,9 +6,9 @@ use gpui_kit::{Bounds, WindowBounds, point, px, size};
 use nndesk_desktop::{
     desktop_prefs::DesktopPrefsManager,
     session_window_bounds::{
-        MAX_REMEMBERED_WINDOW_ENTRIES, PersistedSessionWindowEntry, RememberedWindowSize,
-        SessionWindowBoundsStore, SessionWindowSlot, TrackedSessionWindowSize,
-        resolve_session_window_bounds,
+        MAX_REMEMBERED_WINDOW_ENTRIES, PersistedScaleMode, PersistedSessionScaleEntry,
+        PersistedSessionWindowEntry, RememberedWindowSize, SessionWindowBoundsStore,
+        SessionWindowSlot, TrackedSessionWindowSize, resolve_session_window_bounds,
     },
     win_window_ops::is_session_window_in_mini_mode,
 };
@@ -528,4 +528,232 @@ fn tracked_session_window_size_filters_transient_states() {
             maximized: false,
         })
     );
+}
+
+/// 验证窗口尺寸与画布缩放模式的三级回退（设备精确记忆 → 全局最近记忆 → None）及快速协助场景持久化。
+#[test]
+fn resolve_window_size_and_scale_mode_fallback_across_devices_and_quick_assist() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dev_a = DeviceId::new();
+    let dev_b = DeviceId::new();
+    let new_dev = DeviceId::new();
+    let primary = SessionWindowSlot::Primary;
+    let sec_1 = SessionWindowSlot::Secondary { display_id: 1 };
+
+    let size_a = RememberedWindowSize {
+        width_px: 1440.0,
+        height_px: 900.0,
+        maximized: false,
+    };
+    let size_quick = RememberedWindowSize {
+        width_px: 1500.0,
+        height_px: 920.0,
+        maximized: true,
+    };
+
+    {
+        let mgr = DesktopPrefsManager::load_with_isolation(dir.path(), true);
+        mgr.save_session_window_size_for(Some(dev_a), primary, size_a)
+            .expect("save dev_a size");
+        mgr.save_session_scale_mode(Some(dev_a), primary, PersistedScaleMode::NativeOneToOne)
+            .expect("save dev_a scale");
+
+        // 新设备与快速协助应回退到全局最近值。
+        assert_eq!(
+            mgr.resolve_session_window_size(Some(new_dev), primary),
+            Some(size_a)
+        );
+        assert_eq!(mgr.resolve_session_window_size(None, primary), Some(size_a));
+        assert_eq!(
+            mgr.resolve_session_scale_mode(Some(new_dev), sec_1),
+            Some(PersistedScaleMode::NativeOneToOne)
+        );
+        assert_eq!(
+            mgr.resolve_session_scale_mode(None, primary),
+            Some(PersistedScaleMode::NativeOneToOne)
+        );
+
+        // 快速协助写入仅更新全局兜底，不污染 dev_a 精确记录。
+        mgr.save_session_window_size_for(None, primary, size_quick)
+            .expect("save quick assist size");
+        mgr.save_session_scale_mode(None, primary, PersistedScaleMode::Fit)
+            .expect("save quick assist scale");
+        assert_eq!(
+            mgr.resolve_session_window_size(Some(dev_a), primary),
+            Some(size_a)
+        );
+        assert_eq!(
+            mgr.resolve_session_scale_mode(Some(dev_a), primary),
+            Some(PersistedScaleMode::NativeOneToOne)
+        );
+        assert_eq!(
+            mgr.resolve_session_window_size(Some(dev_b), primary),
+            Some(size_quick)
+        );
+        assert_eq!(
+            mgr.resolve_session_scale_mode(Some(dev_b), primary),
+            Some(PersistedScaleMode::Fit)
+        );
+    }
+
+    // 重载后应完整保留精确记录与全局兜底，且枚举与 UI 类型双向转换无损。
+    let reloaded = DesktopPrefsManager::load_with_isolation(dir.path(), true);
+    assert_eq!(
+        reloaded.resolve_session_window_size(Some(dev_a), primary),
+        Some(size_a)
+    );
+    assert_eq!(
+        reloaded.resolve_session_window_size(None, primary),
+        Some(size_quick)
+    );
+    assert_eq!(
+        reloaded.resolve_session_scale_mode(Some(dev_a), primary),
+        Some(PersistedScaleMode::NativeOneToOne)
+    );
+    assert_eq!(
+        reloaded.resolve_session_scale_mode(None, primary),
+        Some(PersistedScaleMode::Fit)
+    );
+    assert_eq!(
+        PersistedScaleMode::from_ui(nndesk_ui::ScaleMode::NativeOneToOne).to_ui(),
+        nndesk_ui::ScaleMode::NativeOneToOne
+    );
+    assert_eq!(
+        PersistedScaleMode::from_ui(nndesk_ui::ScaleMode::Fit).to_ui(),
+        nndesk_ui::ScaleMode::Fit
+    );
+}
+
+/// 验证切换缩放模式立即落盘时不会覆盖或丢弃已有窗口尺寸记忆，且重复写入同一模式为无副作用操作。
+#[test]
+fn immediate_scale_mode_save_does_not_clobber_window_bounds() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dev = DeviceId::new();
+    let slot = SessionWindowSlot::Primary;
+    let saved_size = RememberedWindowSize {
+        width_px: 1360.0,
+        height_px: 840.0,
+        maximized: false,
+    };
+
+    let mgr = DesktopPrefsManager::load_with_isolation(dir.path(), true);
+    mgr.save_session_window_size_for(Some(dev), slot, saved_size)
+        .expect("save bounds");
+    mgr.save_session_scale_mode(Some(dev), slot, PersistedScaleMode::NativeOneToOne)
+        .expect("save scale mode");
+
+    let path = dir.path().join("session_window_bounds.json");
+    let before = std::fs::read(&path).expect("read before noop");
+    mgr.save_session_scale_mode(Some(dev), slot, PersistedScaleMode::NativeOneToOne)
+        .expect("noop scale save");
+    let after = std::fs::read(&path).expect("read after noop");
+    assert_eq!(before, after);
+
+    let reloaded = DesktopPrefsManager::load_with_isolation(dir.path(), true);
+    assert_eq!(
+        reloaded.remembered_session_window_size(dev, slot),
+        Some(saved_size)
+    );
+    assert_eq!(
+        reloaded.resolve_session_scale_mode(Some(dev), slot),
+        Some(PersistedScaleMode::NativeOneToOne)
+    );
+}
+
+/// 验证 `remove_device` 同步清理窗口尺寸与缩放模式记录，并验证旧版缺字段 JSON 与 `sanitize` 兼容清洗。
+#[test]
+fn remove_device_clears_scale_entries_and_legacy_json_defaults_safely() {
+    let mut store = SessionWindowBoundsStore::default();
+    let dev_a = DeviceId::new();
+    let dev_b = DeviceId::new();
+    let primary = SessionWindowSlot::Primary;
+    let sec_1 = SessionWindowSlot::Secondary { display_id: 1 };
+
+    let size_valid = RememberedWindowSize {
+        width_px: 1280.0,
+        height_px: 800.0,
+        maximized: false,
+    };
+    assert!(store.upsert_window_size(Some(dev_a), primary, size_valid, 10));
+    assert!(store.upsert_scale_mode(Some(dev_a), primary, PersistedScaleMode::NativeOneToOne, 11));
+    assert!(store.upsert_scale_mode(Some(dev_a), sec_1, PersistedScaleMode::Fit, 12));
+    assert!(store.upsert_scale_mode(Some(dev_b), primary, PersistedScaleMode::NativeOneToOne, 13));
+
+    // dev_a 仅有缩放记录的槽位也应随设备移除，dev_b 完整保留。
+    assert!(store.remove_device(dev_a));
+    assert!(store.entries.is_empty());
+    assert_eq!(store.scale_entries.len(), 1);
+    assert_eq!(store.scale_entries[0].device_id, dev_b);
+
+    // sanitize 需清理无效 last_window_size 并去重/裁剪 scale_entries。
+    store.last_window_size = Some(RememberedWindowSize {
+        width_px: f32::NAN,
+        height_px: 800.0,
+        maximized: false,
+    });
+    store.scale_entries.push(PersistedSessionScaleEntry {
+        device_id: dev_b,
+        slot: primary,
+        scale_mode: PersistedScaleMode::Fit,
+        updated_at_ms: 99,
+    });
+    store.sanitize();
+    assert_eq!(store.last_window_size, None);
+    assert_eq!(store.scale_entries.len(), 1);
+    assert_eq!(store.scale_entries[0].scale_mode, PersistedScaleMode::Fit);
+
+    // 旧版仅含 entries 的 session_window_bounds.json 与缺新字段的 ui_preferences.json 必须安全反序列化。
+    let dir = tempfile::tempdir().expect("tempdir");
+    let legacy_bounds = format!(
+        r#"{{
+            "entries": [
+                {{
+                    "device_id": "{dev_b}",
+                    "slot": {{ "kind": "primary" }},
+                    "size": {{ "width_px": 1400.0, "height_px": 880.0 }},
+                    "updated_at_ms": 50
+                }}
+            ]
+        }}"#
+    );
+    std::fs::write(dir.path().join("session_window_bounds.json"), legacy_bounds)
+        .expect("write legacy bounds");
+    std::fs::write(dir.path().join("ui_preferences.json"), r#"{ "prevent_sleep": true }"#)
+        .expect("write legacy ui prefs");
+
+    let mgr = DesktopPrefsManager::load_with_isolation(dir.path(), true);
+    assert_eq!(
+        mgr.resolve_session_window_size(Some(dev_b), primary),
+        Some(RememberedWindowSize {
+            width_px: 1400.0,
+            height_px: 880.0,
+            maximized: false,
+        })
+    );
+    assert_eq!(mgr.resolve_session_scale_mode(Some(dev_b), primary), None);
+    let prefs = mgr.ui_preferences();
+    assert!(prefs.prevent_sleep);
+    assert!(!prefs.show_telemetry_hud);
+    assert!(!prefs.auto_lock_input_in_fullscreen);
+}
+
+/// 验证 `show_telemetry_hud` 与 `auto_lock_input_in_fullscreen` 偏好默认值与跨实例原子持久化。
+#[test]
+fn ui_preferences_persist_telemetry_hud_and_auto_lock_fullscreen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let mgr = DesktopPrefsManager::load_with_isolation(dir.path(), true);
+        let defaults = mgr.ui_preferences();
+        assert!(!defaults.show_telemetry_hud);
+        assert!(!defaults.auto_lock_input_in_fullscreen);
+        mgr.update_ui_preferences(|prefs| {
+            prefs.show_telemetry_hud = true;
+            prefs.auto_lock_input_in_fullscreen = true;
+        })
+        .expect("update ui prefs");
+    }
+    let reloaded = DesktopPrefsManager::load_with_isolation(dir.path(), true);
+    let prefs = reloaded.ui_preferences();
+    assert!(prefs.show_telemetry_hud);
+    assert!(prefs.auto_lock_input_in_fullscreen);
 }

@@ -35,8 +35,9 @@ pub use bridge::{
     MacKeyMapping, MacModifierTarget, OfferedRemoteFilesSummary, PeripheralDriverSnapshot,
     PortForwardRuleView, RegistrationError, RegistrationErrorKind, RegistrationMode, RemoteFsEntry,
     RemoteFsEntryKind, ServerProbeResult, SessionCommandBridge, SessionLaunchRequest,
-    SystemControlAck, SystemControlKind, TransferProgressItem, UiAppBridge, UiExtraPreferences,
-    UpdatePhase, UpdateStatusSnapshot, VirtualAudioDriverSummary, VirtualDisplayDriverSummary,
+    SessionPointerLockMode, SystemControlAck, SystemControlKind, TransferProgressItem,
+    UiAppBridge, UiExtraPreferences, UpdatePhase, UpdateStatusSnapshot,
+    VirtualAudioDriverSummary, VirtualDisplayDriverSummary,
 };
 pub use console::controlled_view::format_duration_hms;
 pub use console::{
@@ -56,6 +57,11 @@ pub use session::{
         AckOutcome, BannerTone, ControlCapabilityDecision, SessionFeature, SystemControlAckTracker,
         TrackedSystemControlAck, evaluate_feature_capability, localize_permission_label,
         resolve_effective_access_mode, resolve_local_display_spec,
+    },
+    capture_policy::{
+        FullscreenInputLockTransition, OsInputLockInput, OsInputLockPlan,
+        WindowInputLockToggleResult, resolve_fullscreen_input_lock_transition,
+        resolve_os_input_lock_plan, resolve_window_input_lock_toggle,
     },
     evaluate_host_audio_switch_gates, evaluate_host_audio_switch_gates_with_confirmation,
     fullscreen_hud::{FULLSCREEN_INITIAL_REVEAL_DURATION, FullscreenHudState},

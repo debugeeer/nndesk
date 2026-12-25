@@ -226,6 +226,14 @@ pub struct RemoteSessionView {
     pub(crate) game_mode_active: bool,
     pub(crate) pre_game_profile: Option<(StreamProfile, BitrateChoice)>,
     pub(crate) capture_system_combos: bool,
+    /// 桌面「锁定键鼠到远控窗口」开关状态（与游戏相对锁鼠解耦）。
+    pub(crate) window_input_lock: bool,
+    /// 进入全屏前记录的桌面窗口锁定态，用于退出全屏时按原态还原。
+    pub(crate) pre_fullscreen_window_input_lock: Option<bool>,
+    /// 「进入全屏时自动锁定键鼠到远控窗口」偏好缓存。
+    pub(crate) auto_lock_input_in_fullscreen: bool,
+    /// 通过 `Ctrl+Alt+K` 临时释放键鼠回本地主机时置位，点击画布或再按快捷键后清除。
+    pub(crate) input_temporarily_released: bool,
     pub(crate) granted_access_mode: AccessMode,
     pub(crate) local_view_only_override: bool,
     pub(crate) native_scroll: (f32, f32),
@@ -270,6 +278,7 @@ pub struct RemoteSessionView {
     pub(crate) last_notified_elapsed_secs: Option<u64>,
     pub(crate) last_hook_state: Option<(bool, bool)>,
     pub(crate) last_pointer_lock_state: Option<bool>,
+    pub(crate) last_pointer_lock_mode: Option<crate::bridge::SessionPointerLockMode>,
     pub(crate) focus_handle: FocusHandle,
     owner_window: AnyWindowHandle,
     _focus_sub: Subscription,
@@ -323,6 +332,9 @@ impl RemoteSessionView {
         let force_relay_enabled = bridge.is_force_relay_enabled() || snapshot.force_relay;
         let selected_output_device = bridge.selected_audio_output_device();
         let selected_input_device = bridge.selected_audio_input_device();
+        let initial_hud_visible = bridge.initial_show_telemetry_hud();
+        let initial_scale_mode = bridge.initial_scale_mode();
+        let initial_auto_lock_fullscreen = bridge.initial_auto_lock_input_in_fullscreen();
         let preferred_desktop_cursor_mode = match snapshot.profile.cursor_mode {
             CursorMode::GameRelativeLocked => CursorMode::Smart,
             other => other,
@@ -497,7 +509,7 @@ impl RemoteSessionView {
             window_scale_factor,
             local_display_spec,
             input_bridge,
-            scale_mode: ScaleMode::Fit,
+            scale_mode: initial_scale_mode,
             resolution_preset: ResolutionPreset::Auto,
             pending_virtual_display_preset: None,
             adaptive_window_resolution: false,
@@ -530,6 +542,10 @@ impl RemoteSessionView {
             game_mode_active: false,
             pre_game_profile: None,
             capture_system_combos: true,
+            window_input_lock: false,
+            pre_fullscreen_window_input_lock: None,
+            auto_lock_input_in_fullscreen: initial_auto_lock_fullscreen,
+            input_temporarily_released: false,
             granted_access_mode,
             local_view_only_override: false,
             native_scroll: (0.0, 0.0),
@@ -538,7 +554,7 @@ impl RemoteSessionView {
             virtual_display_slots: HashMap::new(),
             active_topbar_popover: None,
             fullscreen_hud: FullscreenHudState::default(),
-            hud_visible: true,
+            hud_visible: initial_hud_visible,
             control_ack,
             lock_on_disconnect: false,
             pending_power_confirm: None,
@@ -573,6 +589,7 @@ impl RemoteSessionView {
             last_notified_elapsed_secs: None,
             last_hook_state: None,
             last_pointer_lock_state: None,
+            last_pointer_lock_mode: None,
             focus_handle,
             owner_window,
             _focus_sub: focus_sub,

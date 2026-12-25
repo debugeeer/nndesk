@@ -360,10 +360,10 @@ fn windows_simultaneous_ctrl_alt_preserves_both_modifiers_without_false_altgr() 
         } if modifiers.contains(ModifierFlags::CTRL) && modifiers.contains(ModifierFlags::ALT)
     ));
 
-    // Ctrl+Alt 期间按非保留普通键 Q：修饰键位图同时保留 CTRL 与 ALT
-    let q_down = bridge.on_key_down(
+    // Ctrl+Alt 期间按非保留普通键 X：修饰键位图同时保留 CTRL 与 ALT（Q 已保留为 Ctrl+Alt+Q 断开会话）
+    let x_down = bridge.on_key_down(
         &make_keystroke(
-            "q",
+            "x",
             Modifiers {
                 control: true,
                 alt: true,
@@ -374,18 +374,18 @@ fn windows_simultaneous_ctrl_alt_preserves_both_modifiers_without_false_altgr() 
         true,
         false,
     );
-    match q_down {
+    match x_down {
         KeyDispatchOutcome::RemoteEvents(events) => {
             assert!(matches!(
                 events.as_slice(),
                 [ReliableInputEvent::Key {
-                    hid_usage: Some(0x14),
+                    hid_usage: Some(0x1B),
                     modifiers,
                     ..
                 }] if modifiers.contains(ModifierFlags::CTRL) && modifiers.contains(ModifierFlags::ALT)
             ));
         }
-        other => panic!("期望透传同时携带 Ctrl+Alt 的 Q，实际 {other:?}"),
+        other => panic!("期望透传同时携带 Ctrl+Alt 的 X，实际 {other:?}"),
     }
 
     // 同时松开 Ctrl+Alt：逆序释放 ALT_LEFT 与 CONTROL_LEFT，零粘滞键
@@ -484,15 +484,40 @@ fn platform_adaptive_shortcuts_cover_macbook_and_linux_alternatives() {
         format_shortcut_for_os(LocalShortcutAction::ToggleFullscreen, DeviceOs::Windows),
         "Ctrl+Alt+F"
     );
+    assert_eq!(
+        format_shortcut_for_os(LocalShortcutAction::ToggleWindowInputLock, DeviceOs::MacOs),
+        "⌃⌥K"
+    );
+    assert_eq!(
+        format_shortcut_for_os(LocalShortcutAction::DisconnectSession, DeviceOs::MacOs),
+        "⌃⌥Q"
+    );
+    assert_eq!(
+        format_shortcut_for_os(
+            LocalShortcutAction::ToggleWindowInputLock,
+            DeviceOs::Windows
+        ),
+        "Ctrl+Alt+K"
+    );
+    assert_eq!(
+        format_shortcut_for_os(LocalShortcutAction::DisconnectSession, DeviceOs::Windows),
+        "Ctrl+Alt+Q"
+    );
 
     let mac_list = settings_shortcut_labels_for_os(DeviceOs::MacOs);
+    assert_eq!(mac_list.len(), 12);
     assert!(
         mac_list
             .iter()
             .all(|(_, text)| text.contains("⌃⌥") || text.contains("⌥⇧"))
     );
+    assert!(mac_list.iter().any(|(_, text)| *text == "⌃⌥K"));
+    assert!(mac_list.iter().any(|(_, text)| *text == "⌃⌥Q"));
     let linux_list = settings_shortcut_labels_for_os(DeviceOs::Linux);
+    assert_eq!(linux_list.len(), 12);
     assert!(linux_list.iter().any(|(_, text)| text.contains("[ / ]")));
+    assert!(linux_list.iter().any(|(_, text)| *text == "Ctrl + Alt + K"));
+    assert!(linux_list.iter().any(|(_, text)| *text == "Ctrl + Alt + Q"));
 }
 
 #[test]

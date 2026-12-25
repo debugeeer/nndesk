@@ -21,6 +21,7 @@ use crate::{
         RemoteSessionView,
         actions_controls::close_blocking_popovers_for_mini_mode,
         capabilities::{BannerTone, SessionFeature},
+        capture_policy::resolve_window_input_lock_toggle,
         control_center_security::{
             evaluate_host_audio_switch_gates_with_confirmation, restore_host_audio_switch_disabled,
         },
@@ -277,12 +278,119 @@ impl RemoteSessionView {
             crate::i18n::t("session.actions.game_pointer_unlocked").to_owned()
         };
         self.apply_profile_with_note(next, note, cx);
+        if !unlocking && self.snapshot.profile.cursor_mode == CursorMode::GameRelativeLocked {
+            self.input_temporarily_released = false;
+        }
         if unlocking && self.snapshot.profile.cursor_mode != CursorMode::GameRelativeLocked {
             self.game_mode_active = false;
         }
         if let Some(window) = window {
             self.sync_os_input_hooks(window);
         }
+    }
+
+    /// 切换桌面「锁定键鼠到远控窗口」（`Ctrl+Alt+K` / `⌃⌥K`）：
+    /// 锁定时按 OS 能力门控（非 Windows 诚实提示不支持且不伪造锁定态）；解锁时若处于游戏相对锁鼠一并退出，
+    /// 并置位 `input_temporarily_released` 暂停键盘钩子放行 `Alt+Tab` / `Win` 回本地主机。
+    pub(crate) fn toggle_window_input_lock(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let result = resolve_window_input_lock_toggle(
+            self.window_input_lock,
+            self.snapshot.profile.cursor_mode == CursorMode::GameRelativeLocked,
+            self.input_temporarily_released,
+        );
+        let shortcut = format_local_shortcut(LocalShortcutAction::ToggleWindowInputLock);
+        if result.next_window_input_lock {
+            if !self.bridge.supports_window_cursor_confinement() {
+                self.show_banner_with_tone(
+                    BannerTone::Info,
+                    crate::i18n::t("session.actions.window_input_lock_win_only"),
+                    cx,
+                );
+                return;
+            }
+            self.window_input_lock = true;
+            self.input_temporarily_released = false;
+            if let Some(window) = window {
+                self.sync_os_input_hooks(window);
+            }
+            self.show_banner_with_tone(
+                BannerTone::Info,
+                crate::i18n::tf(
+                    "session.actions.window_input_locked",
+                    &[("shortcut", shortcut)],
+                ),
+                cx,
+            );
+            return;
+        }
+        self.window_input_lock = false;
+        self.input_temporarily_released = result.next_input_temporarily_released;
+        if result.exit_game_relative_lock {
+            let mut next = self.snapshot.profile.clone();
+            next.cursor_mode = self.preferred_desktop_cursor_mode;
+            self.apply_profile_with_note(
+                next,
+                crate::i18n::t("session.actions.game_pointer_unlocked").to_owned(),
+                cx,
+            );
+            if self.snapshot.profile.cursor_mode != CursorMode::GameRelativeLocked {
+                self.game_mode_active = false;
+            }
+        }
+        self.release_input_guard(cx);
+        if let Some(window) = window {
+            self.sync_os_input_hooks(window);
+        }
+        self.show_banner_with_tone(
+            BannerTone::Info,
+            crate::i18n::tf(
+                "session.actions.window_input_unlocked",
+                &[("shortcut", shortcut)],
+            ),
+            cx,
+        );
+    }
+
+    /// 切换「全屏时自动锁定键鼠」全局偏好并持久化；已在全屏中启用时同步记录原锁定态并立即上锁。
+    pub(crate) fn toggle_auto_lock_input_in_fullscreen(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.bridge.supports_window_cursor_confinement() {
+            self.show_banner_with_tone(
+                BannerTone::Info,
+                crate::i18n::t("session.actions.window_input_lock_win_only"),
+                cx,
+            );
+            return;
+        }
+        let next = !self.auto_lock_input_in_fullscreen;
+        self.auto_lock_input_in_fullscreen = next;
+        self.bridge.set_auto_lock_input_in_fullscreen(next);
+        if next && self.fullscreen_hud.is_active() {
+            if self.pre_fullscreen_window_input_lock.is_none() {
+                self.pre_fullscreen_window_input_lock = Some(self.window_input_lock);
+            }
+            self.window_input_lock = true;
+            self.input_temporarily_released = false;
+            if let Some(window) = window {
+                self.sync_os_input_hooks(window);
+            }
+        }
+        self.show_banner_with_tone(
+            BannerTone::Info,
+            if next {
+                crate::i18n::t("session.actions.auto_lock_fullscreen_enabled")
+            } else {
+                crate::i18n::t("session.actions.auto_lock_fullscreen_disabled")
+            },
+            cx,
+        );
     }
 
     /// 打开远控会话窗口内的居中端口映射模态弹框，立即收起控制中心/顶栏浮层并暂停底层 OS 键鼠钩子。

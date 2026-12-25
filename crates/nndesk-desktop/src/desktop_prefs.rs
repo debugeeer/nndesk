@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::session_window_bounds::{
-    RememberedWindowSize, SessionWindowBoundsStore, SessionWindowSlot,
+    PersistedScaleMode, RememberedWindowSize, SessionWindowBoundsStore, SessionWindowSlot,
 };
 
 const UI_PREFS_FILE: &str = "ui_preferences.json";
@@ -243,6 +243,10 @@ struct PersistedUiPrefs {
     hardware_codec_enabled: bool,
     #[serde(default)]
     keep_virtual_displays_on_disconnect: bool,
+    #[serde(default)]
+    show_telemetry_hud: bool,
+    #[serde(default)]
+    auto_lock_input_in_fullscreen: bool,
 }
 
 impl From<&UiExtraPreferences> for PersistedUiPrefs {
@@ -272,6 +276,8 @@ impl From<&UiExtraPreferences> for PersistedUiPrefs {
             ),
             hardware_codec_enabled: prefs.hardware_codec_enabled,
             keep_virtual_displays_on_disconnect: prefs.keep_virtual_displays_on_disconnect,
+            show_telemetry_hud: prefs.show_telemetry_hud,
+            auto_lock_input_in_fullscreen: prefs.auto_lock_input_in_fullscreen,
         }
     }
 }
@@ -302,6 +308,8 @@ impl From<PersistedUiPrefs> for UiExtraPreferences {
             ),
             hardware_codec_enabled: raw.hardware_codec_enabled,
             keep_virtual_displays_on_disconnect: raw.keep_virtual_displays_on_disconnect,
+            show_telemetry_hud: raw.show_telemetry_hud,
+            auto_lock_input_in_fullscreen: raw.auto_lock_input_in_fullscreen,
         }
     }
 }
@@ -751,7 +759,7 @@ impl DesktopPrefsManager {
         Ok(())
     }
 
-    /// 读取指定设备与窗口槽位的记忆会话窗口尺寸（损坏或非正记录返回 `None`）。
+    /// 读取指定设备与窗口槽位的精确记忆会话窗口尺寸（损坏或非正记录返回 `None`，不做全局兜底）。
     pub fn remembered_session_window_size(
         &self,
         device_id: DeviceId,
@@ -763,10 +771,22 @@ impl DesktopPrefsManager {
             .get(device_id, slot)
     }
 
-    /// 更新并原子落盘指定设备与窗口槽位的会话窗口尺寸；无效值或未实质变化时直接跳过磁盘写入。
-    pub fn save_session_window_size(
+    /// 按「设备精确记忆 → 全局最近尺寸 → None」解析会话窗口初始尺寸，覆盖快速协助与首次连接新设备。
+    pub fn resolve_session_window_size(
         &self,
-        device_id: DeviceId,
+        device_id: Option<DeviceId>,
+        slot: SessionWindowSlot,
+    ) -> Option<RememberedWindowSize> {
+        self.session_window_bounds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .resolve_window_size(device_id, slot)
+    }
+
+    /// 更新并原子落盘指定设备或全局兜底的会话窗口尺寸；无效值或未实质变化时直接跳过磁盘写入。
+    pub fn save_session_window_size_for(
+        &self,
+        device_id: Option<DeviceId>,
         slot: SessionWindowSlot,
         size: RememberedWindowSize,
     ) -> Result<(), String> {
@@ -775,7 +795,49 @@ impl DesktopPrefsManager {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let mut next = guard.clone();
-        if !next.upsert(device_id, slot, size, now_unix_ms()) {
+        if !next.upsert_window_size(device_id, slot, size, now_unix_ms()) {
+            return Ok(());
+        }
+        write_json_atomic(&self.root_dir.join(SESSION_WINDOW_BOUNDS_FILE), &next)?;
+        *guard = next;
+        Ok(())
+    }
+
+    /// 更新并原子落盘指定设备与窗口槽位的会话窗口尺寸（委托给 `save_session_window_size_for` 复用统一落盘路径）。
+    pub fn save_session_window_size(
+        &self,
+        device_id: DeviceId,
+        slot: SessionWindowSlot,
+        size: RememberedWindowSize,
+    ) -> Result<(), String> {
+        self.save_session_window_size_for(Some(device_id), slot, size)
+    }
+
+    /// 按「设备精确记忆 → 全局最近缩放模式 → None」解析会话初始画布缩放模式。
+    pub fn resolve_session_scale_mode(
+        &self,
+        device_id: Option<DeviceId>,
+        slot: SessionWindowSlot,
+    ) -> Option<PersistedScaleMode> {
+        self.session_window_bounds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .resolve_scale_mode(device_id, slot)
+    }
+
+    /// 立即更新并原子落盘画布缩放模式；仅修改缩放相关字段，绝不覆写已记录的窗口尺寸。
+    pub fn save_session_scale_mode(
+        &self,
+        device_id: Option<DeviceId>,
+        slot: SessionWindowSlot,
+        mode: PersistedScaleMode,
+    ) -> Result<(), String> {
+        let mut guard = self
+            .session_window_bounds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut next = guard.clone();
+        if !next.upsert_scale_mode(device_id, slot, mode, now_unix_ms()) {
             return Ok(());
         }
         write_json_atomic(&self.root_dir.join(SESSION_WINDOW_BOUNDS_FILE), &next)?;

@@ -8,10 +8,15 @@ use gpui_kit::{Context, IntoElement, Render, Window, deferred, div, prelude::*, 
 use nndesk_domain::{CursorMode, SessionPhase};
 
 use crate::{
+    bridge::SessionPointerLockMode,
     session::{
         DEFERRED_PRIORITY_MODAL, DEFERRED_PRIORITY_TOAST, RemoteSessionView,
         capabilities::{BannerTone, should_refresh_local_display_spec},
+        capture_policy::{
+            OsInputLockInput, resolve_fullscreen_input_lock_transition, resolve_os_input_lock_plan,
+        },
         control_center, fullscreen_hud,
+        input_bridge::{InputBridge, LocalShortcutAction, format_local_shortcut},
         lifecycle::resolve_window_local_display_spec,
         overlays::{
             self, render_offered_files_bar, render_phase_overlay, render_power_confirm_overlay,
@@ -57,24 +62,39 @@ impl RemoteSessionView {
             && self.focus_handle.is_focused(window)
     }
 
-    /// 将当前画布活跃状态同步到底层 OS 键盘钩子与游戏相对锁鼠桥接，仅在状态变化时下发避免抖动。
+    /// 将当前画布活跃状态与锁定策略同步到底层 OS 键盘钩子及光标限制模式，仅在状态变化时下发避免抖动。
     pub(crate) fn sync_os_input_hooks(&mut self, window: &Window) {
-        let canvas_active = self.is_canvas_input_active(window);
-        let hook_state = (canvas_active, self.capture_system_combos);
+        let plan = resolve_os_input_lock_plan(OsInputLockInput {
+            canvas_active: self.is_canvas_input_active(window),
+            capture_system_combos: self.capture_system_combos,
+            window_input_lock: self.window_input_lock,
+            game_relative_locked: self.snapshot.profile.cursor_mode
+                == CursorMode::GameRelativeLocked,
+            input_temporarily_released: self.input_temporarily_released,
+            supports_window_cursor_confinement: self.bridge.supports_window_cursor_confinement(),
+        });
+        let hook_state = (
+            plan.keyboard_hook_active,
+            plan.keyboard_capture_system_combos,
+        );
         if self.last_hook_state != Some(hook_state) {
             self.last_hook_state = Some(hook_state);
-            self.bridge
-                .set_keyboard_hook_state(canvas_active, self.capture_system_combos);
+            self.bridge.set_keyboard_hook_state(
+                plan.keyboard_hook_active,
+                plan.keyboard_capture_system_combos,
+            );
+            self.input_bridge
+                .set_capturing(plan.keyboard_hook_active && plan.keyboard_capture_system_combos);
         }
-        let pointer_lock =
-            canvas_active && self.snapshot.profile.cursor_mode == CursorMode::GameRelativeLocked;
-        if self.last_pointer_lock_state != Some(pointer_lock) {
-            self.last_pointer_lock_state = Some(pointer_lock);
-            self.bridge.set_pointer_lock_active(pointer_lock);
+        if self.last_pointer_lock_mode != Some(plan.pointer_lock_mode) {
+            self.last_pointer_lock_mode = Some(plan.pointer_lock_mode);
+            self.last_pointer_lock_state =
+                Some(plan.pointer_lock_mode == SessionPointerLockMode::RelativeRaw);
+            self.bridge.set_pointer_lock_mode(plan.pointer_lock_mode);
         }
     }
 
-    /// 强制解除底层 OS 系统键盘钩子与指针锁定（失焦、断线或视图销毁时调用，彻底防止钩子泄漏）。
+    /// 强制解除底层 OS 系统键盘钩子与指针锁定/围栏（失焦、断线或视图销毁时调用，彻底防止钩子泄漏）。
     pub(crate) fn reset_os_input_hooks(&mut self) {
         let off_hook = (false, self.capture_system_combos);
         if self.last_hook_state != Some(off_hook) {
@@ -82,9 +102,11 @@ impl RemoteSessionView {
             self.bridge
                 .set_keyboard_hook_state(false, self.capture_system_combos);
         }
-        if self.last_pointer_lock_state != Some(false) {
+        if self.last_pointer_lock_mode != Some(SessionPointerLockMode::Off) {
+            self.last_pointer_lock_mode = Some(SessionPointerLockMode::Off);
             self.last_pointer_lock_state = Some(false);
-            self.bridge.set_pointer_lock_active(false);
+            self.bridge
+                .set_pointer_lock_mode(SessionPointerLockMode::Off);
         }
     }
 
@@ -153,7 +175,8 @@ impl RemoteSessionView {
         .detach();
     }
 
-    /// 原生切换与本地切换共用入口；外部退出时收起菜单并归还捕获，外部进入时保活已打开的控制中心。
+    /// 原生切换与本地切换共用入口；外部退出时收起菜单并归还捕获，外部进入时保活已打开的控制中心，
+    /// 并按「全屏自动锁定键鼠」策略记录/还原 `window_input_lock` 快照，自动上锁时提示解锁快捷键。
     fn sync_window_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let window_fullscreen = window.is_fullscreen();
         if let Some(generation) = self
@@ -161,9 +184,36 @@ impl RemoteSessionView {
             .sync_with_window_fullscreen(window_fullscreen)
         {
             let closed_popover = self.close_topbar_popovers();
+            let was_locked = self.window_input_lock;
+            let auto_lock = self.auto_lock_input_in_fullscreen
+                && self.bridge.supports_window_cursor_confinement();
+            let transition = resolve_fullscreen_input_lock_transition(
+                window_fullscreen,
+                auto_lock,
+                self.window_input_lock,
+                self.pre_fullscreen_window_input_lock,
+            );
+            self.window_input_lock = transition.next_window_input_lock;
+            self.pre_fullscreen_window_input_lock = transition.next_pre_fullscreen_lock;
+            if transition.clear_temporarily_released {
+                self.input_temporarily_released = false;
+            }
             if window_fullscreen {
                 self.fullscreen_hud.set_menu_open(self.control_center.open);
                 self.schedule_fullscreen_auto_hide(generation, cx);
+                if !was_locked && self.window_input_lock {
+                    self.show_banner_with_tone(
+                        BannerTone::Info,
+                        crate::i18n::tf(
+                            "session.actions.window_input_locked",
+                            &[(
+                                "shortcut",
+                                format_local_shortcut(LocalShortcutAction::ToggleWindowInputLock),
+                            )],
+                        ),
+                        cx,
+                    );
+                }
             } else if self.control_center.open {
                 self.close_control_center_with_focus(window, cx);
             }
@@ -259,6 +309,22 @@ impl Render for RemoteSessionView {
                     if matches!(key.as_str(), "escape" | "esc")
                         && view.dismiss_top_overlay_on_escape(window, cx)
                     {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        return;
+                    }
+                    // 在外层容器兜底拦截本地保留快捷键，修复焦点落在顶栏/覆盖层等非画布元素时快捷键失灵。
+                    if !view.has_modal_dialog()
+                        && !event.is_held
+                        && let Some(action) = InputBridge::match_local_shortcut(&event.keystroke)
+                    {
+                        let pre = view
+                            .input_bridge
+                            .release_for_local_shortcut(view.snapshot.access_mode, view.is_streaming());
+                        for ev in pre {
+                            let _ = view.bridge.send_reliable_input(ev);
+                        }
+                        view.execute_local_shortcut(action, window, cx);
                         cx.stop_propagation();
                         window.prevent_default();
                         return;

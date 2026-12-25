@@ -78,11 +78,13 @@ pub const fn format_shortcut_for_os(action: LocalShortcutAction, os: DeviceOs) -
         (DeviceOs::MacOs, LocalShortcutAction::NextDisplay) => "⌃⌥→",
         (DeviceOs::MacOs, LocalShortcutAction::ToggleControlCenter) => "⌃⌥M",
         (DeviceOs::MacOs, LocalShortcutAction::ToggleCursorMode) => "⌃⌥↩",
+        (DeviceOs::MacOs, LocalShortcutAction::ToggleWindowInputLock) => "⌃⌥K",
         (DeviceOs::MacOs, LocalShortcutAction::ToggleHideFullscreenStrip) => "⌃⌥G",
         (DeviceOs::MacOs, LocalShortcutAction::ToggleTelemetryHud) => "⌃⌥H",
         (DeviceOs::MacOs, LocalShortcutAction::SendCtrlAltDel) => "⌃⌥⌫",
         (DeviceOs::MacOs, LocalShortcutAction::ToggleMiniWindow) => "⌃⌥U",
         (DeviceOs::MacOs, LocalShortcutAction::OpenRemoteTerminal) => "⌃⌥T",
+        (DeviceOs::MacOs, LocalShortcutAction::DisconnectSession) => "⌃⌥Q",
         (DeviceOs::MacOs, LocalShortcutAction::ToggleViewOnly) => "⌥⇧V",
         (DeviceOs::Linux, LocalShortcutAction::PrevDisplay) => "Ctrl+Alt+← / [",
         (DeviceOs::Linux, LocalShortcutAction::NextDisplay) => "Ctrl+Alt+→ / ]",
@@ -91,11 +93,13 @@ pub const fn format_shortcut_for_os(action: LocalShortcutAction, os: DeviceOs) -
         (_, LocalShortcutAction::NextDisplay) => "Ctrl+Alt+→",
         (_, LocalShortcutAction::ToggleControlCenter) => "Ctrl+Alt+M",
         (_, LocalShortcutAction::ToggleCursorMode) => "Ctrl+Alt+Enter",
+        (_, LocalShortcutAction::ToggleWindowInputLock) => "Ctrl+Alt+K",
         (_, LocalShortcutAction::ToggleHideFullscreenStrip) => "Ctrl+Alt+G",
         (_, LocalShortcutAction::ToggleTelemetryHud) => "Ctrl+Alt+H",
         (_, LocalShortcutAction::SendCtrlAltDel) => "Ctrl+Alt+End",
         (_, LocalShortcutAction::ToggleMiniWindow) => "Ctrl+Alt+U",
         (_, LocalShortcutAction::OpenRemoteTerminal) => "Ctrl+Alt+T",
+        (_, LocalShortcutAction::DisconnectSession) => "Ctrl+Alt+Q",
         (_, LocalShortcutAction::ToggleViewOnly) => "Alt+Shift+V",
     }
 }
@@ -106,7 +110,7 @@ pub const fn format_local_shortcut(action: LocalShortcutAction) -> &'static str 
 }
 
 /// 设置页同时展示全屏主键和备用键，便于与截图工具共用，紧凑的主快捷键标签独立保留。
-pub fn settings_shortcut_labels_for_os(os: DeviceOs) -> [(&'static str, &'static str); 10] {
+pub fn settings_shortcut_labels_for_os(os: DeviceOs) -> [(&'static str, &'static str); 12] {
     match os {
         DeviceOs::MacOs => [
             (
@@ -114,6 +118,10 @@ pub fn settings_shortcut_labels_for_os(os: DeviceOs) -> [(&'static str, &'static
                 "⌃⌥M",
             ),
             (crate::i18n::t("session.keymap.toggle_game_cursor"), "⌃⌥↩"),
+            (
+                crate::i18n::t("session.keymap.toggle_window_input_lock"),
+                "⌃⌥K",
+            ),
             (crate::i18n::t("session.keymap.switch_display"), "⌃⌥← / →"),
             (crate::i18n::t("session.keymap.mini_window"), "⌃⌥U"),
             (crate::i18n::t("session.keymap.open_remote_terminal"), "⌃⌥T"),
@@ -128,6 +136,7 @@ pub fn settings_shortcut_labels_for_os(os: DeviceOs) -> [(&'static str, &'static
                 crate::i18n::t("session.keymap.toggle_fullscreen"),
                 "⌃⌥F / F11",
             ),
+            (crate::i18n::t("session.keymap.disconnect_session"), "⌃⌥Q"),
         ],
         DeviceOs::Linux => [
             (
@@ -137,6 +146,10 @@ pub fn settings_shortcut_labels_for_os(os: DeviceOs) -> [(&'static str, &'static
             (
                 crate::i18n::t("session.keymap.toggle_game_cursor"),
                 "Ctrl + Alt + Enter",
+            ),
+            (
+                crate::i18n::t("session.keymap.toggle_window_input_lock"),
+                "Ctrl + Alt + K",
             ),
             (
                 crate::i18n::t("session.keymap.switch_display"),
@@ -170,6 +183,10 @@ pub fn settings_shortcut_labels_for_os(os: DeviceOs) -> [(&'static str, &'static
                 crate::i18n::t("session.keymap.toggle_fullscreen"),
                 "Ctrl + Alt + F / F11",
             ),
+            (
+                crate::i18n::t("session.keymap.disconnect_session"),
+                "Ctrl + Alt + Q",
+            ),
         ],
         DeviceOs::Windows | DeviceOs::Unknown => [
             (
@@ -179,6 +196,10 @@ pub fn settings_shortcut_labels_for_os(os: DeviceOs) -> [(&'static str, &'static
             (
                 crate::i18n::t("session.keymap.toggle_game_cursor"),
                 "Ctrl + Alt + Enter",
+            ),
+            (
+                crate::i18n::t("session.keymap.toggle_window_input_lock"),
+                "Ctrl + Alt + K",
             ),
             (
                 crate::i18n::t("session.keymap.switch_display"),
@@ -211,6 +232,10 @@ pub fn settings_shortcut_labels_for_os(os: DeviceOs) -> [(&'static str, &'static
             (
                 crate::i18n::t("session.keymap.toggle_fullscreen"),
                 "Ctrl + Alt + F / F11",
+            ),
+            (
+                crate::i18n::t("session.keymap.disconnect_session"),
+                "Ctrl + Alt + Q",
             ),
         ],
     }

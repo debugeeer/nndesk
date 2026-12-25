@@ -219,6 +219,10 @@ pub struct UiExtraPreferences {
     pub hardware_codec_enabled: bool,
     /// 断开远控后是否保留已创建的虚拟显示器（默认 `false`；开启后重连自动重新纳管，适合服务器常驻高分桌面）。
     pub keep_virtual_displays_on_disconnect: bool,
+    /// 会话窗口是否展示性能监控浮窗（HUD，默认关闭，切换后全局持久化）。
+    pub show_telemetry_hud: bool,
+    /// 进入全屏远控时是否自动锁定键鼠到当前远控窗口（默认关闭，仅在支持窗口光标围栏的平台生效）。
+    pub auto_lock_input_in_fullscreen: bool,
 }
 
 impl Default for UiExtraPreferences {
@@ -236,6 +240,8 @@ impl Default for UiExtraPreferences {
             preferred_virtual_audio_driver: None,
             hardware_codec_enabled: true,
             keep_virtual_displays_on_disconnect: false,
+            show_telemetry_hud: false,
+            auto_lock_input_in_fullscreen: false,
         }
     }
 }

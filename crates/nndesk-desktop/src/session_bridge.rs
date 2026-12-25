@@ -53,6 +53,7 @@ pub use native_cursor::{
 use native_cursor::{DEFAULT_NATIVE_RESTORE_RETRY_INTERVAL, run_native_restore_retry_task};
 
 use crate::{
+    desktop_prefs::DesktopPrefsManager,
     port_forward_runtime::PortForwardRuntime,
     runtime::WindowCommand,
     transfer_manager::TransferManager,
@@ -287,6 +288,8 @@ pub struct DesktopSessionBridge {
     pub(crate) transfer_manager: Option<Arc<TransferManager>>,
     pub(super) port_forward_runtime: Option<Arc<PortForwardRuntime>>,
     pub(super) ui_bridge: Option<Arc<dyn UiAppBridge>>,
+    /// 桌面端持久化偏好管理器（可选，保持无头单元测试与旧构造入口轻量解耦）。
+    pub(super) prefs: Option<Arc<DesktopPrefsManager>>,
     pub(super) window_target: Mutex<Option<SessionWindowTarget>>,
     pub(super) reliable_input_tx: mpsc::Sender<ReliableInputQueueItem>,
     pub(super) input_sequence: Arc<ReliableInputSequenceGate>,
@@ -321,7 +324,7 @@ pub struct DesktopSessionBridge {
 impl DesktopSessionBridge {
     /// 绑定指定 `LiveViewerSession` 创建独立命令桥接句柄（兼容无窗口单元测试）。
     pub fn new(session: Arc<LiveViewerSession>) -> Arc<Self> {
-        Self::build(session, None, None, None, None, None)
+        Self::build(session, None, None, None, None, None, None)
     }
 
     /// 绑定桌面组合根窗口命令通道与文件传输追踪器（主会话窗默认构造入口）。
@@ -335,6 +338,7 @@ impl DesktopSessionBridge {
             None,
             Some(window_cmd_tx),
             Some(transfer_manager),
+            None,
             None,
             None,
         )
@@ -358,6 +362,7 @@ impl DesktopSessionBridge {
             Some(transfer_manager),
             None,
             None,
+            None,
             Some((runtime, coordinator)),
         )
     }
@@ -376,6 +381,7 @@ impl DesktopSessionBridge {
             Some(window_cmd_tx),
             Some(transfer_manager),
             Some(port_forward_runtime),
+            None,
             None,
         )
     }
@@ -396,6 +402,29 @@ impl DesktopSessionBridge {
             Some(transfer_manager),
             Some(port_forward_runtime),
             Some(ui_bridge),
+            None,
+        )
+    }
+
+    /// 完整绑定主/副屏窗口通道、运行时组件、`UiAppBridge` 与 `DesktopPrefsManager`，
+    /// 供会话窗直接读写 HUD 显隐、全屏自动锁定与按设备/全局兜底的缩放模式记忆。
+    pub fn with_desktop_hooks_ui_and_prefs_for_display(
+        session: Arc<LiveViewerSession>,
+        secondary_display_id: Option<u16>,
+        window_cmd_tx: Sender<WindowCommand>,
+        transfer_manager: Arc<TransferManager>,
+        port_forward_runtime: Arc<PortForwardRuntime>,
+        ui_bridge: Arc<dyn UiAppBridge>,
+        prefs: Arc<DesktopPrefsManager>,
+    ) -> Arc<Self> {
+        Self::build(
+            session,
+            secondary_display_id,
+            Some(window_cmd_tx),
+            Some(transfer_manager),
+            Some(port_forward_runtime),
+            Some(ui_bridge),
+            Some(prefs),
         )
     }
 
@@ -419,6 +448,7 @@ impl DesktopSessionBridge {
         transfer_manager: Option<Arc<TransferManager>>,
         port_forward_runtime: Option<Arc<PortForwardRuntime>>,
         ui_bridge: Option<Arc<dyn UiAppBridge>>,
+        prefs: Option<Arc<DesktopPrefsManager>>,
     ) -> Arc<Self> {
         Self::build_with_cursor_runtime(
             session,
@@ -427,11 +457,13 @@ impl DesktopSessionBridge {
             transfer_manager,
             port_forward_runtime,
             ui_bridge,
+            prefs,
             None,
         )
     }
 
     /// 装配命令桥接；仅测试覆盖可替换光标运行时，其余输入、窗口和会话逻辑完全共用。
+    #[allow(clippy::too_many_arguments)]
     fn build_with_cursor_runtime(
         session: Arc<LiveViewerSession>,
         secondary_display_id: Option<u16>,
@@ -439,6 +471,7 @@ impl DesktopSessionBridge {
         transfer_manager: Option<Arc<TransferManager>>,
         port_forward_runtime: Option<Arc<PortForwardRuntime>>,
         ui_bridge: Option<Arc<dyn UiAppBridge>>,
+        prefs: Option<Arc<DesktopPrefsManager>>,
         cursor_runtime: Option<CursorRuntimeOverride>,
     ) -> Arc<Self> {
         let (tx, mut rx) = mpsc::channel::<ReliableInputQueueItem>(RELIABLE_INPUT_QUEUE_CAPACITY);
@@ -631,6 +664,7 @@ impl DesktopSessionBridge {
             transfer_manager,
             port_forward_runtime,
             ui_bridge,
+            prefs,
             window_target: Mutex::new(None),
             reliable_input_tx: tx,
             input_sequence,

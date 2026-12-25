@@ -44,10 +44,12 @@ fn local_reserved_shortcuts_match_strictly_and_never_leak_to_remote() {
         ("ArrowRight", LocalShortcutAction::NextDisplay),
         ("m", LocalShortcutAction::ToggleControlCenter),
         ("enter", LocalShortcutAction::ToggleCursorMode),
+        ("k", LocalShortcutAction::ToggleWindowInputLock),
         ("g", LocalShortcutAction::ToggleHideFullscreenStrip),
         ("h", LocalShortcutAction::ToggleTelemetryHud),
         ("u", LocalShortcutAction::ToggleMiniWindow),
         ("t", LocalShortcutAction::OpenRemoteTerminal),
+        ("q", LocalShortcutAction::DisconnectSession),
         ("end", LocalShortcutAction::SendCtrlAltDel),
         ("break", LocalShortcutAction::SendCtrlAltDel),
     ];
@@ -387,8 +389,10 @@ fn settings_shortcut_labels_cover_control_center_ctrl_alt_del_and_top_strip_copy
     use nndesk_ui::settings_shortcut_labels_for_os;
 
     let win = settings_shortcut_labels_for_os(DeviceOs::Windows);
-    assert_eq!(win.len(), 10);
+    assert_eq!(win.len(), 12);
     assert!(win.contains(&("打开 / 关闭控制中心", "Ctrl + Alt + M")));
+    assert!(win.contains(&("锁定 / 解锁键鼠到远控窗口", "Ctrl + Alt + K")));
+    assert!(win.contains(&("结束远控", "Ctrl + Alt + Q")));
     assert!(
         win.iter()
             .any(|(l, k)| l.contains("Ctrl+Alt+Del") && *k == "Ctrl + Alt + End")
@@ -397,7 +401,10 @@ fn settings_shortcut_labels_cover_control_center_ctrl_alt_del_and_top_strip_copy
     assert!(win.iter().all(|(l, _)| !l.contains("悬浮球")));
 
     let mac = settings_shortcut_labels_for_os(DeviceOs::MacOs);
+    assert_eq!(mac.len(), 12);
     assert!(mac.contains(&("打开 / 关闭控制中心", "⌃⌥M")));
+    assert!(mac.contains(&("锁定 / 解锁键鼠到远控窗口", "⌃⌥K")));
+    assert!(mac.contains(&("结束远控", "⌃⌥Q")));
     assert!(
         mac.iter()
             .any(|(l, k)| l.contains("Ctrl+Alt+Del") && *k == "⌃⌥⌫")
@@ -405,6 +412,9 @@ fn settings_shortcut_labels_cover_control_center_ctrl_alt_del_and_top_strip_copy
     assert!(mac.iter().any(|(l, _)| *l == "隐藏全屏顶部提示条"));
 
     let linux = settings_shortcut_labels_for_os(DeviceOs::Linux);
+    assert_eq!(linux.len(), 12);
+    assert!(linux.contains(&("锁定 / 解锁键鼠到远控窗口", "Ctrl + Alt + K")));
+    assert!(linux.contains(&("结束远控", "Ctrl + Alt + Q")));
     for (rows, label) in [
         (win, "Ctrl + Alt + F / F11"),
         (linux, "Ctrl + Alt + F / F11"),
@@ -552,4 +562,99 @@ fn macos_cjk_ime_punctuation_and_shifted_release_work_without_stuck_keys() {
         InputBridge::match_local_shortcut(&ctrl_alt_key("Ｆ")),
         Some(LocalShortcutAction::ToggleFullscreen)
     );
+}
+
+/// 回归测试（Issue #62）：锁死 `Ctrl+Alt+K`（锁定/解锁窗口键鼠）与 `Ctrl+Alt+Q`（结束远控）
+/// 在 Windows/macOS/Linux 三端严格匹配且拒绝额外修饰键，同时校验 `format_shortcut_for_os`
+/// 与设置页 12 项快捷键列表保持单一真值一致。
+#[test]
+fn issue62_lock_and_disconnect_shortcuts_match_and_format_across_platforms() {
+    use nndesk_domain::DeviceOs;
+    use nndesk_ui::{format_shortcut_for_os, settings_shortcut_labels_for_os};
+
+    for os in [DeviceOs::Windows, DeviceOs::MacOs, DeviceOs::Linux] {
+        let mut bridge = InputBridge::with_local_os(os);
+        for (key, expected) in [
+            ("k", LocalShortcutAction::ToggleWindowInputLock),
+            ("K", LocalShortcutAction::ToggleWindowInputLock),
+            ("q", LocalShortcutAction::DisconnectSession),
+            ("Q", LocalShortcutAction::DisconnectSession),
+        ] {
+            assert_eq!(
+                InputBridge::match_local_shortcut(&ctrl_alt_key(key)),
+                Some(expected),
+                "{os:?} 下 Ctrl+Alt+{key} 必须命中 {expected:?}"
+            );
+            // 附加 Shift 或 Platform 时不得误拦，防止吞掉 IDE/系统组合键
+            let with_shift = Keystroke {
+                modifiers: Modifiers {
+                    control: true,
+                    alt: true,
+                    shift: true,
+                    ..Modifiers::none()
+                },
+                key: key.to_owned(),
+                key_char: None,
+            };
+            assert_eq!(InputBridge::match_local_shortcut(&with_shift), None);
+            let with_alt_shift = Keystroke {
+                modifiers: Modifiers {
+                    alt: true,
+                    shift: true,
+                    ..Modifiers::none()
+                },
+                key: key.to_owned(),
+                key_char: None,
+            };
+            assert_eq!(InputBridge::match_local_shortcut(&with_alt_shift), None);
+
+            // 经 InputBridge 正式分发时也必须先释放远端修饰键再返回本地动作
+            assert_eq!(
+                bridge.on_key_down(&ctrl_alt_key(key), AccessMode::FullControl, true, false),
+                KeyDispatchOutcome::LocalShortcut {
+                    action: expected,
+                    pre_events: vec![ReliableInputEvent::ReleaseAllModifiers],
+                }
+            );
+        }
+    }
+
+    assert_eq!(
+        format_shortcut_for_os(LocalShortcutAction::ToggleWindowInputLock, DeviceOs::MacOs),
+        "⌃⌥K"
+    );
+    assert_eq!(
+        format_shortcut_for_os(LocalShortcutAction::DisconnectSession, DeviceOs::MacOs),
+        "⌃⌥Q"
+    );
+    assert_eq!(
+        format_shortcut_for_os(
+            LocalShortcutAction::ToggleWindowInputLock,
+            DeviceOs::Windows
+        ),
+        "Ctrl+Alt+K"
+    );
+    assert_eq!(
+        format_shortcut_for_os(LocalShortcutAction::DisconnectSession, DeviceOs::Windows),
+        "Ctrl+Alt+Q"
+    );
+    assert_eq!(
+        format_shortcut_for_os(LocalShortcutAction::ToggleWindowInputLock, DeviceOs::Linux),
+        "Ctrl+Alt+K"
+    );
+    assert_eq!(
+        format_shortcut_for_os(LocalShortcutAction::DisconnectSession, DeviceOs::Linux),
+        "Ctrl+Alt+Q"
+    );
+
+    for (os, lock_key, quit_key) in [
+        (DeviceOs::Windows, "Ctrl + Alt + K", "Ctrl + Alt + Q"),
+        (DeviceOs::Linux, "Ctrl + Alt + K", "Ctrl + Alt + Q"),
+        (DeviceOs::MacOs, "⌃⌥K", "⌃⌥Q"),
+    ] {
+        let rows = settings_shortcut_labels_for_os(os);
+        assert_eq!(rows.len(), 12, "{os:?} 设置页快捷键列表必须包含 12 项");
+        assert!(rows.iter().any(|(_, k)| *k == lock_key));
+        assert!(rows.iter().any(|(_, k)| *k == quit_key));
+    }
 }

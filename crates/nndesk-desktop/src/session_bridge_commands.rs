@@ -15,14 +15,27 @@ use nndesk_application::{
 use nndesk_domain::{LinkDiagReport, PeerNetEnvSnapshot, PrivacyScreenMode, StreamProfile};
 use nndesk_ui::{
     AckOutcome, AudioDeviceItem, MacKeyMapping, OfferedRemoteFilesSummary, PortForwardRuleView,
-    SessionCommandBridge, SystemControlAck,
+    SessionCommandBridge, SystemControlAck, bridge::SessionPointerLockMode,
 };
 use tokio::sync::mpsc;
 use tracing::warn;
 use uuid::Uuid;
 
 use super::{DesktopSessionBridge, ReliableInputQueueItem};
-use crate::{runtime::WindowCommand, win_key_hook::KeyboardCaptureMode};
+use crate::{
+    runtime::WindowCommand,
+    session_window_bounds::{PersistedScaleMode, SessionWindowSlot},
+    win_cursor_lock::{PointerLockMode, supports_window_confinement},
+    win_key_hook::KeyboardCaptureMode,
+};
+
+/// 将桥接持有的可选副屏编号映射为窗口偏好槽位，确保缩放记忆与窗口尺寸记忆采用同一套键规则。
+fn window_slot_for_display(secondary_display_id: Option<u16>) -> SessionWindowSlot {
+    match secondary_display_id {
+        Some(display_id) => SessionWindowSlot::Secondary { display_id },
+        None => SessionWindowSlot::Primary,
+    }
+}
 
 /// 将手动重连失败转换为面向用户的可读中文原因，避免把内部状态前缀或中继预检提示包成嵌套技术错误。
 fn format_manual_reconnect_failure(err: &AppError) -> String {
@@ -596,12 +609,95 @@ impl SessionCommandBridge for DesktopSessionBridge {
     fn set_hook_modifier_policy(&self, policy: ModifierMappingPolicy) {
         self.hook_modifier_policy.store(policy);
     }
-    /// 切换锁鼠模式：退出锁鼠时同步清空残留的相对位移累加器，防止切回绝对模式后光标被旧相对增量拉偏。
+    /// 兼容旧布尔锁鼠入口：统一委托给 `set_pointer_lock_mode`，确保相对位移清理与模式切换保持单一路径。
     fn set_pointer_lock_active(&self, active: bool) {
-        if !active {
+        self.set_pointer_lock_mode(if active {
+            SessionPointerLockMode::RelativeRaw
+        } else {
+            SessionPointerLockMode::Off
+        });
+    }
+    /// 读取性能监控浮窗（HUD）初始显隐偏好；无偏好管理器时默认关闭，避免初次会话遮挡远端画面。
+    fn initial_show_telemetry_hud(&self) -> bool {
+        self.prefs
+            .as_ref()
+            .is_some_and(|prefs| prefs.ui_preferences().show_telemetry_hud)
+    }
+    /// 在后台阻塞线程异步持久化性能监控浮窗（HUD）显隐偏好，避免磁盘 I/O 阻塞 GPUI 主线程。
+    fn set_show_telemetry_hud(&self, visible: bool) {
+        let Some(prefs) = self.prefs.as_ref().map(Arc::clone) else {
+            return;
+        };
+        self.session.runtime.spawn_blocking(move || {
+            if let Err(err) = prefs.update_ui_preferences(|p| p.show_telemetry_hud = visible) {
+                warn!(visible, "保存性能监控浮窗显隐偏好失败：{err}");
+            }
+        });
+    }
+    /// 读取「进入全屏时自动锁定键鼠到远控窗口」初始偏好；无偏好管理器时默认关闭。
+    fn initial_auto_lock_input_in_fullscreen(&self) -> bool {
+        self.prefs
+            .as_ref()
+            .is_some_and(|prefs| prefs.ui_preferences().auto_lock_input_in_fullscreen)
+    }
+    /// 在后台阻塞线程异步持久化「全屏自动锁定键鼠」偏好，确保 UI 开关切换零卡顿。
+    fn set_auto_lock_input_in_fullscreen(&self, enabled: bool) {
+        let Some(prefs) = self.prefs.as_ref().map(Arc::clone) else {
+            return;
+        };
+        self.session.runtime.spawn_blocking(move || {
+            if let Err(err) =
+                prefs.update_ui_preferences(|p| p.auto_lock_input_in_fullscreen = enabled)
+            {
+                warn!(enabled, "保存全屏自动锁定键鼠偏好失败：{err}");
+            }
+        });
+    }
+    /// 按「设备精确记忆 → 全局最近记忆 → Fit」三级解析会话初始画布缩放模式。
+    fn initial_scale_mode(&self) -> nndesk_ui::ScaleMode {
+        let Some(prefs) = self.prefs.as_ref() else {
+            return nndesk_ui::ScaleMode::Fit;
+        };
+        let slot = window_slot_for_display(self.secondary_display_id);
+        prefs
+            .resolve_session_scale_mode(self.session.device_id(), slot)
+            .map(PersistedScaleMode::to_ui)
+            .unwrap_or(nndesk_ui::ScaleMode::Fit)
+    }
+    /// 在后台阻塞线程立即落盘画布缩放模式记忆（按设备与主/副屏槽位隔离并同步更新全局兜底）。
+    fn set_remembered_scale_mode(&self, mode: nndesk_ui::ScaleMode) {
+        let Some(prefs) = self.prefs.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let device_id = self.session.device_id();
+        let slot = window_slot_for_display(self.secondary_display_id);
+        let persisted = PersistedScaleMode::from_ui(mode);
+        self.session.runtime.spawn_blocking(move || {
+            if let Err(err) = prefs.save_session_scale_mode(device_id, slot, persisted) {
+                warn!(
+                    ?device_id,
+                    ?slot,
+                    ?persisted,
+                    "保存会话画布缩放模式失败：{err}"
+                );
+            }
+        });
+    }
+    /// 诚实透传当前平台桌面绝对坐标窗口光标围栏能力（仅 Windows 返回 `true`）。
+    fn supports_window_cursor_confinement(&self) -> bool {
+        supports_window_confinement()
+    }
+    /// 切换 OS 层指针约束模式；离开 `RelativeRaw` 时清空残留相对位移累加器，防止切回绝对/围栏模式后光标偏移。
+    fn set_pointer_lock_mode(&self, mode: SessionPointerLockMode) {
+        let target = match mode {
+            SessionPointerLockMode::Off => PointerLockMode::Off,
+            SessionPointerLockMode::ConfineToWindow => PointerLockMode::ConfineToWindow,
+            SessionPointerLockMode::RelativeRaw => PointerLockMode::RelativeRaw,
+        };
+        if target != PointerLockMode::RelativeRaw {
             self.mouse_coalescer.clear_pending_relative();
         }
-        self.pointer_lock.set_active(active);
+        self.pointer_lock.set_mode(target);
     }
     fn set_window_opacity(&self, opacity: f32) -> Result<(), String> {
         self.set_window_opacity_impl(opacity)

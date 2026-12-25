@@ -41,6 +41,21 @@ pub struct ViewerCursorSnapshot {
     pub generation: u64,
 }
 
+/// 远端会话窗口在主控端 OS 层的光标限制模式。
+///
+/// 设计原因：将 FPS 游戏所需的「隐藏光标 + `RAWINPUT` 相对位移回中」与桌面办公防误控所需的
+/// 「保留绝对坐标 + 精确客户区围栏」解耦，避免单布尔开关无法表达过渡态并误触发相对锁鼠副作用。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SessionPointerLockMode {
+    /// 不限制本地光标，也不注册原始鼠标输入。
+    #[default]
+    Off,
+    /// 桌面窗口光标围栏：保留绝对坐标与正常光标，仅通过 OS 客户区围栏防误控本地主机。
+    ConfineToWindow,
+    /// 游戏相对锁鼠：`RAWINPUT` 原始相对位移 + 隐藏系统光标 + 中心回中。
+    RelativeRaw,
+}
+
 /// 控制中心「声音 / 外设」子菜单展示的音频输出（扬声器）或输入（麦克风）设备摘要。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AudioDeviceItem {
@@ -493,6 +508,40 @@ pub trait SessionCommandBridge: Send + Sync {
 
     /// 同步游戏相对锁鼠 OS 指针限制/居中状态。
     fn set_pointer_lock_active(&self, _active: bool) {}
+
+    /// 读取性能监控浮窗（HUD）的初始显隐偏好；默认关闭，避免初次会话遮挡远端画面。
+    fn initial_show_telemetry_hud(&self) -> bool {
+        false
+    }
+
+    /// 持久化性能监控浮窗（HUD）显隐偏好；默认无操作以兼容旧桥接与测试桩。
+    fn set_show_telemetry_hud(&self, _visible: bool) {}
+
+    /// 读取会话初始画面缩放模式（设备精确记忆 → 全局最近记忆 → `Fit` 默认值）。
+    fn initial_scale_mode(&self) -> crate::session::video_canvas::ScaleMode {
+        crate::session::video_canvas::ScaleMode::Fit
+    }
+
+    /// 立即持久化用户切换后的画面缩放模式；默认无操作以兼容旧桥接与测试桩。
+    fn set_remembered_scale_mode(&self, _mode: crate::session::video_canvas::ScaleMode) {}
+
+    /// 读取「进入全屏时自动锁定键鼠到远控窗口」初始偏好；默认关闭以免改变既有习惯。
+    fn initial_auto_lock_input_in_fullscreen(&self) -> bool {
+        false
+    }
+
+    /// 持久化「进入全屏时自动锁定键鼠到远控窗口」偏好；默认无操作以兼容旧桥接与测试桩。
+    fn set_auto_lock_input_in_fullscreen(&self, _enabled: bool) {}
+
+    /// 当前主控端 OS 是否支持桌面窗口光标围栏（诚实能力门控，非 Windows 不伪造成功态）。
+    fn supports_window_cursor_confinement(&self) -> bool {
+        cfg!(windows)
+    }
+
+    /// 同步 OS 层指针限制模式；默认退化为旧布尔接口以保持既有测试桩向后兼容。
+    fn set_pointer_lock_mode(&self, mode: SessionPointerLockMode) {
+        self.set_pointer_lock_active(mode == SessionPointerLockMode::RelativeRaw);
+    }
 
     /// 调节当前远程桌面会话窗口不透明度（`0.4..=1.0`，用于小窗模式半透明悬浮）。
     fn set_window_opacity(&self, _opacity: f32) -> Result<(), String> {

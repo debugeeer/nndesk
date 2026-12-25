@@ -40,6 +40,8 @@ pub enum LocalShortcutAction {
     ToggleControlCenter,
     /// `Ctrl+Alt+Enter` / `⌃⌥↩`：切换锁定游戏鼠标（相对锁鼠模式）。
     ToggleCursorMode,
+    /// `Ctrl+Alt+K` / `⌃⌥K`：锁定或解锁键鼠到远控窗口（桌面防误控本机，避免冲突 Linux/IDE 的 `Ctrl+Alt+L`）。
+    ToggleWindowInputLock,
     /// `Ctrl+Alt+G` / `⌃⌥G`：隐藏/显示全屏顶部提示条。
     ToggleHideFullscreenStrip,
     /// `Ctrl+Alt+H` / `⌃⌥H`：显隐右下角网络状态监控浮窗 (HUD)。
@@ -50,6 +52,8 @@ pub enum LocalShortcutAction {
     ToggleMiniWindow,
     /// `Ctrl+Alt+T` / `⌃⌥T`：打开远程持久化终端窗口。
     OpenRemoteTerminal,
+    /// `Ctrl+Alt+Q` / `⌃⌥Q`：快捷断开并结束当前远控会话（副屏仅关闭自身）。
+    DisconnectSession,
     /// `Alt+Shift+V` / `⌥⇧V`：启用或退出观看模式。
     ToggleViewOnly,
 }
@@ -222,10 +226,12 @@ impl InputBridge {
             0x4F | 0x30 => Some(LocalShortcutAction::NextDisplay),      // Right / ]
             0x10 => Some(LocalShortcutAction::ToggleControlCenter),     // M
             0x28 | 0x58 => Some(LocalShortcutAction::ToggleCursorMode), // Enter / NumpadEnter
+            0x0E => Some(LocalShortcutAction::ToggleWindowInputLock),   // K
             0x0A => Some(LocalShortcutAction::ToggleHideFullscreenStrip), // G
             0x0B => Some(LocalShortcutAction::ToggleTelemetryHud),      // H
             0x18 => Some(LocalShortcutAction::ToggleMiniWindow),        // U
             0x17 => Some(LocalShortcutAction::OpenRemoteTerminal),      // T
+            0x14 => Some(LocalShortcutAction::DisconnectSession),       // Q
             0x4D | 0x48 | 0x2A | 0x4C => Some(LocalShortcutAction::SendCtrlAltDel), // End / Pause / Backspace / Delete
             _ => None,
         }

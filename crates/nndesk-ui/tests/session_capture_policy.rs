@@ -12,13 +12,17 @@ use nndesk_domain::{
 };
 use nndesk_ui::{
     FullscreenHudState, InputBridge, LocalShortcutAction, SessionCommandBridge,
+    bridge::SessionPointerLockMode,
     gpui_kit::{Keystroke, Modifiers},
     session::{
         TopbarPopover,
         capabilities::sync_input_bridge_from_snapshot_with_overlay,
         capture_policy::{
-            CanvasCaptureInput, OverlayKeyDecision, can_open_session_topbar_popovers,
-            clear_all_session_overlays, resolve_canvas_capture, resolve_overlay_key_decision,
+            CanvasCaptureInput, FullscreenInputLockTransition, OsInputLockInput, OsInputLockPlan,
+            OverlayKeyDecision, WindowInputLockToggleResult, can_open_session_topbar_popovers,
+            clear_all_session_overlays, resolve_canvas_capture,
+            resolve_fullscreen_input_lock_transition, resolve_os_input_lock_plan,
+            resolve_overlay_key_decision, resolve_window_input_lock_toggle,
             should_forward_remote_pointer_or_modifiers,
         },
         control_center::ControlCenterState,
@@ -300,4 +304,223 @@ fn terminal_phase_clears_all_session_overlays_and_modals() {
         &mut pf_open,
         &mut pf_err,
     ));
+}
+
+/// 回归测试（Issue #62）：验证 OS 输入锁定与键盘钩子唯一裁决纯函数的优先级与能力门控，
+/// 确保 `RelativeRaw` 优先于 `ConfineToWindow`、非 Windows 绝不伪造窗口围栏、
+/// 且画布非活跃或临时释放态始终彻底关闭钩子与围栏。
+#[test]
+fn os_input_lock_plan_respects_precedence_platform_gate_and_temp_release() {
+    // 普通控制模式：钩子激活，但未显式开启系统组合键或锁定时不拦截 Win/Alt+Tab 且不锁鼠
+    assert_eq!(
+        resolve_os_input_lock_plan(OsInputLockInput {
+            canvas_active: true,
+            capture_system_combos: false,
+            window_input_lock: false,
+            game_relative_locked: false,
+            input_temporarily_released: false,
+            supports_window_cursor_confinement: true,
+        }),
+        OsInputLockPlan {
+            keyboard_hook_active: true,
+            keyboard_capture_system_combos: false,
+            pointer_lock_mode: SessionPointerLockMode::Off,
+        }
+    );
+
+    // 桌面窗口锁鼠（Windows 支持）：启用 ConfineToWindow 并联动系统组合键捕获
+    assert_eq!(
+        resolve_os_input_lock_plan(OsInputLockInput {
+            canvas_active: true,
+            capture_system_combos: false,
+            window_input_lock: true,
+            game_relative_locked: false,
+            input_temporarily_released: false,
+            supports_window_cursor_confinement: true,
+        }),
+        OsInputLockPlan {
+            keyboard_hook_active: true,
+            keyboard_capture_system_combos: true,
+            pointer_lock_mode: SessionPointerLockMode::ConfineToWindow,
+        }
+    );
+
+    // 游戏相对锁鼠优先级高于桌面窗口锁鼠
+    assert_eq!(
+        resolve_os_input_lock_plan(OsInputLockInput {
+            canvas_active: true,
+            capture_system_combos: false,
+            window_input_lock: true,
+            game_relative_locked: true,
+            input_temporarily_released: false,
+            supports_window_cursor_confinement: true,
+        }),
+        OsInputLockPlan {
+            keyboard_hook_active: true,
+            keyboard_capture_system_combos: true,
+            pointer_lock_mode: SessionPointerLockMode::RelativeRaw,
+        }
+    );
+
+    // 非 Windows 平台诚实门控：绝不发出 ConfineToWindow，但保留系统组合键捕获语义
+    assert_eq!(
+        resolve_os_input_lock_plan(OsInputLockInput {
+            canvas_active: true,
+            capture_system_combos: false,
+            window_input_lock: true,
+            game_relative_locked: false,
+            input_temporarily_released: false,
+            supports_window_cursor_confinement: false,
+        }),
+        OsInputLockPlan {
+            keyboard_hook_active: true,
+            keyboard_capture_system_combos: true,
+            pointer_lock_mode: SessionPointerLockMode::Off,
+        }
+    );
+
+    // 画布非活跃或处于临时释放态：无条件返回 (false, false, Off)
+    for (canvas_active, temp_released) in [(false, false), (true, true), (false, true)] {
+        assert_eq!(
+            resolve_os_input_lock_plan(OsInputLockInput {
+                canvas_active,
+                capture_system_combos: true,
+                window_input_lock: true,
+                game_relative_locked: true,
+                input_temporarily_released: temp_released,
+                supports_window_cursor_confinement: true,
+            }),
+            OsInputLockPlan {
+                keyboard_hook_active: false,
+                keyboard_capture_system_combos: false,
+                pointer_lock_mode: SessionPointerLockMode::Off,
+            }
+        );
+    }
+}
+
+/// 回归测试（Issue #62）：验证 `Ctrl+Alt+K` 切换逻辑：未锁定 -> 上锁并清临时释放；
+/// 桌面锁定 -> 解锁并置临时释放；游戏相对锁鼠 -> 双解除并置临时释放，保证单屏全屏一键回本地。
+#[test]
+fn window_input_lock_toggle_covers_off_window_and_game_relative_states() {
+    assert_eq!(
+        resolve_window_input_lock_toggle(false, false, false),
+        WindowInputLockToggleResult {
+            next_window_input_lock: true,
+            exit_game_relative_lock: false,
+            next_input_temporarily_released: false,
+        }
+    );
+    assert_eq!(
+        resolve_window_input_lock_toggle(false, false, true),
+        WindowInputLockToggleResult {
+            next_window_input_lock: true,
+            exit_game_relative_lock: false,
+            next_input_temporarily_released: false,
+        }
+    );
+    assert_eq!(
+        resolve_window_input_lock_toggle(true, false, false),
+        WindowInputLockToggleResult {
+            next_window_input_lock: false,
+            exit_game_relative_lock: false,
+            next_input_temporarily_released: true,
+        }
+    );
+    assert_eq!(
+        resolve_window_input_lock_toggle(false, true, false),
+        WindowInputLockToggleResult {
+            next_window_input_lock: false,
+            exit_game_relative_lock: true,
+            next_input_temporarily_released: true,
+        }
+    );
+    assert_eq!(
+        resolve_window_input_lock_toggle(true, true, false),
+        WindowInputLockToggleResult {
+            next_window_input_lock: false,
+            exit_game_relative_lock: true,
+            next_input_temporarily_released: true,
+        }
+    );
+}
+
+/// 回归测试（Issue #62）：验证进出全屏时「全屏自动锁定键鼠」快照保存、防覆盖与准确还原语义。
+#[test]
+fn fullscreen_input_lock_transition_saves_and_restores_prior_state() {
+    // auto_lock = true，原未锁定：进入全屏保存 Some(false) 并上锁、清临时释放
+    let enter_from_off = resolve_fullscreen_input_lock_transition(true, true, false, None);
+    assert_eq!(
+        enter_from_off,
+        FullscreenInputLockTransition {
+            next_window_input_lock: true,
+            next_pre_fullscreen_lock: Some(false),
+            clear_temporarily_released: true,
+        }
+    );
+    // 退出全屏严格还原为 false
+    assert_eq!(
+        resolve_fullscreen_input_lock_transition(
+            false,
+            true,
+            enter_from_off.next_window_input_lock,
+            enter_from_off.next_pre_fullscreen_lock
+        ),
+        FullscreenInputLockTransition {
+            next_window_input_lock: false,
+            next_pre_fullscreen_lock: None,
+            clear_temporarily_released: false,
+        }
+    );
+
+    // auto_lock = true，原已手动锁定：进入全屏保存 Some(true)，退出后保持锁定
+    let enter_from_on = resolve_fullscreen_input_lock_transition(true, true, true, None);
+    assert_eq!(
+        enter_from_on,
+        FullscreenInputLockTransition {
+            next_window_input_lock: true,
+            next_pre_fullscreen_lock: Some(true),
+            clear_temporarily_released: true,
+        }
+    );
+    // 重复触发进入全屏不得覆盖首次保存的快照
+    assert_eq!(
+        resolve_fullscreen_input_lock_transition(true, true, true, Some(false)),
+        FullscreenInputLockTransition {
+            next_window_input_lock: true,
+            next_pre_fullscreen_lock: Some(false),
+            clear_temporarily_released: true,
+        }
+    );
+    assert_eq!(
+        resolve_fullscreen_input_lock_transition(
+            false,
+            true,
+            enter_from_on.next_window_input_lock,
+            enter_from_on.next_pre_fullscreen_lock
+        ),
+        FullscreenInputLockTransition {
+            next_window_input_lock: true,
+            next_pre_fullscreen_lock: None,
+            clear_temporarily_released: false,
+        }
+    );
+
+    // auto_lock = false：进出全屏均不擅自改动用户当前锁定态
+    assert_eq!(
+        resolve_fullscreen_input_lock_transition(true, false, false, None),
+        FullscreenInputLockTransition {
+            next_window_input_lock: false,
+            next_pre_fullscreen_lock: None,
+            clear_temporarily_released: false,
+        }
+    );
+    assert_eq!(
+        resolve_fullscreen_input_lock_transition(false, false, true, None),
+        FullscreenInputLockTransition {
+            next_window_input_lock: true,
+            next_pre_fullscreen_lock: None,
+            clear_temporarily_released: false,
+        }
+    );
 }

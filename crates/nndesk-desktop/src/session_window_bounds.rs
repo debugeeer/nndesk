@@ -1,10 +1,11 @@
-//! 按设备 ID 与窗口槽位（主屏 / 独立副屏）记忆远程会话窗口尺寸与最大化状态的纯模型、几何求解器与观测状态机。
+//! 按设备 ID 与窗口槽位（主屏 / 独立副屏）记忆远程会话窗口尺寸、最大化状态与画布缩放模式的纯模型、几何求解器与观测状态机。
 //!
 //! 设计约束：
 //! - 仅持久化尺寸（`width_px`, `height_px`）与 `maximized` 标记，不存绝对屏幕坐标，
 //!   重开时在当前主显示器 `visible_bounds`（工作区）内夹紧并居中，避免跨显示器拔插导致窗口落在屏幕外；
 //! - 全屏态（`Fullscreen`）与紧凑迷你窗（Mini Mode）属于临时形态，绝不污染持久化的常规窗口尺寸或最大化状态；
-//! - 仅按 `DeviceId` 持久化，一次性远程协助（`device_id == None`）不读写此存储。
+//! - 支持「设备精确记忆 → 全局最近记忆（`last_window_size` / `last_scale_mode`）→ 默认值」三级解析，
+//!   以覆盖一次性快速协助（`device_id == None`）与首次连接的新设备。
 //!
 //! @author kongweiguang
 
@@ -56,6 +57,34 @@ impl RememberedWindowSize {
     }
 }
 
+/// 持久化画布缩放模式，与界面层 `nndesk_ui::ScaleMode` 一一对应。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersistedScaleMode {
+    /// 自适应窗口等比缩放。
+    Fit,
+    /// DPI 校正后的 1:1 原始物理像素显示。
+    NativeOneToOne,
+}
+
+impl PersistedScaleMode {
+    /// 将界面层缩放模式转为稳定落盘枚举，隔离磁盘格式与 UI 类型演进。
+    pub fn from_ui(mode: nndesk_ui::ScaleMode) -> Self {
+        match mode {
+            nndesk_ui::ScaleMode::Fit => Self::Fit,
+            nndesk_ui::ScaleMode::NativeOneToOne => Self::NativeOneToOne,
+        }
+    }
+
+    /// 还原为界面层缩放模式，供会话启动时直接应用。
+    pub fn to_ui(self) -> nndesk_ui::ScaleMode {
+        match self {
+            Self::Fit => nndesk_ui::ScaleMode::Fit,
+            Self::NativeOneToOne => nndesk_ui::ScaleMode::NativeOneToOne,
+        }
+    }
+}
+
 /// 单条持久化记录（以 `(device_id, slot)` 为逻辑主键）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PersistedSessionWindowEntry {
@@ -65,15 +94,32 @@ pub struct PersistedSessionWindowEntry {
     pub updated_at_ms: u64,
 }
 
+/// 单条持久化画布缩放模式记录（以 `(device_id, slot)` 为逻辑主键）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PersistedSessionScaleEntry {
+    pub device_id: DeviceId,
+    pub slot: SessionWindowSlot,
+    pub scale_mode: PersistedScaleMode,
+    pub updated_at_ms: u64,
+}
+
 /// 磁盘存储载体（对应 `session_window_bounds.json`）。
+///
+/// 新增字段均带 `#[serde(default)]`，确保升级后可直接读取旧版仅含 `entries` 的配置文件。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionWindowBoundsStore {
     #[serde(default)]
     pub entries: Vec<PersistedSessionWindowEntry>,
+    #[serde(default)]
+    pub scale_entries: Vec<PersistedSessionScaleEntry>,
+    #[serde(default)]
+    pub last_window_size: Option<RememberedWindowSize>,
+    #[serde(default)]
+    pub last_scale_mode: Option<PersistedScaleMode>,
 }
 
 impl SessionWindowBoundsStore {
-    /// 查询指定设备与窗口槽位的有效记忆尺寸；损坏条目自动视作缺失。
+    /// 查询指定设备与窗口槽位的精确记忆尺寸；损坏条目自动视作缺失，不回退到全局兜底。
     pub fn get(
         &self,
         device_id: DeviceId,
@@ -86,12 +132,28 @@ impl SessionWindowBoundsStore {
             .filter(|size| size.is_valid())
     }
 
-    /// 写入或更新 `(device_id, slot)` 的记忆尺寸；无效尺寸或未发生实质变化时返回 `false` 以便跳过写盘。
+    /// 按「设备精确记忆 → 全局最近尺寸 → None」解析会话窗口初始尺寸，覆盖快速协助与首次连接新设备。
+    pub fn resolve_window_size(
+        &self,
+        device_id: Option<DeviceId>,
+        slot: SessionWindowSlot,
+    ) -> Option<RememberedWindowSize> {
+        if let Some(did) = device_id
+            && let Some(exact) = self.get(did, slot)
+        {
+            return Some(exact);
+        }
+        self.last_window_size.filter(|size| size.is_valid())
+    }
+
+    /// 写入或更新窗口尺寸；无效尺寸或未发生实质变化时返回 `false` 以便跳过写盘。
     ///
-    /// 超出 `MAX_REMEMBERED_WINDOW_ENTRIES` 时按 `updated_at_ms` 淘汰最旧记录（时间戳相同时淘汰更早插入项）。
-    pub fn upsert(
+    /// 设计取舍：当 `device_id = Some(did)` 且对应条目已处于 `0.5px` 容差内等价态时直接视作 no-op，
+    /// 不改写 `last_window_size`，避免多设备并发抖动保存误触发磁盘写入或扰乱全局最近记忆。
+    /// 超出 `MAX_REMEMBERED_WINDOW_ENTRIES` 时按 `updated_at_ms` 淘汰最旧记录。
+    pub fn upsert_window_size(
         &mut self,
-        device_id: DeviceId,
+        device_id: Option<DeviceId>,
         slot: SessionWindowSlot,
         size: RememberedWindowSize,
         updated_at_ms: u64,
@@ -99,10 +161,18 @@ impl SessionWindowBoundsStore {
         if !size.is_valid() {
             return false;
         }
+        let Some(did) = device_id else {
+            if self.last_window_size.is_some_and(|prev| prev.approx_eq(size)) {
+                return false;
+            }
+            self.last_window_size = Some(size);
+            return true;
+        };
+
         if let Some(pos) = self
             .entries
             .iter()
-            .position(|entry| entry.device_id == device_id && entry.slot == slot)
+            .position(|entry| entry.device_id == did && entry.slot == slot)
         {
             if self.entries[pos].size.approx_eq(size) {
                 return false;
@@ -111,68 +181,164 @@ impl SessionWindowBoundsStore {
             entry.size = size;
             entry.updated_at_ms = updated_at_ms;
             self.entries.push(entry);
-            self.enforce_cap();
-            return true;
+        } else {
+            self.entries.push(PersistedSessionWindowEntry {
+                device_id: did,
+                slot,
+                size,
+                updated_at_ms,
+            });
         }
-        self.entries.push(PersistedSessionWindowEntry {
-            device_id,
-            slot,
-            size,
-            updated_at_ms,
-        });
-        self.enforce_cap();
+        self.last_window_size = Some(size);
+        enforce_entry_cap(&mut self.entries, |entry| entry.updated_at_ms);
         true
     }
 
-    /// 清除指定设备的全部主/副屏窗口尺寸记忆，返回是否实际移除了条目。
+    /// 写入或更新 `(device_id, slot)` 的记忆尺寸（委托给 `upsert_window_size` 保持单一写入路径）。
+    pub fn upsert(
+        &mut self,
+        device_id: DeviceId,
+        slot: SessionWindowSlot,
+        size: RememberedWindowSize,
+        updated_at_ms: u64,
+    ) -> bool {
+        self.upsert_window_size(Some(device_id), slot, size, updated_at_ms)
+    }
+
+    /// 按「设备精确记忆 → 全局最近缩放模式 → None」解析会话初始画布缩放模式。
+    pub fn resolve_scale_mode(
+        &self,
+        device_id: Option<DeviceId>,
+        slot: SessionWindowSlot,
+    ) -> Option<PersistedScaleMode> {
+        if let Some(did) = device_id
+            && let Some(exact) = self
+                .scale_entries
+                .iter()
+                .find(|entry| entry.device_id == did && entry.slot == slot)
+                .map(|entry| entry.scale_mode)
+        {
+            return Some(exact);
+        }
+        self.last_scale_mode
+    }
+
+    /// 写入或更新画布缩放模式；仅在值实际变化时同步更新全局兜底与 LRU 列表，避免无意义写盘。
+    pub fn upsert_scale_mode(
+        &mut self,
+        device_id: Option<DeviceId>,
+        slot: SessionWindowSlot,
+        mode: PersistedScaleMode,
+        updated_at_ms: u64,
+    ) -> bool {
+        let Some(did) = device_id else {
+            if self.last_scale_mode == Some(mode) {
+                return false;
+            }
+            self.last_scale_mode = Some(mode);
+            return true;
+        };
+
+        if let Some(pos) = self
+            .scale_entries
+            .iter()
+            .position(|entry| entry.device_id == did && entry.slot == slot)
+        {
+            if self.scale_entries[pos].scale_mode == mode {
+                return false;
+            }
+            let mut entry = self.scale_entries.remove(pos);
+            entry.scale_mode = mode;
+            entry.updated_at_ms = updated_at_ms;
+            self.scale_entries.push(entry);
+        } else {
+            self.scale_entries.push(PersistedSessionScaleEntry {
+                device_id: did,
+                slot,
+                scale_mode: mode,
+                updated_at_ms,
+            });
+        }
+        self.last_scale_mode = Some(mode);
+        enforce_entry_cap(&mut self.scale_entries, |entry| entry.updated_at_ms);
+        true
+    }
+
+    /// 清除指定设备的全部主/副屏窗口尺寸与缩放模式记忆，返回是否实际移除了任意条目。
     pub fn remove_device(&mut self, device_id: DeviceId) -> bool {
-        let before = self.entries.len();
+        let before_entries = self.entries.len();
         self.entries.retain(|entry| entry.device_id != device_id);
-        self.entries.len() != before
+        let removed_entries = self.entries.len() != before_entries;
+
+        let before_scales = self.scale_entries.len();
+        self.scale_entries
+            .retain(|entry| entry.device_id != device_id);
+        let removed_scales = self.scale_entries.len() != before_scales;
+
+        removed_entries || removed_scales
     }
 
-    /// 清洗从磁盘反序列化的记录：剔除无效尺寸、按 `(device_id, slot)` 保留最新条目并执行容量上限裁剪。
+    /// 清洗从磁盘反序列化的记录：清理无效全局尺寸、剔除无效条目、按 `(device_id, slot)` 去重并执行容量上限裁剪。
     pub fn sanitize(&mut self) {
-        let mut dedup: HashMap<
-            (DeviceId, SessionWindowSlot),
-            (usize, PersistedSessionWindowEntry),
-        > = HashMap::new();
-        for (idx, entry) in self.entries.drain(..).enumerate() {
-            if !entry.size.is_valid() {
-                continue;
-            }
-            let key = (entry.device_id, entry.slot);
-            let should_replace = match dedup.get(&key) {
-                None => true,
-                Some((prev_idx, prev_entry)) => {
-                    (entry.updated_at_ms, idx) >= (prev_entry.updated_at_ms, *prev_idx)
-                }
-            };
-            if should_replace {
-                dedup.insert(key, (idx, entry));
-            }
+        if self.last_window_size.is_some_and(|size| !size.is_valid()) {
+            self.last_window_size = None;
         }
-        let mut ordered: Vec<(usize, PersistedSessionWindowEntry)> = dedup.into_values().collect();
-        ordered.sort_by_key(|(idx, entry)| (entry.updated_at_ms, *idx));
-        if ordered.len() > MAX_REMEMBERED_WINDOW_ENTRIES {
-            let overflow = ordered.len() - MAX_REMEMBERED_WINDOW_ENTRIES;
-            ordered.drain(..overflow);
-        }
-        self.entries = ordered.into_iter().map(|(_, entry)| entry).collect();
+        sanitize_keyed_entries(
+            &mut self.entries,
+            |entry| entry.size.is_valid(),
+            |entry| (entry.device_id, entry.slot),
+            |entry| entry.updated_at_ms,
+        );
+        sanitize_keyed_entries(
+            &mut self.scale_entries,
+            |_| true,
+            |entry| (entry.device_id, entry.slot),
+            |entry| entry.updated_at_ms,
+        );
     }
+}
 
-    /// 将条目数裁剪至 `MAX_REMEMBERED_WINDOW_ENTRIES` 以内，按 `(updated_at_ms, 当前索引)` 淘汰最旧项。
-    fn enforce_cap(&mut self) {
-        if self.entries.len() <= MAX_REMEMBERED_WINDOW_ENTRIES {
-            return;
+/// 清洗并按 `(device_id, slot)` 去重后执行 LRU 上限裁剪，供尺寸与缩放模式两条记录表共用。
+fn sanitize_keyed_entries<T>(
+    items: &mut Vec<T>,
+    is_valid: impl Fn(&T) -> bool,
+    key_of: impl Fn(&T) -> (DeviceId, SessionWindowSlot),
+    updated_at_of: impl Fn(&T) -> u64,
+) {
+    let mut dedup: HashMap<(DeviceId, SessionWindowSlot), (usize, T)> = HashMap::new();
+    for (idx, entry) in items.drain(..).enumerate() {
+        if !is_valid(&entry) {
+            continue;
         }
-        let mut indexed: Vec<(usize, PersistedSessionWindowEntry)> =
-            self.entries.drain(..).enumerate().collect();
-        indexed.sort_by_key(|(idx, entry)| (entry.updated_at_ms, *idx));
-        let overflow = indexed.len() - MAX_REMEMBERED_WINDOW_ENTRIES;
-        indexed.drain(..overflow);
-        self.entries = indexed.into_iter().map(|(_, entry)| entry).collect();
+        let key = key_of(&entry);
+        let entry_ts = updated_at_of(&entry);
+        let should_replace = match dedup.get(&key) {
+            None => true,
+            Some((prev_idx, prev_entry)) => (entry_ts, idx) >= (updated_at_of(prev_entry), *prev_idx),
+        };
+        if should_replace {
+            dedup.insert(key, (idx, entry));
+        }
     }
+    let mut ordered: Vec<(usize, T)> = dedup.into_values().collect();
+    ordered.sort_by_key(|(idx, entry)| (updated_at_of(entry), *idx));
+    if ordered.len() > MAX_REMEMBERED_WINDOW_ENTRIES {
+        let overflow = ordered.len() - MAX_REMEMBERED_WINDOW_ENTRIES;
+        ordered.drain(..overflow);
+    }
+    *items = ordered.into_iter().map(|(_, entry)| entry).collect();
+}
+
+/// 将条目数裁剪至 `MAX_REMEMBERED_WINDOW_ENTRIES` 以内，按 `(updated_at_ms, 当前索引)` 淘汰最旧项。
+fn enforce_entry_cap<T>(items: &mut Vec<T>, updated_at_of: impl Fn(&T) -> u64) {
+    if items.len() <= MAX_REMEMBERED_WINDOW_ENTRIES {
+        return;
+    }
+    let mut indexed: Vec<(usize, T)> = items.drain(..).enumerate().collect();
+    indexed.sort_by_key(|(idx, entry)| (updated_at_of(entry), *idx));
+    let overflow = indexed.len() - MAX_REMEMBERED_WINDOW_ENTRIES;
+    indexed.drain(..overflow);
+    *items = indexed.into_iter().map(|(_, entry)| entry).collect();
 }
 
 /// 将可能是非有限或负数的最小尺寸下限归一化为非负有限像素值。

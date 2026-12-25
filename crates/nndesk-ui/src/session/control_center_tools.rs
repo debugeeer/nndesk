@@ -170,6 +170,7 @@ fn render_peripherals_card(
         crate::i18n::t("session.control_center.tools_clipboard_unsupported").to_owned()
     });
     let syskeys_supported = cfg!(windows);
+    let confinement_supported = view.bridge.supports_window_cursor_confinement();
     let active_mouse_mode = if game_locked {
         view.preferred_desktop_cursor_mode
     } else {
@@ -275,6 +276,67 @@ fn render_peripherals_card(
                 view.toggle_game_pointer_lock(Some(window), cx);
             }),
             None,
+        ))
+        .child(apple_switch_row(
+            AppleSwitchRowSpec {
+                id: "cc-tool-window-input-lock",
+                label: SharedString::from(crate::i18n::t(
+                    "session.control_center.tools_window_input_lock",
+                )),
+                subtitle: Some(SharedString::from(if confinement_supported {
+                    crate::i18n::tf(
+                        "session.control_center.tools_window_input_lock_desc",
+                        &[(
+                            "shortcut",
+                            format_local_shortcut(LocalShortcutAction::ToggleWindowInputLock),
+                        )],
+                    )
+                } else {
+                    crate::i18n::t("session.control_center.tools_window_input_lock_win_only_desc")
+                        .to_owned()
+                })),
+                checked: confinement_supported && view.window_input_lock,
+                disabled: !confinement_supported,
+                disabled_badge: (!confinement_supported)
+                    .then(|| crate::i18n::t("session.control_center.badge_windows_only")),
+            },
+            theme,
+            cx.listener(|view, _, window, cx| {
+                view.toggle_window_input_lock(Some(window), cx);
+            }),
+            Some(Box::new(cx.listener(|view, _, _, cx| {
+                view.show_banner_with_tone(
+                    BannerTone::Info,
+                    crate::i18n::t("session.actions.window_input_lock_win_only"),
+                    cx,
+                );
+            }))),
+        ))
+        .child(apple_switch_row(
+            AppleSwitchRowSpec {
+                id: "cc-tool-auto-lock-fs",
+                label: SharedString::from(crate::i18n::t(
+                    "session.control_center.tools_auto_lock_fullscreen",
+                )),
+                subtitle: Some(SharedString::from(crate::i18n::t(
+                    "session.control_center.tools_auto_lock_fullscreen_desc",
+                ))),
+                checked: confinement_supported && view.auto_lock_input_in_fullscreen,
+                disabled: !confinement_supported,
+                disabled_badge: (!confinement_supported)
+                    .then(|| crate::i18n::t("session.control_center.badge_windows_only")),
+            },
+            theme,
+            cx.listener(|view, _, window, cx| {
+                view.toggle_auto_lock_input_in_fullscreen(Some(window), cx);
+            }),
+            Some(Box::new(cx.listener(|view, _, _, cx| {
+                view.show_banner_with_tone(
+                    BannerTone::Info,
+                    crate::i18n::t("session.actions.window_input_lock_win_only"),
+                    cx,
+                );
+            }))),
         ))
         .child(apple_switch_row(
             AppleSwitchRowSpec {

@@ -8,9 +8,9 @@ use nndesk_desktop::{
     win_key_hook::{
         HookCaptureDecision, HookCaptureState, HookLocalAction, HookPhysicalModifiers,
         KeyboardCaptureMode, KeyboardCaptureTarget, classify_captured_key,
-        hook_processing_required, is_paste_forward_event, is_paste_forward_event_for_policy,
-        normalize_hook_scancode, prepare_hook_event_for_policy, register_keyboard_capture_hook,
-        remap_hook_event_for_policy, route_physical_key,
+        hook_processing_required, is_local_reserved_ctrl_alt_vk, is_paste_forward_event,
+        is_paste_forward_event_for_policy, normalize_hook_scancode, prepare_hook_event_for_policy,
+        register_keyboard_capture_hook, remap_hook_event_for_policy, route_physical_key,
     },
 };
 use nndesk_protocol::{
@@ -1316,4 +1316,51 @@ fn dropped_handle_dispatches_pending_release_before_unregistering() {
         None,
     );
     assert!(!hook_processing_required());
+}
+
+/// 回归测试（Issue #62）：验证 Windows 低级钩子复用 `InputBridge::ctrl_alt_action_for_hid`
+/// 准确保留 `VK_K` (`0x4B`) 与 `VK_Q` (`0x51`)，并在派发 `ToggleWindowInputLock` /
+/// `DisconnectSession` 前释放全部已按住的远端键与修饰键，且触发键绝不泄漏到远端。
+#[test]
+fn issue62_hook_reserves_ctrl_alt_k_and_q_and_releases_held_remote_keys() {
+    assert!(is_local_reserved_ctrl_alt_vk(0x4B), "VK_K 必须被保留");
+    assert!(is_local_reserved_ctrl_alt_vk(0x51), "VK_Q 必须被保留");
+
+    let target = desktop_target();
+    for (vk, scan, hid_usage, expected) in [
+        (0x4Bu32, 0x25u32, 0x0Eu16, LocalShortcutAction::ToggleWindowInputLock),
+        (0x51u32, 0x10u32, 0x14u16, LocalShortcutAction::DisconnectSession),
+    ] {
+        let mut state = HookCaptureState::default();
+        let phys = phys_ctrl_alt();
+        let _ = state.route(Some(&target), 0xA2, 0x1D, false, true, phys_ctrl());
+        let _ = state.route(Some(&target), 0xA4, 0x38, false, true, phys);
+
+        let route = state.route(Some(&target), vk, scan, false, true, phys);
+        assert!(route.suppress_local, "保留键 0x{vk:02X} 必须抑制本地投递");
+        assert_eq!(
+            route.local_action,
+            Some(HookLocalAction::LocalShortcut(expected))
+        );
+        assert_eq!(route.local_action_owner, Some(target.registration_id));
+        assert!(
+            route
+                .deliveries
+                .iter()
+                .any(|d| matches!(d.event, ReliableInputEvent::ReleaseAllModifiers)),
+            "派发本地动作前必须补发 ReleaseAllModifiers 防止远端卡键"
+        );
+        assert!(
+            !route.deliveries.iter().any(|d| matches!(
+                d.event,
+                ReliableInputEvent::Key {
+                    hid_usage: Some(h),
+                    state: KeyState::Pressed,
+                    ..
+                } if h == hid_usage
+            )),
+            "触发键 HID 0x{hid_usage:02X} 绝不能泄漏到远端"
+        );
+        assert_eq!(state.owned_count(), 0);
+    }
 }

@@ -297,7 +297,7 @@ impl RemoteSessionView {
         }
     }
 
-    /// 切换画布缩放模式、归零 1:1 滚动偏移并关闭控制中心归还焦点。
+    /// 切换画布缩放模式、归零 1:1 滚动偏移并立即后台持久化，同时关闭控制中心归还焦点。
     pub(crate) fn set_scale_mode(
         &mut self,
         mode: ScaleMode,
@@ -306,6 +306,7 @@ impl RemoteSessionView {
     ) {
         self.scale_mode = mode;
         self.native_scroll = (0.0, 0.0);
+        self.bridge.set_remembered_scale_mode(mode);
         if let Some(window) = window {
             self.close_control_center_with_focus(window, cx);
         } else {
@@ -327,6 +328,8 @@ impl RemoteSessionView {
             return;
         }
         if self.snapshot.access_mode == AccessMode::FullControl {
+            self.window_input_lock = false;
+            self.input_temporarily_released = false;
             self.release_input_guard(cx);
             self.local_view_only_override = true;
             self.snapshot.access_mode = AccessMode::ViewOnly;
@@ -371,9 +374,10 @@ impl RemoteSessionView {
         );
     }
 
-    /// 显隐右下角性能监控浮窗 (HUD)。
+    /// 显隐右下角性能监控浮窗 (HUD) 并立即同步持久化全局偏好。
     pub(crate) fn toggle_telemetry_hud(&mut self, cx: &mut Context<Self>) {
         self.hud_visible = !self.hud_visible;
+        self.bridge.set_show_telemetry_hud(self.hud_visible);
         cx.notify();
     }
 
@@ -470,6 +474,9 @@ impl RemoteSessionView {
         self.reconnect_in_flight = false;
         self.reconnect_guard_timer = None;
         self.close_topbar_popovers();
+        self.window_input_lock = false;
+        self.pre_fullscreen_window_input_lock = None;
+        self.input_temporarily_released = false;
         self.local_pointer_canvas = None;
         self.sync_local_cursor_visibility();
         self.reset_os_input_hooks();
@@ -541,12 +548,18 @@ impl RemoteSessionView {
             LocalShortcutAction::ToggleCursorMode => {
                 self.toggle_game_pointer_lock(Some(window), cx)
             }
+            LocalShortcutAction::ToggleWindowInputLock => {
+                self.toggle_window_input_lock(Some(window), cx)
+            }
             LocalShortcutAction::ToggleHideFullscreenStrip => self.toggle_hide_fullscreen_strip(cx),
             LocalShortcutAction::ToggleTelemetryHud => self.toggle_telemetry_hud(cx),
             LocalShortcutAction::SendCtrlAltDel => self.send_ctrl_alt_del(Some(window), cx),
             LocalShortcutAction::ToggleMiniWindow => self.toggle_mini_window_mode(window, cx),
             LocalShortcutAction::OpenRemoteTerminal => {
                 self.open_remote_terminal_window(Some(window), cx)
+            }
+            LocalShortcutAction::DisconnectSession => {
+                self.disconnect_session(crate::i18n::t("session.actions.disconnect_by_shortcut"), cx)
             }
             LocalShortcutAction::ToggleViewOnly => self.toggle_view_only_mode(Some(window), cx),
         }

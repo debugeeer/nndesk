@@ -94,6 +94,14 @@ fn desktop_prefs_persists_normalizes_and_migrates_driver_preferences() {
         !migrated.keep_virtual_displays_on_disconnect,
         "旧版 ui_preferences.json 缺失 keep_virtual_displays_on_disconnect 时应平滑默认关闭"
     );
+    assert!(
+        !migrated.show_telemetry_hud,
+        "旧版 ui_preferences.json 缺失 show_telemetry_hud 时应平滑默认关闭"
+    );
+    assert!(
+        !migrated.auto_lock_input_in_fullscreen,
+        "旧版 ui_preferences.json 缺失 auto_lock_input_in_fullscreen 时应平滑默认关闭"
+    );
 
     // 2. 保存显式首选虚拟屏与虚拟声卡偏好并重载校验
     let mgr = DesktopPrefsManager::load_with_isolation(dir.path(), true);

@@ -278,6 +278,7 @@ pub(super) fn refresh_all_transfer_windows(registry: &Rc<RefCell<WindowRegistry>
 }
 
 /// 幂等地在窗口关闭或实体释放时把发生变化的常规窗口尺寸投递至后台阻塞线程池落盘，避免阻塞 GPUI 主线程。
+/// 无设备 ID 的快速协助/局域网会话也会写入全局 `last_window_size`，以便后续新会话继承用户习惯尺寸。
 #[allow(clippy::too_many_arguments)]
 fn persist_session_window_bounds_once(
     persisted_once: &Cell<bool>,
@@ -300,16 +301,13 @@ fn persist_session_window_bounds_once(
             .borrow_mut()
             .record_observation(bounds, is_mini, min_size);
     }
-    let Some(did) = device_id else {
-        return;
-    };
     let Some(next_size) = tracker.borrow().snapshot_if_changed() else {
         return;
     };
     let prefs = Arc::clone(prefs);
     rt_handle.spawn_blocking(move || {
-        if let Err(err) = prefs.save_session_window_size(did, slot, next_size) {
-            warn!(%did, ?slot, "保存远程会话窗口尺寸失败：{err}");
+        if let Err(err) = prefs.save_session_window_size_for(device_id, slot, next_size) {
+            warn!(?device_id, ?slot, "保存远程会话窗口尺寸失败：{err}");
         }
     });
 }
@@ -348,13 +346,14 @@ pub(super) fn open_remote_session_window(
     }
     let session_title_name = session.device_name();
     let title = format_session_window_title(&session_title_name, secondary_display_id);
-    let bridge = DesktopSessionBridge::with_desktop_hooks_and_ui_for_display(
+    let bridge = DesktopSessionBridge::with_desktop_hooks_ui_and_prefs_for_display(
         Arc::clone(&session),
         secondary_display_id,
         desktop_runtime.window_command_sender(),
         Arc::clone(&desktop_runtime.transfer_manager),
         Arc::clone(&desktop_runtime.port_forward_runtime),
         desktop_runtime.ui_bridge(),
+        Arc::clone(&desktop_runtime.prefs),
     );
     let device_name = session_title_name;
 
@@ -363,11 +362,10 @@ pub(super) fn open_remote_session_window(
         Some(did) => SessionWindowSlot::Secondary { display_id: did },
         None => SessionWindowSlot::Primary,
     };
-    let saved_size = device_id.and_then(|did| {
-        desktop_runtime
-            .prefs
-            .remembered_session_window_size(did, slot)
-    });
+    // 按「设备精确记忆 → 全局最近尺寸 → None」三级解析，覆盖快速协助与首次连接的新设备。
+    let saved_size = desktop_runtime
+        .prefs
+        .resolve_session_window_size(device_id, slot);
     let default_size = size(px(SESSION_WIDTH), px(SESSION_HEIGHT));
     let min_size = size(px(SESSION_MIN_WIDTH), px(SESSION_MIN_HEIGHT));
     // 优先使用主控制台所在显示器，确保多屏场景下新远程窗口在用户当前工作屏夹紧并居中。
@@ -462,20 +460,19 @@ pub(super) fn open_remote_session_window(
         let entity =
             cx.new(|cx| RemoteSessionView::new(device_name, initial_snapshot, bridge, window, cx));
 
-        if device_id.is_some() {
-            let tracker_for_observe = Rc::clone(&bounds_tracker);
-            entity.update(cx, |_, cx| {
-                cx.observe_window_bounds(window, move |_, window, _| {
-                    let is_mini = is_session_window_in_mini_mode(session_id, secondary_display_id);
-                    tracker_for_observe.borrow_mut().record_observation(
-                        window.window_bounds(),
-                        is_mini,
-                        min_size,
-                    );
-                })
-                .detach();
-            });
-        }
+        // 无设备 ID 的快速协助/局域网会话同样观测窗口边界，关闭时更新全局最近尺寸兜底。
+        let tracker_for_observe = Rc::clone(&bounds_tracker);
+        entity.update(cx, |_, cx| {
+            cx.observe_window_bounds(window, move |_, window, _| {
+                let is_mini = is_session_window_in_mini_mode(session_id, secondary_display_id);
+                tracker_for_observe.borrow_mut().record_observation(
+                    window.window_bounds(),
+                    is_mini,
+                    min_size,
+                );
+            })
+            .detach();
+        });
 
         let tracker_for_release = Rc::clone(&bounds_tracker);
         let once_for_release = Rc::clone(&persisted_once);

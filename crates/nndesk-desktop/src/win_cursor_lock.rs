@@ -1,17 +1,22 @@
-//! 跨平台硬件原始相对鼠标输入与光标锁定引擎（`PointerLockHandle`）：
-//! - **Windows**：在会话窗口主线程挂载 `SetWindowSubclass` 拦截 `WM_INPUT`，锁鼠态调用 `RegisterRawInputDevices`
-//!   读取真实硬件原始鼠标增量 `(RAWMOUSE.lLastX, lLastY)`，同时将隐藏系统光标持续回中（`SetCursorPos`）并辅以精确客户区
-//!   `ClipCursor`，彻底根除过去仅靠窗口坐标相减导致光标抵住边缘 `dx=0, dy=0` 无法 360° 旋转的顽疾；
-//! - **macOS**：调用 CoreGraphics `CGAssociateMouseAndMouseCursorPosition(false)` 解耦光标与物理鼠标位移，
-//!   并在锁鼠生命周期内以高刷采样线程读取 `CGGetLastMouseDelta` 真实硬件位移；
-//! - **Linux X11**：按需动态加载 `libX11.so.6` 与 `libXi.so.6` 订阅 `XI_RawMotion` 硬件增量并持续回中指针；
-//! - 停用、窗口失焦（`WM_ACTIVATE(WA_INACTIVE)` / `WM_KILLFOCUS`）或 `Drop` 时无条件释放约束，确保零泄漏。
+//! 跨平台硬件原始相对鼠标输入与窗口光标围栏引擎（`PointerLockHandle`）：
+//! - **模式解耦**：
+//!   - `PointerLockMode::ConfineToWindow`（桌面办公防误控本地）：仅在 Windows 使用 `0px` 内缩精确客户区
+//!     `ClipCursor`，不注册 `RAWINPUT`、不回中、不隐藏系统光标，保留绝对坐标与四角/顶部悬浮栏可达性；
+//!   - `PointerLockMode::RelativeRaw`（游戏 360° 视角）：在会话窗口主线程挂载 `SetWindowSubclass` 拦截 `WM_INPUT`，
+//!     读取真实硬件原始增量 `(RAWMOUSE.lLastX, lLastY)` 并辅以 `8px` 内缩 `ClipCursor` + `SetCursorPos` 回中；
+//! - **macOS**：`RelativeRaw` 调用 CoreGraphics `CGAssociateMouseAndMouseCursorPosition(false)` 解耦光标与物理鼠标位移，
+//!   并在高刷采样线程读取 `CGGetLastMouseDelta` 真实硬件位移；`ConfineToWindow` 诚实返回 `false`；
+//! - **Linux X11**：`RelativeRaw` 按需动态加载 `libX11.so.6` 与 `libXi.so.6` 订阅 `XI_RawMotion` 硬件增量并持续回中指针；
+//!   `ConfineToWindow` 诚实返回 `false`；
+//! - **引用计数分离**：`ACTIVE_RAW_COUNT` 与 `ACTIVE_CLIP_COUNT` 独立管理 RawInput/光标解耦与 `ClipCursor(NULL)`，
+//!   确保 `RelativeRaw → ConfineToWindow` 精准卸载 `RAWINPUT` 且不断开窗口围栏；
+//! - 停用、最小化、窗口失焦（`WM_ACTIVATE(WA_INACTIVE)` / `WM_KILLFOCUS`）或 `Drop` 时无条件释放约束，确保零泄漏。
 //!
 //! @author kongweiguang
 
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, AtomicUsize, Ordering},
 };
 
 use crate::win_window_ops::SessionWindowTarget;
@@ -27,8 +32,108 @@ mod macos_raw;
 /// 硬件原始鼠标相对位移回调签名 `(dx, dy)`。
 pub type RawMouseDeltaCallback = Arc<dyn Fn(i16, i16) + Send + Sync>;
 
-/// 全局活跃指针锁计数，确保最后一个持有者退出时立即解除全局系统光标约束与 RawInput 订阅。
-static ACTIVE_LOCK_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// 会话窗口 OS 级指针约束模式；区分桌面绝对坐标围栏与游戏相对位移采集，避免语义混淆。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PointerLockMode {
+    /// 不施加任何 OS 级光标围栏或原始相对输入采集。
+    #[default]
+    Off,
+    /// 桌面办公窗口围栏：仅 `ClipCursor` 精确客户区（`0px` 内缩），保留绝对坐标与光标跟手。
+    ConfineToWindow,
+    /// FPS 游戏相对锁鼠：订阅硬件原始增量并隐藏/回中光标（`8px` 安全内缩）。
+    RelativeRaw,
+}
+
+impl PointerLockMode {
+    /// 将模式编码为紧凑 `u8`，供跨线程原子状态槽无锁读写。
+    const fn as_u8(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::ConfineToWindow => 1,
+            Self::RelativeRaw => 2,
+        }
+    }
+
+    /// 从原子槽位解码指针模式；未知值回落为 `Off` 保证安全默认。
+    const fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::ConfineToWindow,
+            2 => Self::RelativeRaw,
+            _ => Self::Off,
+        }
+    }
+
+    /// 当前模式是否占用底层 RawInput / CoreGraphics 解耦 / XInput2 采样资源。
+    const fn uses_raw(self) -> bool {
+        matches!(self, Self::RelativeRaw)
+    }
+
+    /// 当前模式是否占用系统级 `ClipCursor` 围栏资源。
+    const fn uses_clip(self) -> bool {
+        matches!(self, Self::ConfineToWindow | Self::RelativeRaw)
+    }
+}
+
+/// 分离维护 RawInput 与 `ClipCursor` 引用计数的纯状态机，便于脱离 Win32 API 做确定性单测。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct LockCounts {
+    raw: usize,
+    clip: usize,
+}
+
+impl LockCounts {
+    /// 应用单个句柄从 `prev` 到 `next` 的模式迁移，返回 `(release_raw, release_clip)`。
+    /// 仅当对应计数从正数归零时才发出释放信号，防止多窗口并存时误解开其他会话仍持有的系统约束。
+    fn transition_mode(&mut self, prev: PointerLockMode, next: PointerLockMode) -> (bool, bool) {
+        let release_raw = Self::step(&mut self.raw, prev.uses_raw(), next.uses_raw());
+        let release_clip = Self::step(&mut self.clip, prev.uses_clip(), next.uses_clip());
+        (release_raw, release_clip)
+    }
+
+    /// 对单项资源计数执行幂等步进，仅在 `1 -> 0` 边界返回 `true`。
+    fn step(count: &mut usize, was_held: bool, now_held: bool) -> bool {
+        match (was_held, now_held) {
+            (false, true) => {
+                *count = count.saturating_add(1);
+                false
+            }
+            (true, false) => {
+                if *count == 0 {
+                    false
+                } else {
+                    *count -= 1;
+                    *count == 0
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+/// 全局活跃原始相对输入锁计数；归零时仅卸载 `RAWINPUT` 或恢复 macOS 光标关联，不动 `ClipCursor`。
+static ACTIVE_RAW_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// 全局活跃光标围栏计数；归零时仅调用 `ClipCursor(NULL)`，不动 `RAWINPUT`。
+static ACTIVE_CLIP_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// 保护两项全局引用计数与 `LockCounts` 迁移的轻量互斥锁，避免并发窗口切换产生计数竞态。
+static LOCK_COUNT_GUARD: Mutex<()> = Mutex::new(());
+
+/// 在全局计数锁内复用 `LockCounts::transition_mode` 执行原子迁移并同步写回两项全局计数器。
+fn transition_global_counts(prev: PointerLockMode, next: PointerLockMode) -> (bool, bool) {
+    let _guard = LOCK_COUNT_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+    let mut counts = LockCounts {
+        raw: ACTIVE_RAW_COUNT.load(Ordering::Relaxed),
+        clip: ACTIVE_CLIP_COUNT.load(Ordering::Relaxed),
+    };
+    let result = counts.transition_mode(prev, next);
+    ACTIVE_RAW_COUNT.store(counts.raw, Ordering::Release);
+    ACTIVE_CLIP_COUNT.store(counts.clip, Ordering::Release);
+    result
+}
+
+/// 声明当前平台是否真实支持桌面绝对坐标窗口光标围栏（仅 Windows 实现精确 `ClipCursor`）。
+pub fn supports_window_confinement() -> bool {
+    cfg!(windows)
+}
 
 /// 将任意 `i32` 原始硬件鼠标位移无损拆分为若干个 `i16` 步进投递给回调，防止超高 CPI 甩枪溢出截断。
 pub fn emit_split_raw_delta(raw_dx: i32, raw_dy: i32, on_delta: &dyn Fn(i16, i16)) {
@@ -43,25 +148,25 @@ pub fn emit_split_raw_delta(raw_dx: i32, raw_dy: i32, on_delta: &dyn Fn(i16, i16
     }
 }
 
-/// 单个远控会话窗口持有的跨平台原始锁鼠句柄；支持重入开关并在 `Drop` 时自动解除全部系统约束。
+/// 单个远控会话窗口持有的跨平台指针锁句柄；支持三种模式平滑切换并在 `Drop` 时自动解除全部系统约束。
 pub struct PointerLockHandle {
-    active: AtomicBool,
+    mode: AtomicU8,
     hardware_raw_active: AtomicBool,
     win32_hwnd: AtomicIsize,
     x11_window: AtomicU64,
     on_delta: Option<RawMouseDeltaCallback>,
     worker_stop: Mutex<Option<Arc<AtomicBool>>>,
+    /// 串行化同一句柄的模式切换，锁序严格为 `mode_guard -> LOCK_COUNT_GUARD`。
+    mode_guard: Mutex<()>,
 }
 
 impl PointerLockHandle {
-    /// 在 GPUI 主线程绑定精确会话窗口目标；Windows 下同步挂载安全的窗口子类化过程以接收 `WM_INPUT`。
+    /// 在 GPUI 主线程绑定精确会话窗口目标；Windows 下无条件挂载子类化过程以支持无回调的 `ConfineToWindow`。
     pub fn attach_window_on_gui_thread(&self, target: &SessionWindowTarget) {
         if let Some(hwnd) = target.win32_hwnd.filter(|h| *h != 0) {
             self.win32_hwnd.store(hwnd, Ordering::Release);
             #[cfg(windows)]
-            if let Some(cb) = &self.on_delta {
-                win32_raw::install_subclass_on_gui_thread(hwnd, Arc::clone(cb));
-            }
+            win32_raw::install_subclass_on_gui_thread(hwnd, self.on_delta.clone());
         }
         if let Some(xid) = target.x11_window.filter(|w| *w != 0) {
             self.x11_window.store(xid, Ordering::Release);
@@ -74,19 +179,66 @@ impl PointerLockHandle {
         self.hardware_raw_active.load(Ordering::Acquire)
     }
 
-    /// 启用或停用当前会话窗口的硬件原始锁鼠与光标持续回中。
+    /// 读取当前句柄已生效的 OS 级指针约束模式。
+    pub fn current_mode(&self) -> PointerLockMode {
+        PointerLockMode::from_u8(self.mode.load(Ordering::Acquire))
+    }
+
+    /// 兼容旧开关接口：映射为 `RelativeRaw` 或 `Off`。
     pub fn set_active(&self, active: bool) {
-        if active {
-            if self.activate_platform_raw_lock() {
-                self.hardware_raw_active.store(true, Ordering::Release);
-                if !self.active.swap(true, Ordering::AcqRel) {
-                    ACTIVE_LOCK_COUNT.fetch_add(1, Ordering::AcqRel);
-                }
-            } else {
-                self.release_if_held();
-            }
+        self.set_mode(if active {
+            PointerLockMode::RelativeRaw
         } else {
-            self.release_if_held();
+            PointerLockMode::Off
+        });
+    }
+
+    /// 切换当前会话窗口的 OS 级指针约束模式，并在平台能力不满足或激活失败时回落到 `Off` 以保持状态诚实。
+    pub fn set_mode(&self, next: PointerLockMode) {
+        let _guard = self.mode_guard.lock().unwrap_or_else(|p| p.into_inner());
+        let prev = self.current_mode();
+        match next {
+            PointerLockMode::Off => {
+                if prev != PointerLockMode::Off {
+                    self.release_to_off(prev);
+                }
+            }
+            PointerLockMode::ConfineToWindow => {
+                // 先退出旧的原始相对采样，避免从 `RelativeRaw` 切回办公围栏后继续回中或上报原始增量。
+                self.hardware_raw_active.store(false, Ordering::Release);
+                self.stop_worker_thread();
+                if self.activate_confine_on_platform() {
+                    self.mode.store(next.as_u8(), Ordering::Release);
+                    let (release_raw, release_clip) = transition_global_counts(prev, next);
+                    release_global_platform_lock(release_raw, release_clip);
+                } else {
+                    self.release_to_off(prev);
+                }
+            }
+            PointerLockMode::RelativeRaw => {
+                if self.activate_platform_raw_lock() {
+                    self.hardware_raw_active.store(true, Ordering::Release);
+                    self.mode.store(next.as_u8(), Ordering::Release);
+                    let (release_raw, release_clip) = transition_global_counts(prev, next);
+                    release_global_platform_lock(release_raw, release_clip);
+                } else {
+                    self.release_to_off(prev);
+                }
+            }
+        }
+    }
+
+    /// 激活当前平台的桌面绝对坐标窗口围栏；非 Windows 平台严格返回 `false`，绝不伪造成功态。
+    fn activate_confine_on_platform(&self) -> bool {
+        #[cfg(windows)]
+        {
+            let hwnd = self.win32_hwnd.load(Ordering::Acquire);
+            win32_raw::activate_confine_for_hwnd(hwnd)
+        }
+
+        #[cfg(not(windows))]
+        {
+            false
         }
     }
 
@@ -99,7 +251,7 @@ impl PointerLockHandle {
         #[cfg(windows)]
         {
             let hwnd = self.win32_hwnd.load(Ordering::Acquire);
-            win32_raw::activate_for_hwnd(hwnd, Arc::clone(cb))
+            win32_raw::activate_relative_for_hwnd(hwnd, Arc::clone(cb))
         }
 
         #[cfg(target_os = "macos")]
@@ -122,8 +274,8 @@ impl PointerLockHandle {
         }
     }
 
-    /// 若当前句柄持有锁鼠状态，则立即停用后台采集、递减全局计数并在最后一个持有者退出时释放系统级光标锁。
-    fn release_if_held(&self) {
+    /// 将当前句柄彻底释放至 `Off`，停用槽位与后台线程并按归零信号分别释放全局 Raw 与 Clip 资源。
+    fn release_to_off(&self, prev: PointerLockMode) {
         self.hardware_raw_active.store(false, Ordering::Release);
         self.stop_worker_thread();
 
@@ -135,12 +287,10 @@ impl PointerLockHandle {
             }
         }
 
-        if self.active.swap(false, Ordering::AcqRel) {
-            let prev = ACTIVE_LOCK_COUNT.fetch_sub(1, Ordering::AcqRel);
-            if prev <= 1 {
-                release_global_platform_lock();
-            }
-        }
+        self.mode
+            .store(PointerLockMode::Off.as_u8(), Ordering::Release);
+        let (release_raw, release_clip) = transition_global_counts(prev, PointerLockMode::Off);
+        release_global_platform_lock(release_raw, release_clip);
     }
 
     /// 通知非 Windows 平台的锁鼠采样线程立即退出。
@@ -157,9 +307,9 @@ impl PointerLockHandle {
 }
 
 impl Drop for PointerLockHandle {
-    /// 句柄销毁时无条件解除锁鼠约束并清理窗口槽位映射，防止窗口关闭或异常退出导致系统鼠标被困。
+    /// 句柄销毁时无条件解除锁鼠或光标围栏约束并清理窗口槽位映射，防止窗口关闭或异常退出导致系统鼠标被困。
     fn drop(&mut self) {
-        self.release_if_held();
+        self.set_mode(PointerLockMode::Off);
         #[cfg(windows)]
         {
             let hwnd = self.win32_hwnd.load(Ordering::Acquire);
@@ -170,37 +320,49 @@ impl Drop for PointerLockHandle {
     }
 }
 
-/// 创建一个未绑定回调的占位锁鼠句柄（用于仅测试状态切换的轻量场景）。
+/// 创建一个未绑定回调的占位锁鼠句柄（适用于仅需 `ConfineToWindow` 或状态切换的轻量场景）。
 pub fn new_pointer_lock_handle() -> PointerLockHandle {
     PointerLockHandle {
-        active: AtomicBool::new(false),
+        mode: AtomicU8::new(PointerLockMode::Off.as_u8()),
         hardware_raw_active: AtomicBool::new(false),
         win32_hwnd: AtomicIsize::new(0),
         x11_window: AtomicU64::new(0),
         on_delta: None,
         worker_stop: Mutex::new(None),
+        mode_guard: Mutex::new(()),
     }
 }
 
 /// 创建绑定原始硬件位移回调的锁鼠句柄，供会话桥接将 `(dx, dy)` 零损直推 Plane 1 Datagram 发送队列。
 pub fn new_pointer_lock_handle_with_callback(on_delta: RawMouseDeltaCallback) -> PointerLockHandle {
     PointerLockHandle {
-        active: AtomicBool::new(false),
+        mode: AtomicU8::new(PointerLockMode::Off.as_u8()),
         hardware_raw_active: AtomicBool::new(false),
         win32_hwnd: AtomicIsize::new(0),
         x11_window: AtomicU64::new(0),
         on_delta: Some(on_delta),
         worker_stop: Mutex::new(None),
+        mode_guard: Mutex::new(()),
     }
 }
 
-/// 释放全局平台级鼠标约束（当 `ACTIVE_LOCK_COUNT` 归零时调用）。
-fn release_global_platform_lock() {
-    #[cfg(windows)]
-    win32_raw::release_global_raw_and_clip();
+/// 按独立引用计数归零结果释放全局平台级 RawInput/关联与 `ClipCursor`，保证两者互不误伤。
+fn release_global_platform_lock(release_raw: bool, release_clip: bool) {
+    if release_raw {
+        #[cfg(windows)]
+        win32_raw::release_global_raw_only();
 
-    #[cfg(target_os = "macos")]
-    macos_raw::release_association();
+        #[cfg(target_os = "macos")]
+        macos_raw::release_association();
+    }
+    if release_clip {
+        #[cfg(windows)]
+        win32_raw::release_global_clip_only();
+    }
+    #[cfg(not(windows))]
+    let _ = release_clip;
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = release_raw;
 }
 
 #[cfg(windows)]
@@ -209,7 +371,7 @@ mod win32_raw {
         collections::HashMap,
         sync::{
             Arc, Mutex, OnceLock,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicU8, Ordering},
         },
     };
 
@@ -223,13 +385,14 @@ mod win32_raw {
             },
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
-                ClipCursor, GetClientRect, GetForegroundWindow, GetWindowThreadProcessId, IsWindow,
-                SetCursorPos, WA_INACTIVE, WM_ACTIVATE, WM_INPUT, WM_KILLFOCUS, WM_NCDESTROY,
+                ClipCursor, GetClientRect, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+                IsWindow, SetCursorPos, WA_INACTIVE, WM_ACTIVATE, WM_DISPLAYCHANGE, WM_INPUT,
+                WM_KILLFOCUS, WM_MOVE, WM_NCDESTROY, WM_SIZE,
             },
         },
     };
 
-    use super::{RawMouseDeltaCallback, emit_split_raw_delta};
+    use super::{PointerLockMode, RawMouseDeltaCallback, emit_split_raw_delta};
 
     const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
     const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
@@ -237,8 +400,15 @@ mod win32_raw {
     const SAFE_CLIP_INSET_PX: i32 = 8;
 
     struct Win32RawSlot {
-        active: AtomicBool,
-        on_delta: RawMouseDeltaCallback,
+        mode: AtomicU8,
+        on_delta: Option<RawMouseDeltaCallback>,
+    }
+
+    impl Win32RawSlot {
+        /// 读取当前槽位的指针约束模式。
+        fn current_mode(&self) -> PointerLockMode {
+            PointerLockMode::from_u8(self.mode.load(Ordering::Acquire))
+        }
     }
 
     static SLOTS: OnceLock<Mutex<HashMap<isize, Arc<Win32RawSlot>>>> = OnceLock::new();
@@ -247,26 +417,65 @@ mod win32_raw {
         SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
-    /// 在 GPUI STA 主线程为指定会话 `HWND` 安装幂等子类过程，拦截 `WM_INPUT` 与失焦保护。
-    pub(super) fn install_subclass_on_gui_thread(hwnd_raw: isize, on_delta: RawMouseDeltaCallback) {
+    /// 校验句柄非空、有效且归属当前进程，防止跨进程子类化或误操作外部窗口。
+    fn validate_own_hwnd(hwnd_raw: isize) -> Option<HWND> {
+        if hwnd_raw == 0 {
+            return None;
+        }
         let hwnd = hwnd_raw as HWND;
-        // SAFETY: 仅在窗口所属本进程主线程安装子类化回调，生命周期由 `WM_NCDESTROY` 自动卸载闭合。
+        // SAFETY: 仅查询窗口有效性及所属 PID，不修改外部窗口状态。
         unsafe {
             if IsWindow(hwnd) == 0 {
-                return;
+                return None;
             }
             let mut pid: u32 = 0;
             GetWindowThreadProcessId(hwnd, &mut pid);
             if pid == 0 || pid != std::process::id() {
-                return;
+                return None;
             }
-            slots().lock().unwrap_or_else(|p| p.into_inner()).insert(
+        }
+        Some(hwnd)
+    }
+
+    /// 校验窗口归属本进程、未最小化且当前处于前台激活态，防止后台或最小化窗口抢夺用户鼠标。
+    fn validate_foreground_own_hwnd(hwnd_raw: isize) -> Option<HWND> {
+        let hwnd = validate_own_hwnd(hwnd_raw)?;
+        // SAFETY: `hwnd` 已由 `validate_own_hwnd` 确认属于本进程且有效。
+        unsafe {
+            if IsIconic(hwnd) != 0 || GetForegroundWindow() != hwnd {
+                return None;
+            }
+        }
+        Some(hwnd)
+    }
+
+    /// 在 GPUI STA 主线程为指定会话 `HWND` 无条件安装幂等子类过程，确保无 raw 回调的窗口也能响应围栏消息。
+    pub(super) fn install_subclass_on_gui_thread(
+        hwnd_raw: isize,
+        on_delta: Option<RawMouseDeltaCallback>,
+    ) {
+        let Some(hwnd) = validate_own_hwnd(hwnd_raw) else {
+            return;
+        };
+        {
+            let mut guard = slots().lock().unwrap_or_else(|p| p.into_inner());
+            let prev_mode = guard
+                .get(&hwnd_raw)
+                .map_or(PointerLockMode::Off.as_u8(), |s| {
+                    s.mode.load(Ordering::Acquire)
+                });
+            let merged_cb =
+                on_delta.or_else(|| guard.get(&hwnd_raw).and_then(|s| s.on_delta.clone()));
+            guard.insert(
                 hwnd_raw,
                 Arc::new(Win32RawSlot {
-                    active: AtomicBool::new(false),
-                    on_delta,
+                    mode: AtomicU8::new(prev_mode),
+                    on_delta: merged_cb,
                 }),
             );
+        }
+        // SAFETY: 仅在窗口所属本进程主线程安装子类化回调，生命周期由 `WM_NCDESTROY` 自动卸载闭合。
+        unsafe {
             let _ = SetWindowSubclass(
                 hwnd,
                 Some(raw_input_subclass_proc),
@@ -276,32 +485,56 @@ mod win32_raw {
         }
     }
 
-    /// 为已绑定会话 `HWND` 启用 `RegisterRawInputDevices` 鼠标原始增量订阅、客户区中心回中与 `ClipCursor`。
-    pub(super) fn activate_for_hwnd(hwnd_raw: isize, on_delta: RawMouseDeltaCallback) -> bool {
-        if hwnd_raw == 0 {
+    /// 启用桌面绝对坐标窗口围栏：仅施加 `0px` 内缩 `ClipCursor`，不注册 `RAWINPUT` 也不移动鼠标光标。
+    pub(super) fn activate_confine_for_hwnd(hwnd_raw: isize) -> bool {
+        let Some(hwnd) = validate_foreground_own_hwnd(hwnd_raw) else {
             return false;
-        }
-        let hwnd = hwnd_raw as HWND;
-        // SAFETY: 校验 `hwnd` 有效、属于本进程且当前处于前台激活态，防止后台窗口抢夺用户鼠标。
-        unsafe {
-            if IsWindow(hwnd) == 0 || GetForegroundWindow() != hwnd {
-                return false;
-            }
-            let mut pid: u32 = 0;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid == 0 || pid != std::process::id() {
-                return false;
-            }
-        }
-
+        };
         let slot = {
             let mut guard = slots().lock().unwrap_or_else(|p| p.into_inner());
             Arc::clone(guard.entry(hwnd_raw).or_insert_with(|| {
                 Arc::new(Win32RawSlot {
-                    active: AtomicBool::new(false),
-                    on_delta,
+                    mode: AtomicU8::new(PointerLockMode::Off.as_u8()),
+                    on_delta: None,
                 })
             }))
+        };
+        if !clip_hwnd_exact(hwnd) {
+            return false;
+        }
+        slot.mode
+            .store(PointerLockMode::ConfineToWindow.as_u8(), Ordering::Release);
+        true
+    }
+
+    /// 为已绑定会话 `HWND` 启用 `RegisterRawInputDevices` 鼠标原始增量订阅、客户区中心回中与安全内缩 `ClipCursor`。
+    pub(super) fn activate_relative_for_hwnd(
+        hwnd_raw: isize,
+        on_delta: RawMouseDeltaCallback,
+    ) -> bool {
+        let Some(hwnd) = validate_foreground_own_hwnd(hwnd_raw) else {
+            return false;
+        };
+
+        let slot = {
+            let mut guard = slots().lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = guard.get(&hwnd_raw)
+                && existing.on_delta.is_some()
+            {
+                Arc::clone(existing)
+            } else {
+                let prev_mode = guard
+                    .get(&hwnd_raw)
+                    .map_or(PointerLockMode::Off.as_u8(), |s| {
+                        s.mode.load(Ordering::Acquire)
+                    });
+                let created = Arc::new(Win32RawSlot {
+                    mode: AtomicU8::new(prev_mode),
+                    on_delta: Some(on_delta),
+                });
+                guard.insert(hwnd_raw, Arc::clone(&created));
+                created
+            }
         };
 
         let rid = RAWINPUTDEVICE {
@@ -317,18 +550,20 @@ mod win32_raw {
         if !registered || !recenter_and_clip_hwnd(hwnd) {
             return false;
         }
-        slot.active.store(true, Ordering::Release);
+        slot.mode
+            .store(PointerLockMode::RelativeRaw.as_u8(), Ordering::Release);
         true
     }
 
-    /// 停用指定会话窗口的锁鼠标记（可跨线程安全调用）。
+    /// 停用指定会话窗口的锁鼠/围栏模式标记（可跨线程安全调用）。
     pub(super) fn deactivate_for_hwnd(hwnd_raw: isize) {
         if let Some(slot) = slots()
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(&hwnd_raw)
         {
-            slot.active.store(false, Ordering::Release);
+            slot.mode
+                .store(PointerLockMode::Off.as_u8(), Ordering::Release);
         }
     }
 
@@ -339,29 +574,81 @@ mod win32_raw {
             .unwrap_or_else(|p| p.into_inner())
             .remove(&hwnd_raw)
         {
-            slot.active.store(false, Ordering::Release);
+            slot.mode
+                .store(PointerLockMode::Off.as_u8(), Ordering::Release);
         }
     }
 
-    /// 注销本进程鼠标 RawInput 订阅并调用 `ClipCursor(NULL)` 释放系统光标范围。
-    pub(super) fn release_global_raw_and_clip() {
+    /// 仅注销本进程鼠标 RawInput 订阅，保留系统 `ClipCursor` 围栏以便平滑回落至 `ConfineToWindow`。
+    pub(super) fn release_global_raw_only() {
         let rid = RAWINPUTDEVICE {
             usUsagePage: HID_USAGE_PAGE_GENERIC,
             usUsage: HID_USAGE_GENERIC_MOUSE,
             dwFlags: RIDEV_REMOVE,
             hwndTarget: std::ptr::null_mut(),
         };
-        // SAFETY: `RIDEV_REMOVE` 要求 `hwndTarget == NULL`，`ClipCursor(NULL)` 为标准解锁调用。
+        // SAFETY: `RIDEV_REMOVE` 要求 `hwndTarget == NULL`。
         unsafe {
             let _ = RegisterRawInputDevices(&rid, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+        }
+    }
+
+    /// 仅调用 `ClipCursor(NULL)` 释放系统光标围栏，不动 `RAWINPUT` 订阅。
+    pub(super) fn release_global_clip_only() {
+        // SAFETY: `ClipCursor(NULL)` 为 Win32 标准解锁调用。
+        unsafe {
             let _ = ClipCursor(std::ptr::null());
         }
     }
 
-    /// 计算精确客户区屏幕坐标，将系统光标回中并刷新 `ClipCursor` 边界，确保无限 360° 旋转绝不触边。
-    fn recenter_and_clip_hwnd(hwnd: HWND) -> bool {
-        // SAFETY: `hwnd` 已校验有效；通过 `GetClientRect` + `ClientToScreen` 精确转换客户区屏幕坐标。
+    /// 计算精确客户区屏幕坐标（`0px` 内缩），仅调用 `ClipCursor` 围栏而不调用 `SetCursorPos`；
+    /// 约束：远端四角及全屏顶部 `4px` 悬浮栏感应区必须可达，因此不能引入内缩边距。
+    fn clip_hwnd_exact(hwnd: HWND) -> bool {
+        // SAFETY: 校验窗口有效、未最小化且前台聚焦后，通过 `GetClientRect` + `ClientToScreen` 转换边界。
         unsafe {
+            if IsWindow(hwnd) == 0 || IsIconic(hwnd) != 0 || GetForegroundWindow() != hwnd {
+                return false;
+            }
+            let mut client: RECT = std::mem::zeroed();
+            if GetClientRect(hwnd, &mut client) == 0
+                || client.right <= client.left
+                || client.bottom <= client.top
+            {
+                return false;
+            }
+            let mut top_left = POINT {
+                x: client.left,
+                y: client.top,
+            };
+            let mut bottom_right = POINT {
+                x: client.right,
+                y: client.bottom,
+            };
+            if ClientToScreen(hwnd, &mut top_left) == 0
+                || ClientToScreen(hwnd, &mut bottom_right) == 0
+            {
+                return false;
+            }
+            let clip = RECT {
+                left: top_left.x,
+                top: top_left.y,
+                right: bottom_right.x,
+                bottom: bottom_right.y,
+            };
+            if clip.right <= clip.left || clip.bottom <= clip.top {
+                return false;
+            }
+            ClipCursor(&clip) != 0
+        }
+    }
+
+    /// 计算带 `8px` 安全内缩的客户区屏幕坐标，将隐藏光标回中并刷新 `ClipCursor` 边界，专供 `RelativeRaw`。
+    fn recenter_and_clip_hwnd(hwnd: HWND) -> bool {
+        // SAFETY: 校验窗口有效、未最小化且前台聚焦；通过 `GetClientRect` + `ClientToScreen` 精确转换坐标。
+        unsafe {
+            if IsWindow(hwnd) == 0 || IsIconic(hwnd) != 0 || GetForegroundWindow() != hwnd {
+                return false;
+            }
             let mut client: RECT = std::mem::zeroed();
             if GetClientRect(hwnd, &mut client) == 0 {
                 return false;
@@ -401,7 +688,30 @@ mod win32_raw {
         }
     }
 
-    /// 会话窗口子类化回调：读取 `WM_INPUT` 原始硬件鼠标位移并持续将隐藏光标拉回窗口中心。
+    /// 按槽位当前模式刷新对应光标围栏；若窗口已失焦或最小化导致刷新失败，立即解除 `ClipCursor`。
+    fn refresh_clip_for_mode(hwnd: HWND, mode: PointerLockMode) {
+        let ok = match mode {
+            PointerLockMode::Off => return,
+            PointerLockMode::ConfineToWindow => clip_hwnd_exact(hwnd),
+            PointerLockMode::RelativeRaw => recenter_and_clip_hwnd(hwnd),
+        };
+        if !ok {
+            unsafe {
+                let _ = ClipCursor(std::ptr::null());
+            }
+        }
+    }
+
+    /// 查询指定窗口槽位快照（短临界区拷贝，不在锁内调用 Win32 API 或回调）。
+    fn lookup_slot(hwnd_key: isize) -> Option<Arc<Win32RawSlot>> {
+        slots()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&hwnd_key)
+            .cloned()
+    }
+
+    /// 会话窗口子类化回调：按模式隔离处理 `WM_INPUT`、窗口几何变化动态围栏刷新及失焦/销毁无条件解锁。
     unsafe extern "system" fn raw_input_subclass_proc(
         hwnd: HWND,
         umsg: u32,
@@ -413,13 +723,9 @@ mod win32_raw {
         let hwnd_key = hwnd as isize;
         match umsg {
             WM_INPUT => {
-                let maybe_slot = slots()
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(&hwnd_key)
-                    .cloned();
-                if let Some(slot) = maybe_slot
-                    && slot.active.load(Ordering::Acquire)
+                if let Some(slot) = lookup_slot(hwnd_key)
+                    && slot.current_mode() == PointerLockMode::RelativeRaw
+                    && let Some(cb) = &slot.on_delta
                 {
                     let mut raw: RAWINPUT = unsafe { std::mem::zeroed() };
                     let mut size = std::mem::size_of::<RAWINPUT>() as u32;
@@ -437,10 +743,15 @@ mod win32_raw {
                         if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0
                             && (mouse.lLastX != 0 || mouse.lLastY != 0)
                         {
-                            emit_split_raw_delta(mouse.lLastX, mouse.lLastY, &*slot.on_delta);
+                            emit_split_raw_delta(mouse.lLastX, mouse.lLastY, &**cb);
                             let _ = recenter_and_clip_hwnd(hwnd);
                         }
                     }
+                }
+            }
+            WM_SIZE | WM_MOVE | WM_DISPLAYCHANGE => {
+                if let Some(slot) = lookup_slot(hwnd_key) {
+                    refresh_clip_for_mode(hwnd, slot.current_mode());
                 }
             }
             WM_KILLFOCUS => unsafe {
@@ -452,14 +763,15 @@ mod win32_raw {
                     unsafe {
                         let _ = ClipCursor(std::ptr::null());
                     }
-                } else {
-                    let is_locked = slots()
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .get(&hwnd_key)
-                        .is_some_and(|s| s.active.load(Ordering::Acquire));
-                    if is_locked {
-                        let _ = recenter_and_clip_hwnd(hwnd);
+                } else if let Some(slot) = lookup_slot(hwnd_key) {
+                    match slot.current_mode() {
+                        PointerLockMode::ConfineToWindow => {
+                            let _ = clip_hwnd_exact(hwnd);
+                        }
+                        PointerLockMode::RelativeRaw => {
+                            let _ = recenter_and_clip_hwnd(hwnd);
+                        }
+                        PointerLockMode::Off => {}
                     }
                 }
             }
@@ -477,5 +789,141 @@ mod win32_raw {
             _ => {}
         }
         unsafe { DefSubclassProc(hwnd, umsg, wparam, lparam) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LockCounts, PointerLockMode};
+
+    #[test]
+    fn full_mode_cycle_separates_raw_and_clip_releases() {
+        let mut counts = LockCounts::default();
+
+        // Off -> ConfineToWindow: 仅增加 clip 计数，不占用 raw。
+        assert_eq!(
+            counts.transition_mode(PointerLockMode::Off, PointerLockMode::ConfineToWindow),
+            (false, false)
+        );
+        assert_eq!(counts, LockCounts { raw: 0, clip: 1 });
+
+        // ConfineToWindow -> RelativeRaw: 增加 raw，clip 保持 1。
+        assert_eq!(
+            counts.transition_mode(
+                PointerLockMode::ConfineToWindow,
+                PointerLockMode::RelativeRaw
+            ),
+            (false, false)
+        );
+        assert_eq!(counts, LockCounts { raw: 1, clip: 1 });
+
+        // RelativeRaw -> ConfineToWindow: 仅释放 raw，必须保留 clip 围栏不断开。
+        assert_eq!(
+            counts.transition_mode(
+                PointerLockMode::RelativeRaw,
+                PointerLockMode::ConfineToWindow
+            ),
+            (true, false)
+        );
+        assert_eq!(counts, LockCounts { raw: 0, clip: 1 });
+
+        // ConfineToWindow -> Off: 仅释放 clip，不得重复触发 raw 卸载。
+        assert_eq!(
+            counts.transition_mode(PointerLockMode::ConfineToWindow, PointerLockMode::Off),
+            (false, true)
+        );
+        assert_eq!(counts, LockCounts { raw: 0, clip: 0 });
+    }
+
+    #[test]
+    fn relative_raw_to_off_releases_both_resources() {
+        let mut counts = LockCounts::default();
+        assert_eq!(
+            counts.transition_mode(PointerLockMode::Off, PointerLockMode::RelativeRaw),
+            (false, false)
+        );
+        assert_eq!(counts, LockCounts { raw: 1, clip: 1 });
+
+        assert_eq!(
+            counts.transition_mode(PointerLockMode::RelativeRaw, PointerLockMode::Off),
+            (true, true)
+        );
+        assert_eq!(counts, LockCounts { raw: 0, clip: 0 });
+    }
+
+    #[test]
+    fn duplicate_transitions_are_idempotent() {
+        let mut counts = LockCounts::default();
+        assert_eq!(
+            counts.transition_mode(PointerLockMode::Off, PointerLockMode::Off),
+            (false, false)
+        );
+        assert_eq!(counts, LockCounts { raw: 0, clip: 0 });
+
+        assert_eq!(
+            counts.transition_mode(PointerLockMode::Off, PointerLockMode::ConfineToWindow),
+            (false, false)
+        );
+        assert_eq!(
+            counts.transition_mode(
+                PointerLockMode::ConfineToWindow,
+                PointerLockMode::ConfineToWindow
+            ),
+            (false, false)
+        );
+        assert_eq!(counts, LockCounts { raw: 0, clip: 1 });
+
+        assert_eq!(
+            counts.transition_mode(
+                PointerLockMode::ConfineToWindow,
+                PointerLockMode::RelativeRaw
+            ),
+            (false, false)
+        );
+        assert_eq!(
+            counts.transition_mode(PointerLockMode::RelativeRaw, PointerLockMode::RelativeRaw),
+            (false, false)
+        );
+        assert_eq!(counts, LockCounts { raw: 1, clip: 1 });
+    }
+
+    #[test]
+    fn multi_window_refcounts_only_release_when_last_holder_exits() {
+        let mut counts = LockCounts::default();
+
+        // 窗口 A 开启 ConfineToWindow，窗口 B 开启 RelativeRaw。
+        assert_eq!(
+            counts.transition_mode(PointerLockMode::Off, PointerLockMode::ConfineToWindow),
+            (false, false)
+        );
+        assert_eq!(
+            counts.transition_mode(PointerLockMode::Off, PointerLockMode::RelativeRaw),
+            (false, false)
+        );
+        assert_eq!(counts, LockCounts { raw: 1, clip: 2 });
+
+        // 窗口 B 降级为 ConfineToWindow：raw 归零可释放，但 clip 仍有 2 个持有者。
+        assert_eq!(
+            counts.transition_mode(
+                PointerLockMode::RelativeRaw,
+                PointerLockMode::ConfineToWindow
+            ),
+            (true, false)
+        );
+        assert_eq!(counts, LockCounts { raw: 0, clip: 2 });
+
+        // 窗口 A 退出：clip 仍为 1，不得释放全局围栏。
+        assert_eq!(
+            counts.transition_mode(PointerLockMode::ConfineToWindow, PointerLockMode::Off),
+            (false, false)
+        );
+        assert_eq!(counts, LockCounts { raw: 0, clip: 1 });
+
+        // 窗口 B 退出：最后一个围栏持有者归零，才释放 ClipCursor。
+        assert_eq!(
+            counts.transition_mode(PointerLockMode::ConfineToWindow, PointerLockMode::Off),
+            (false, true)
+        );
+        assert_eq!(counts, LockCounts { raw: 0, clip: 0 });
     }
 }

@@ -253,6 +253,9 @@ pub fn render(
                     if view.fullscreen_hud.dismiss_transient_reveal() {
                         cx.notify();
                     }
+                    if view.input_temporarily_released {
+                        view.input_temporarily_released = false;
+                    }
                     view.restore_canvas_capture_state(window, cx);
                     view.handle_mouse_button(event.button, KeyState::Pressed, event.position, cx);
                 }),

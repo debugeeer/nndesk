@@ -36,7 +36,9 @@ mod session;
 mod types;
 
 pub use memory::InMemoryUiBridge;
-pub use session::{AudioDeviceItem, SessionCommandBridge, ViewerCursorSnapshot};
+pub use session::{
+    AudioDeviceItem, SessionCommandBridge, SessionPointerLockMode, ViewerCursorSnapshot,
+};
 pub use types::{
     AccountSessionSnapshot, AssistAuthMode, ConsoleLinkDiagOutcome, DeviceActionContext,
     DriverChoiceOption, DriverReadiness, FsDirectoryListing, HardwareCodecMode,

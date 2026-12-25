@@ -9,6 +9,7 @@ use gpui_kit::{Context, Keystroke, Window};
 use nndesk_application::RemotePowerAction;
 use nndesk_domain::{AccessMode, SessionPhase};
 
+use crate::bridge::SessionPointerLockMode;
 use crate::session::{
     RemoteSessionView, TopbarPopover,
     control_center::ControlCenterState,
@@ -131,6 +132,153 @@ pub const fn can_restore_physical_displays(
     has_virtual_display: bool,
 ) -> bool {
     virtual_display_supported || has_virtual_display
+}
+
+/// OS 层输入锁定与键盘钩子策略计算输入快照（纯值，无窗口副作用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OsInputLockInput {
+    /// 远控画布当前是否处于可接管输入的活跃态（聚焦、推流中、控制模式且无阻断浮层）。
+    pub canvas_active: bool,
+    /// 用户是否显式开启「透传系统快捷键」。
+    pub capture_system_combos: bool,
+    /// 是否开启了桌面「锁定键鼠到远控窗口」。
+    pub window_input_lock: bool,
+    /// 是否处于 FPS 游戏相对锁鼠模式。
+    pub game_relative_locked: bool,
+    /// 用户是否通过 `Ctrl+Alt+K` 临时放行输入回本地主机（暂停钩子与光标围栏）。
+    pub input_temporarily_released: bool,
+    /// 主控端 OS 是否支持桌面窗口光标围栏（诚实能力门控）。
+    pub supports_window_cursor_confinement: bool,
+}
+
+/// OS 层输入锁定与键盘钩子唯一真值计划，供视图层同步到桌面宿主桥接。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OsInputLockPlan {
+    /// 是否应激活低级键盘钩子。
+    pub keyboard_hook_active: bool,
+    /// 低级键盘钩子是否应拦截并转发系统组合键（`Alt+Tab` / `Win` 等）。
+    pub keyboard_capture_system_combos: bool,
+    /// 目标 OS 光标限制模式。
+    pub pointer_lock_mode: SessionPointerLockMode,
+}
+
+/// 统一裁决 OS 层键盘钩子与光标围栏策略，避免散落的条件判断导致钩子与围栏状态失步。
+///
+/// 约束：当画布非活跃或处于 `input_temporarily_released` 临时释放态时，必须无条件关闭钩子与围栏，
+/// 保障单屏全屏用户随时可切回本地系统；`RelativeRaw` 优先级高于 `ConfineToWindow`。
+pub const fn resolve_os_input_lock_plan(input: OsInputLockInput) -> OsInputLockPlan {
+    if !input.canvas_active || input.input_temporarily_released {
+        return OsInputLockPlan {
+            keyboard_hook_active: false,
+            keyboard_capture_system_combos: false,
+            pointer_lock_mode: SessionPointerLockMode::Off,
+        };
+    }
+    let pointer_lock_mode = if input.game_relative_locked {
+        SessionPointerLockMode::RelativeRaw
+    } else if input.window_input_lock && input.supports_window_cursor_confinement {
+        SessionPointerLockMode::ConfineToWindow
+    } else {
+        SessionPointerLockMode::Off
+    };
+    let keyboard_capture_system_combos =
+        input.capture_system_combos || input.window_input_lock || input.game_relative_locked;
+    OsInputLockPlan {
+        keyboard_hook_active: true,
+        keyboard_capture_system_combos,
+        pointer_lock_mode,
+    }
+}
+
+/// 按 `Ctrl+Alt+K` 切换「锁定键鼠到远控窗口」的状态迁移结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowInputLockToggleResult {
+    /// 切换后的桌面窗口输入锁定态。
+    pub next_window_input_lock: bool,
+    /// 若此前处于游戏相对锁鼠态，必须一并退出以落实一键解锁回本地。
+    pub exit_game_relative_lock: bool,
+    /// 切换后的临时释放标记。
+    pub next_input_temporarily_released: bool,
+}
+
+/// 解析「锁定 / 解锁键鼠到远控窗口」快捷键的状态迁移。
+///
+/// 设计取舍：只要当前处于任意锁定态（桌面围栏或游戏相对锁鼠），按一次即全部解除并置位
+/// `next_input_temporarily_released`，让单屏全屏用户一键放行 `Alt+Tab` / `Win` 回本地；
+/// 否则开启桌面围栏并清除临时释放位恢复接管。
+pub const fn resolve_window_input_lock_toggle(
+    window_input_lock: bool,
+    game_relative_locked: bool,
+    _input_temporarily_released: bool,
+) -> WindowInputLockToggleResult {
+    if window_input_lock || game_relative_locked {
+        WindowInputLockToggleResult {
+            next_window_input_lock: false,
+            exit_game_relative_lock: game_relative_locked,
+            next_input_temporarily_released: true,
+        }
+    } else {
+        WindowInputLockToggleResult {
+            next_window_input_lock: true,
+            exit_game_relative_lock: false,
+            next_input_temporarily_released: false,
+        }
+    }
+}
+
+/// 进出全屏时「全屏自动锁定键鼠」选项的状态迁移结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FullscreenInputLockTransition {
+    /// 迁移后的桌面窗口输入锁定态。
+    pub next_window_input_lock: bool,
+    /// 需记录的「进入全屏前原锁定态」（退出全屏后清空）。
+    pub next_pre_fullscreen_lock: Option<bool>,
+    /// 进入全屏自动上锁时清除临时释放位，确保围栏立即生效。
+    pub clear_temporarily_released: bool,
+}
+
+/// 计算进出全屏时的桌面输入锁定状态迁移。
+///
+/// 约束：仅当首次进入全屏且开启 `auto_lock_in_fullscreen` 时记录原锁定态（避免重复触发覆盖快照），
+/// 退出全屏时严格按快照还原，若无快照则保持用户当前手动状态不变。
+pub const fn resolve_fullscreen_input_lock_transition(
+    entering_fullscreen: bool,
+    auto_lock_in_fullscreen: bool,
+    current_window_input_lock: bool,
+    pre_fullscreen_lock: Option<bool>,
+) -> FullscreenInputLockTransition {
+    if entering_fullscreen {
+        if auto_lock_in_fullscreen {
+            let next_pre_fullscreen_lock = match pre_fullscreen_lock {
+                Some(prev) => Some(prev),
+                None => Some(current_window_input_lock),
+            };
+            FullscreenInputLockTransition {
+                next_window_input_lock: true,
+                next_pre_fullscreen_lock,
+                clear_temporarily_released: true,
+            }
+        } else {
+            FullscreenInputLockTransition {
+                next_window_input_lock: current_window_input_lock,
+                next_pre_fullscreen_lock: pre_fullscreen_lock,
+                clear_temporarily_released: false,
+            }
+        }
+    } else {
+        match pre_fullscreen_lock {
+            Some(prev) => FullscreenInputLockTransition {
+                next_window_input_lock: prev,
+                next_pre_fullscreen_lock: None,
+                clear_temporarily_released: false,
+            },
+            None => FullscreenInputLockTransition {
+                next_window_input_lock: current_window_input_lock,
+                next_pre_fullscreen_lock: None,
+                clear_temporarily_released: false,
+            },
+        }
+    }
 }
 
 /// 在会话进入终态（`Failed` / `Closed`）或发生代次切换时，一次性清理全部浮层与模态框状态，
