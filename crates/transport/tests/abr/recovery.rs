@@ -586,3 +586,54 @@ fn custom_relay_cap_preserved_across_reconfigure_and_live_policy_updates() {
     assert!(next.recommended_bitrate_kbps > 4_000);
     assert!(next.recommended_bitrate_kbps < 16_000);
 }
+
+/// 验证高上限（50 Mbps）自建中继在静止衰减后唤醒时软启动上限收敛至 <= 12 Mbps，
+/// 防止 QUIC 空闲衰减后的首拍洪峰冲爆发送队列，并在持续运动时平滑恢复爬升。
+#[test]
+fn custom_relay_50mbps_idle_wakeup_soft_caps_at_12mbps() {
+    use nndesk_transport::{AbrLinkActivity, RelayCapPolicy};
+
+    let mut ultra = StreamProfile::ultra_hdr();
+    ultra.max_bitrate_kbps = 60_000;
+    ultra.target_fps = 60;
+    let mut cfg =
+        AbrConfig::from_profile_with_relay(&ultra, RelayCapPolicy::Custom { cap_kbps: 50_000 });
+    cfg.initial_bitrate_kbps = 45_000;
+    let mut abr = AbrController::new_for_path(cfg, TransportPathKind::Relay, 40);
+    assert_eq!(abr.current_bitrate_kbps(), 45_000);
+
+    let t0 = Instant::now();
+    // 连续静止窗口触发 BBR 空闲衰减收敛（受单步平滑斜率约束逐步收敛至 <= 12 Mbps）。
+    let mut last_idle = 45_000;
+    for tick in 0..10u64 {
+        let decision = abr.observe_with_activity(
+            &sample(
+                TransportPathKind::Relay,
+                40,
+                0.0,
+                0,
+                t0 + Duration::from_millis(tick * 300),
+            ),
+            AbrLinkActivity::idle_or_keepalive(40.0, 0, 0),
+        );
+        last_idle = decision.recommended_bitrate_kbps;
+    }
+    assert_eq!(
+        last_idle, 12_000,
+        "50 Mbps 自建中继静止衰减后必须平滑收敛封顶 12 Mbps"
+    );
+
+    // 恢复持续运动后应平滑爬升且不超过 50 Mbps。
+    let wakeup = abr.observe_with_activity(
+        &sample(
+            TransportPathKind::Relay,
+            40,
+            0.0,
+            0,
+            t0 + Duration::from_millis(3_300),
+        ),
+        AbrLinkActivity::active_motion(40.0, 120, 15),
+    );
+    assert!(wakeup.recommended_bitrate_kbps > 12_000);
+    assert!(wakeup.recommended_bitrate_kbps <= 15_000);
+}

@@ -362,14 +362,17 @@ impl AbrConfig {
     }
 
     /// 计算长时间静止后恢复运动时的 QUIC BBRv3 安全软启动上限（kbps），
-    /// 防止画面静置导致拥塞窗口空闲衰减（Idle Restart）后首拍 45~120 Mbps 洪峰冲爆发送队列。
+    /// 防止画面静置导致拥塞窗口空闲衰减（Idle Restart）后首拍 45~120 Mbps 洪峰冲爆发送队列；
+    /// 高上限自建中继与 `DirectWan` 共用 `<= 12 Mbps` 软启动基线，再受 `path_cap` 严格钳位。
     pub(crate) fn idle_wakeup_safe_cap(&self, path: TransportPathKind, rtt_ms: u32) -> f32 {
         let (floor_kbps, cap_kbps) = self.effective_path_bitrate_bounds(path, rtt_ms);
         let path_cap = cap_kbps as f32;
         let baseline = match path {
             TransportPathKind::DirectLan => self.initial_bitrate_kbps.clamp(12_000, 24_000) as f32,
-            TransportPathKind::DirectWan => self.initial_bitrate_kbps.min(12_000) as f32,
-            TransportPathKind::Relay | TransportPathKind::Connecting => path_cap,
+            TransportPathKind::DirectWan | TransportPathKind::Relay => {
+                self.initial_bitrate_kbps.min(12_000) as f32
+            }
+            TransportPathKind::Connecting => path_cap,
         };
         baseline
             .clamp(floor_kbps as f32, self.max_bitrate_kbps as f32)

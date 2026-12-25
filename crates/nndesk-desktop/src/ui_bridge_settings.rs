@@ -151,11 +151,17 @@ impl DesktopUiBridge {
                     draft.launch_minimized_on_startup,
                 );
                 let auto_start_changed = prev_mode != next_mode;
+                let mut rollback_mode = prev_mode;
                 if auto_start_changed {
                     let prefs = Arc::clone(&rt.prefs);
-                    tokio::task::spawn_blocking(move || prefs.apply_auto_start_mode(next_mode))
-                        .await
-                        .map_err(|err| format!("后台执行开机自启同步任务异常：{err}"))??;
+                    let actual_prev = tokio::task::spawn_blocking(move || {
+                        let actual = prefs.current_auto_start_mode().unwrap_or(prev_mode);
+                        prefs.apply_auto_start_mode(next_mode)?;
+                        Ok::<AutoStartMode, String>(actual)
+                    })
+                    .await
+                    .map_err(|err| format!("后台执行开机自启同步任务异常：{err}"))??;
+                    rollback_mode = actual_prev;
                 }
                 let saved = match rt
                     .settings_store
@@ -167,7 +173,7 @@ impl DesktopUiBridge {
                         if auto_start_changed {
                             let prefs = Arc::clone(&rt.prefs);
                             if let Err(rollback_err) = tokio::task::spawn_blocking(move || {
-                                prefs.apply_auto_start_mode(prev_mode)
+                                prefs.apply_auto_start_mode(rollback_mode)
                             })
                             .await
                             .map_err(|e| format!("回滚开机自启同步任务异常：{e}"))
