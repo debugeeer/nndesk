@@ -98,11 +98,21 @@ pub(super) async fn apply_runner_and_broadcast_topology(
         return TopologyApply::rejected();
     }
     let descriptors = SessionTopologySyncState::probe_descriptors(&refreshed);
-    let Some(generation) = ctx.orchestrator.try_commit_control_displays(
+    // 与无头宿主对齐：仅显式虚拟屏/独占超级屏切换或还原物理屏在提交代际时原子推进重置代际，
+    // 普通分辨率/缩放调整仍保留注入器设备名冲突隔离。
+    let allow_topology_reset = matches!(
+        action,
+        SystemControlKind::VirtualDisplay
+            | SystemControlKind::DetachVirtualDisplay
+            | SystemControlKind::RestoreDisplays
+    ) || (action == SystemControlKind::DisplayMode
+        && attachment.is_some());
+    let Some(generation) = ctx.orchestrator.try_commit_control_displays_with_reset(
         ctx.session_id,
         base_gen,
         descriptors.clone(),
         attachment,
+        allow_topology_reset,
     ) else {
         return TopologyApply::rejected();
     };
@@ -135,16 +145,6 @@ pub(super) async fn apply_runner_and_broadcast_topology(
     ctx.subordinate_runners
         .prune_removed_displays(&active_ids)
         .await;
-    {
-        let mut injector = ctx
-            .injector_for_ctrl
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if !current() {
-            return TopologyApply::committed();
-        }
-        injector.update_displays(refreshed);
-    }
     if let Some(display_id) = switch_to_display {
         if !active_ids.contains(&display_id) {
             return TopologyApply::committed();
@@ -160,6 +160,21 @@ pub(super) async fn apply_runner_and_broadcast_topology(
         {
             tracing::debug!(%error, "确认拓扑切屏失败，保留旧绑定");
             return TopologyApply::committed();
+        }
+    }
+    // 须在确认主屏切屏成功后再刷新或重置注入器，防止切屏失败时输入坐标基准提前漂移到新屏。
+    {
+        let mut injector = ctx
+            .injector_for_ctrl
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !current() {
+            return TopologyApply::committed();
+        }
+        if allow_topology_reset {
+            injector.reset_display_topology(refreshed);
+        } else {
+            injector.update_displays(refreshed);
         }
     }
     let message = ControlMessage::DisplayTopology(descriptors);
@@ -212,3 +227,7 @@ pub(super) async fn switch_runner_and_broadcast_topology(
         .await;
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/units/host_control_topology.rs"]
+mod tests;

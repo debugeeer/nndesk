@@ -1089,23 +1089,41 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
                             );
                         }
                     }
-                    if let Some((cur_gen, need_inj_sync, descriptors)) =
-                        sync_state.pending_delivery(&orchestrator, session_id)
-                    {
-                        if need_inj_sync {
-                            let mut guard = injector.lock().unwrap_or_else(|p| p.into_inner());
-                            if !cancel_abr.is_cancelled() && orchestrator.session_has_topology(session_id, cur_gen) {
-                                guard.update_displays(descriptors_to_display_infos(&descriptors));
+                    if let Some(pending) = sync_state.pending_delivery(&orchestrator, session_id) {
+                        let cur_gen = pending.generation;
+                        let descriptors = pending.displays;
+                        if pending.sync_injector {
+                            let mut applied_injector = false;
+                            {
+                                let mut guard = injector.lock().unwrap_or_else(|p| p.into_inner());
+                                if !cancel_abr.is_cancelled()
+                                    && orchestrator.session_has_topology(session_id, cur_gen)
+                                {
+                                    let infos = descriptors_to_display_infos(&descriptors);
+                                    if pending.reset_injector_topology {
+                                        guard.reset_display_topology(infos);
+                                    } else {
+                                        guard.update_displays(infos);
+                                    }
+                                    applied_injector = true;
+                                }
+                            }
+                            if applied_injector
+                                && !cancel_abr.is_cancelled()
+                                && orchestrator.session_has_topology(session_id, cur_gen)
+                            {
                                 sync_state.mark_injector_synced(cur_gen);
                             }
                         }
-                        if !cancel_abr.is_cancelled() && orchestrator.session_has_topology(session_id, cur_gen) && webrtc_slot
-                            .send_control_prefer_p2p(
-                                &peer_abr,
-                                &ControlMessage::DisplayTopology(descriptors),
-                            )
-                            .await
-                            .is_ok()
+                        if !cancel_abr.is_cancelled()
+                            && orchestrator.session_has_topology(session_id, cur_gen)
+                            && webrtc_slot
+                                .send_control_prefer_p2p(
+                                    &peer_abr,
+                                    &ControlMessage::DisplayTopology(descriptors),
+                                )
+                                .await
+                                .is_ok()
                         {
                             sync_state.mark_delivered(cur_gen);
                         }
