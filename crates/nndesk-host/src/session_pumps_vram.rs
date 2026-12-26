@@ -5,23 +5,25 @@
 #[cfg(target_os = "macos")]
 use std::sync::Arc;
 
-#[cfg(windows)]
-use nndesk_application::AppError;
-use nndesk_application::ports::media::{EncoderConfig, H264ProfileHint};
+#[cfg(any(windows, target_os = "macos"))]
+use nndesk_application::{
+    AppError,
+    ports::media::{EncoderConfig, H264ProfileHint},
+};
+#[cfg(any(windows, target_os = "macos"))]
 use nndesk_domain::VideoCodecKind;
 #[cfg(any(windows, target_os = "macos"))]
-use nndesk_media::EffectiveVideoFormat;
-#[cfg(any(windows, target_os = "macos"))]
-use nndesk_media::HostMediaRunner;
-use nndesk_media::{FrameBufferPool, HostMediaConfig};
+use nndesk_media::{EffectiveVideoFormat, FrameBufferPool, HostMediaConfig, HostMediaRunner};
 #[cfg(any(windows, target_os = "macos"))]
 use tracing::info;
 #[cfg(windows)]
 use tracing::warn;
 
+#[cfg(any(windows, target_os = "macos"))]
 use super::StartedHostMedia;
 
 /// 预构造的平台显存零拷贝候选编码器，用于在暂停旧采集租约之前完成编码器初始化验证。
+#[cfg(any(windows, target_os = "macos"))]
 pub(super) enum PreparedZeroCopyEncoder {
     #[cfg(windows)]
     NativeNvenc(Box<nndesk_media::NvencNativeEncoder>),
@@ -45,6 +47,8 @@ fn hardware_effective_format(
 }
 
 /// Stage 1：预构造当前平台零拷贝硬件编码器，失败时返回 `None` 供上层回退标准编码工厂（期间不接触 DXGI 采集租约）。
+/// 仅在实现零拷贝管线的 Windows/macOS 编译；其他平台由上层直接走标准编码路径，避免跨平台死代码与 lint 抑制。
+#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn prepare_zero_copy_host_encoder(
     prefer_vram: bool,
     prefer_hw: bool,
@@ -98,12 +102,8 @@ pub(super) fn prepare_zero_copy_host_encoder(
         })
     }
 
-    #[cfg(not(target_os = "macos"))]
-    {
-        #[cfg(not(windows))]
-        let _ = (codec, enc_cfg, h264_hint);
-        None
-    }
+    #[cfg(windows)]
+    None
 }
 
 /// Stage 3 启动结果：区分成功启动、确定性 DXGI 不支持（允许在非强制硬编准入下回退标准路径）与硬错误。
@@ -114,15 +114,17 @@ pub(super) enum ZeroCopySpawnOutcome {
     Failed(AppError),
 }
 
-// Linux 无零拷贝实现，变体仅在调用方 match 分支中被引用而不会构造。
-#[cfg(not(windows))]
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+/// Stage 3 启动结果（macOS）：无 DXGI 输出复制路径，仅区分成功启动与硬错误。
+/// 按平台互斥定义枚举，避免无零拷贝平台保留不可构造变体及 lint 抑制。
+#[cfg(target_os = "macos")]
 pub(super) enum ZeroCopySpawnOutcome {
     Started(StartedHostMedia),
-    Failed(nndesk_application::AppError),
+    Failed(AppError),
 }
 
 /// Stage 3：消费 Stage 1 预构造的零拷贝候选编码器，打开采集句柄并返回实际 `negotiated_config()` 推导的生效格式。
+/// 仅在 Windows/macOS 编译，与 `PreparedZeroCopyEncoder` 及 `ZeroCopySpawnOutcome` 保持同一平台边界。
+#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn spawn_prepared_zero_copy_host_runner(
     prepared: PreparedZeroCopyEncoder,
     codec: VideoCodecKind,
@@ -131,18 +133,6 @@ pub(super) fn spawn_prepared_zero_copy_host_runner(
     media_config: &HostMediaConfig,
     pool: &FrameBufferPool,
 ) -> ZeroCopySpawnOutcome {
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = (
-            codec,
-            requested_cfg,
-            effective_hw_allowed,
-            media_config,
-            pool,
-        );
-        match prepared {}
-    }
-
     #[cfg(windows)]
     match prepared {
         PreparedZeroCopyEncoder::NativeNvenc(native_encoder) => {

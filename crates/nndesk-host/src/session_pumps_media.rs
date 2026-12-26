@@ -102,7 +102,9 @@ pub(crate) struct StartedHostMedia {
 /// Stage 1 预构造的无头被控端候选编码器：确保在暂停旧采集租约或打开 DXGI 输出复制前完成初始化。
 pub(crate) struct PreparedHostEncoder {
     kind: PreparedHostEncoderKind,
+    #[cfg(any(windows, target_os = "macos"))]
     codec: VideoCodecKind,
+    #[cfg(any(windows, target_os = "macos"))]
     requested_cfg: EncoderConfig,
     effective_hw_allowed: bool,
     #[cfg(windows)]
@@ -114,6 +116,7 @@ pub(crate) struct PreparedHostEncoder {
 }
 
 enum PreparedHostEncoderKind {
+    #[cfg(any(windows, target_os = "macos"))]
     ZeroCopy(vram::PreparedZeroCopyEncoder),
     Standard(Box<nndesk_media::SelectedEncoder>),
 }
@@ -169,24 +172,30 @@ fn spawn_standard_runner(
 }
 
 /// Stage 1：在阻塞线程内预构造无头被控端候选编码器，绝不接触旧运行器或打开 DXGI 输出复制。
+/// 零拷贝候选仅在 Windows/macOS 参与预构造，其余平台直接进入标准编码选择以避免无用分支与死字段。
 pub(crate) async fn prepare_host_media_encoder(
     deps: &SessionPumpDeps,
     request: nndesk_media::EncoderSelectionRequest,
     require_hardware_admission: bool,
 ) -> Result<PreparedHostEncoder, AppError> {
     let prefer_hw = request.prefer_hardware && nndesk_media::is_hardware_codec_allowed();
+    #[cfg(any(windows, target_os = "macos"))]
     let prefer_vram = deps.prefer_vram_zero_copy
         && prefer_hw
         && deps.encoder_override.is_none()
         && request.resume_after.is_none();
     let encoder_override = deps.encoder_override.clone();
+    #[cfg(any(windows, target_os = "macos"))]
     let h264_hint = request.h264_profile_hint;
     #[cfg(not(windows))]
     let _ = require_hardware_admission;
 
     tokio::task::spawn_blocking(move || -> Result<PreparedHostEncoder, AppError> {
+        #[cfg(any(windows, target_os = "macos"))]
         let codec = request.codec;
+        #[cfg(any(windows, target_os = "macos"))]
         let requested_cfg = request.config.clone();
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(zero_copy) = vram::prepare_zero_copy_host_encoder(
             prefer_vram,
             prefer_hw,
@@ -211,7 +220,9 @@ pub(crate) async fn prepare_host_media_encoder(
         let selected = nndesk_media::select_encoder(&request, encoder_override.as_ref(), None)?;
         Ok(PreparedHostEncoder {
             kind: PreparedHostEncoderKind::Standard(Box::new(selected)),
+            #[cfg(any(windows, target_os = "macos"))]
             codec,
+            #[cfg(any(windows, target_os = "macos"))]
             requested_cfg,
             effective_hw_allowed: prefer_hw,
             #[cfg(windows)]
@@ -239,7 +250,9 @@ pub(crate) async fn spawn_prepared_host_media_runner(
     let mut started = tokio::task::spawn_blocking(move || -> Result<StartedHostMedia, AppError> {
         let PreparedHostEncoder {
             kind,
+            #[cfg(any(windows, target_os = "macos"))]
             codec,
+            #[cfg(any(windows, target_os = "macos"))]
             requested_cfg,
             effective_hw_allowed,
             #[cfg(windows)]
@@ -250,6 +263,7 @@ pub(crate) async fn spawn_prepared_host_media_runner(
             require_hardware_admission,
         } = prepared;
         match kind {
+            #[cfg(any(windows, target_os = "macos"))]
             PreparedHostEncoderKind::ZeroCopy(zero_copy) => {
                 match vram::spawn_prepared_zero_copy_host_runner(
                     zero_copy,
