@@ -93,9 +93,9 @@ pub(super) fn prepare_zero_copy_host_encoder(
     #[cfg(target_os = "macos")]
     {
         let _ = (codec, enc_cfg);
-        return Some(PreparedZeroCopyEncoder::MacZeroCopy {
+        Some(PreparedZeroCopyEncoder::MacZeroCopy {
             h264_profile_hint: h264_hint,
-        });
+        })
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -114,7 +114,9 @@ pub(super) enum ZeroCopySpawnOutcome {
     Failed(AppError),
 }
 
+// Linux 无零拷贝实现，变体仅在调用方 match 分支中被引用而不会构造。
 #[cfg(not(windows))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(super) enum ZeroCopySpawnOutcome {
     Started(StartedHostMedia),
     Failed(nndesk_application::AppError),
@@ -132,7 +134,6 @@ pub(super) fn spawn_prepared_zero_copy_host_runner(
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (
-            prepared,
             codec,
             requested_cfg,
             effective_hw_allowed,

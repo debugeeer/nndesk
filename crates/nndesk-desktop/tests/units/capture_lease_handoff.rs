@@ -868,6 +868,17 @@ async fn same_codec_chroma_change_rebuilds_and_publishes_negotiated_downgrade() 
         .orchestrator
         .handle_profile_update_control(harness.ctx.session_id, &profile)
         .expect("begin profile tx");
+    // 必须先记录旧 runner_id 与候选 revision：初始 cfg_for_ctrl.chroma 本身就是 Yuv420，
+    // 仅等待 open_calls >= 2 && chroma == Yuv420 会在 commit_profile_negotiation 与替换 runner 前提前退出。
+    let old_runner_id = harness
+        .ctx
+        .runner_for_ctrl
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .runner_id();
+    let expected_revision = tx.candidate_revision;
     spawn_hot_profile_update_op(Arc::clone(&harness.ctx), tx);
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -878,6 +889,18 @@ async fn same_codec_chroma_change_rebuilds_and_publishes_negotiated_downgrade() 
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let committed_chroma = loop {
+        let runner_replaced = harness
+            .ctx
+            .runner_for_ctrl
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|runner| runner.runner_id() != old_runner_id);
+        let profile_committed = harness
+            .ctx
+            .orchestrator
+            .committed_host_media_profile(harness.ctx.session_id)
+            .is_some_and(|snapshot| snapshot.revision == expected_revision);
         let neg = harness
             .ctx
             .orchestrator
@@ -885,9 +908,9 @@ async fn same_codec_chroma_change_rebuilds_and_publishes_negotiated_downgrade() 
             .into_iter()
             .find(|r| r.session_id == harness.ctx.session_id)
             .map(|r| r.negotiated);
-        if let Some(neg) = neg
-            && harness.lease_state.lock().unwrap().open_calls >= 2
-            && harness.ctx.cfg_for_ctrl.lock().unwrap().chroma == ChromaSubsampling::Yuv420
+        if runner_replaced
+            && profile_committed
+            && let Some(neg) = neg
         {
             break neg.chroma;
         }
@@ -895,6 +918,10 @@ async fn same_codec_chroma_change_rebuilds_and_publishes_negotiated_downgrade() 
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
     assert_eq!(committed_chroma, ChromaSubsampling::Yuv420);
+    assert_eq!(
+        harness.ctx.cfg_for_ctrl.lock().unwrap().chroma,
+        ChromaSubsampling::Yuv420
+    );
     assert!(
         !harness
             .lease_state
