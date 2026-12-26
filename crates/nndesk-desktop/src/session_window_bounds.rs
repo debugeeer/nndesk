@@ -162,7 +162,10 @@ impl SessionWindowBoundsStore {
             return false;
         }
         let Some(did) = device_id else {
-            if self.last_window_size.is_some_and(|prev| prev.approx_eq(size)) {
+            if self
+                .last_window_size
+                .is_some_and(|prev| prev.approx_eq(size))
+            {
                 return false;
             }
             self.last_window_size = Some(size);
@@ -314,7 +317,9 @@ fn sanitize_keyed_entries<T>(
         let entry_ts = updated_at_of(&entry);
         let should_replace = match dedup.get(&key) {
             None => true,
-            Some((prev_idx, prev_entry)) => (entry_ts, idx) >= (updated_at_of(prev_entry), *prev_idx),
+            Some((prev_idx, prev_entry)) => {
+                (entry_ts, idx) >= (updated_at_of(prev_entry), *prev_idx)
+            }
         };
         if should_replace {
             dedup.insert(key, (idx, entry));

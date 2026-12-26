@@ -327,9 +327,10 @@ impl Render for RemoteSessionView {
                         && !event.is_held
                         && let Some(action) = InputBridge::match_local_shortcut(&event.keystroke)
                     {
-                        let pre = view
-                            .input_bridge
-                            .release_for_local_shortcut(view.snapshot.access_mode, view.is_streaming());
+                        let pre = view.input_bridge.release_for_local_shortcut(
+                            view.snapshot.access_mode,
+                            view.is_streaming(),
+                        );
                         for ev in pre {
                             let _ = view.bridge.send_reliable_input(ev);
                         }

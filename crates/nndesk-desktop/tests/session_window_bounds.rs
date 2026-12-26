@@ -718,8 +718,11 @@ fn remove_device_clears_scale_entries_and_legacy_json_defaults_safely() {
     );
     std::fs::write(dir.path().join("session_window_bounds.json"), legacy_bounds)
         .expect("write legacy bounds");
-    std::fs::write(dir.path().join("ui_preferences.json"), r#"{ "prevent_sleep": true }"#)
-        .expect("write legacy ui prefs");
+    std::fs::write(
+        dir.path().join("ui_preferences.json"),
+        r#"{ "prevent_sleep": true }"#,
+    )
+    .expect("write legacy ui prefs");
 
     let mgr = DesktopPrefsManager::load_with_isolation(dir.path(), true);
     assert_eq!(

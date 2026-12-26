@@ -558,9 +558,8 @@ impl RemoteSessionView {
             LocalShortcutAction::OpenRemoteTerminal => {
                 self.open_remote_terminal_window(Some(window), cx)
             }
-            LocalShortcutAction::DisconnectSession => {
-                self.disconnect_session(crate::i18n::t("session.actions.disconnect_by_shortcut"), cx)
-            }
+            LocalShortcutAction::DisconnectSession => self
+                .disconnect_session(crate::i18n::t("session.actions.disconnect_by_shortcut"), cx),
             LocalShortcutAction::ToggleViewOnly => self.toggle_view_only_mode(Some(window), cx),
         }
     }

@@ -1328,8 +1328,18 @@ fn issue62_hook_reserves_ctrl_alt_k_and_q_and_releases_held_remote_keys() {
 
     let target = desktop_target();
     for (vk, scan, hid_usage, expected) in [
-        (0x4Bu32, 0x25u32, 0x0Eu16, LocalShortcutAction::ToggleWindowInputLock),
-        (0x51u32, 0x10u32, 0x14u16, LocalShortcutAction::DisconnectSession),
+        (
+            0x4Bu32,
+            0x25u32,
+            0x0Eu16,
+            LocalShortcutAction::ToggleWindowInputLock,
+        ),
+        (
+            0x51u32,
+            0x10u32,
+            0x14u16,
+            LocalShortcutAction::DisconnectSession,
+        ),
     ] {
         let mut state = HookCaptureState::default();
         let phys = phys_ctrl_alt();

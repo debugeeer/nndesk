@@ -35,9 +35,9 @@ pub use bridge::{
     MacKeyMapping, MacModifierTarget, OfferedRemoteFilesSummary, PeripheralDriverSnapshot,
     PortForwardRuleView, RegistrationError, RegistrationErrorKind, RegistrationMode, RemoteFsEntry,
     RemoteFsEntryKind, ServerProbeResult, SessionCommandBridge, SessionLaunchRequest,
-    SessionPointerLockMode, SystemControlAck, SystemControlKind, TransferProgressItem,
-    UiAppBridge, UiExtraPreferences, UpdatePhase, UpdateStatusSnapshot,
-    VirtualAudioDriverSummary, VirtualDisplayDriverSummary,
+    SessionPointerLockMode, SystemControlAck, SystemControlKind, TransferProgressItem, UiAppBridge,
+    UiExtraPreferences, UpdatePhase, UpdateStatusSnapshot, VirtualAudioDriverSummary,
+    VirtualDisplayDriverSummary,
 };
 pub use console::controlled_view::format_duration_hms;
 pub use console::{
