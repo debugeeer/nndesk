@@ -17,7 +17,7 @@ use nndesk_application::{
 use nndesk_domain::{AccessMode, SessionPhase};
 
 pub(crate) use snapshot_eq::resolve_window_local_display_spec;
-use snapshot_eq::viewer_snapshot_visibly_equal;
+pub use snapshot_eq::viewer_snapshot_visibly_equal;
 
 use crate::{
     bridge::SystemControlAck,
@@ -522,9 +522,63 @@ impl RemoteSessionView {
         if self.sync_waiting_first_frame_timer(cx) {
             ui_changed = true;
         }
+        let codec_toast = if gen_changed || next_phase.is_terminal() {
+            if self.pending_quality_codec_change.take().is_some() {
+                ui_changed = true;
+            }
+            None
+        } else if let Some(pending) = &self.pending_quality_codec_change {
+            use crate::session::control_center_quality::{
+                QualityCodecSettlement, settle_pending_quality_codec_change,
+            };
+            let settlement = settle_pending_quality_codec_change(
+                pending,
+                self.snapshot.negotiation_revision,
+                self.snapshot.negotiated.as_ref(),
+                adjustment_toast.is_some(),
+            );
+            match settlement {
+                QualityCodecSettlement::StillPending => None,
+                QualityCodecSettlement::Applied { h264_downgraded } => {
+                    self.pending_quality_codec_change = None;
+                    ui_changed = true;
+                    let msg = if h264_downgraded {
+                        crate::i18n::t("session.control_center.quality_codec_h264_downgraded")
+                    } else {
+                        crate::i18n::t("session.control_center.quality_codec_applied")
+                    };
+                    Some((BannerTone::Success, msg))
+                }
+                QualityCodecSettlement::AdjustedByHostReason => {
+                    self.pending_quality_codec_change = None;
+                    ui_changed = true;
+                    None
+                }
+                QualityCodecSettlement::Failed => {
+                    self.pending_quality_codec_change = None;
+                    ui_changed = true;
+                    Some((
+                        BannerTone::Error,
+                        crate::i18n::t("session.control_center.quality_codec_failed"),
+                    ))
+                }
+                QualityCodecSettlement::Clamped => {
+                    self.pending_quality_codec_change = None;
+                    ui_changed = true;
+                    Some((
+                        BannerTone::Info,
+                        crate::i18n::t("session.control_center.quality_codec_clamped"),
+                    ))
+                }
+            }
+        } else {
+            None
+        };
         if let Some((all_reasons, reasons)) = adjustment_toast {
             self.last_negotiation_reasons = all_reasons;
             self.show_banner_with_tone(BannerTone::Info, reasons.join("；"), cx);
+        } else if let Some((tone, msg)) = codec_toast {
+            self.show_banner_with_tone(tone, msg, cx);
         } else if ui_changed {
             cx.notify();
         }

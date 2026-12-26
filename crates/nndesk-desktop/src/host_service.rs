@@ -12,7 +12,8 @@ pub mod headless_display;
 mod media_bootstrap;
 
 pub(crate) use media_bootstrap::{
-    start_host_media_runner_with_meta, start_host_media_runner_with_request,
+    StartedHostMedia, prepare_host_media_encoder, spawn_prepared_host_media_runner,
+    start_host_media_runner_with_meta,
 };
 
 use std::{
