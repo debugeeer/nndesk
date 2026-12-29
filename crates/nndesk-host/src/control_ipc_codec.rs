@@ -155,6 +155,32 @@ fn host_hardware_codec_dto_for_platform(
     }
 }
 
+/// 统一裁决发布到运行期 `prefer_hardware_encoder` 的有效硬件编码器偏好。
+///
+/// 设计原因与约束：
+/// - 必须与桌面端 `resolve_effective_hardware_encoder_preference` 保持同一语义优先级：先由
+///   `configured_prefer_hw && user_enabled` 统一门控，杜绝策略或用户关闭时被测试注入旁路；
+/// - 将 `has_encoder_override` 置于与 `(platform_supported && 非 PlatformUnsupported && 真实硬编能力)`
+///   同级，使 Linux 等不支持真实硬件探测的平台在跨平台合成注入测试中仍可验证降级与会话上限回退；
+///   生产环境 `has_encoder_override` 恒为 `false`，因此 Linux 生产行为依然无条件为 `false`。
+fn resolve_published_hardware_encoder_preference(
+    configured_prefer_hw: bool,
+    user_enabled: bool,
+    platform_supported: bool,
+    outcome: &IsolatedCodecProbeOutcome,
+    has_encoder_override: bool,
+) -> bool {
+    configured_prefer_hw
+        && user_enabled
+        && (has_encoder_override
+            || (platform_supported
+                && !matches!(
+                    outcome.guard_state,
+                    HardwareCodecGuardState::PlatformUnsupported
+                )
+                && outcome.report.has_hardware_encoder()))
+}
+
 /// 在调用方持有 `runtime_prefs` 锁时发布，偏好、代次、能力矩阵、NVENC 与 DTO 保持同一时序。
 fn publish_hardware_codec_outcome_locked(
     host: &HeadlessHostRuntime,
@@ -162,14 +188,13 @@ fn publish_hardware_codec_outcome_locked(
     outcome: IsolatedCodecProbeOutcome,
     platform_supported: bool,
 ) {
-    let allow_hardware_encoder = host.configured_prefer_hardware_encoder
-        && user_enabled
-        && platform_supported
-        && !matches!(
-            outcome.guard_state,
-            HardwareCodecGuardState::PlatformUnsupported
-        )
-        && (outcome.report.has_hardware_encoder() || host.has_encoder_override());
+    let allow_hardware_encoder = resolve_published_hardware_encoder_preference(
+        host.configured_prefer_hardware_encoder,
+        user_enabled,
+        platform_supported,
+        &outcome,
+        host.has_encoder_override(),
+    );
     host.prefer_hardware_encoder
         .store(allow_hardware_encoder, Ordering::Relaxed);
     host.orchestrator.update_host_capabilities(
@@ -483,3 +508,7 @@ pub fn apply_hardware_codec_reprobe_report_for_platform(
     drop(prefs);
     host.broadcast_peer_capabilities_ext();
 }
+
+#[cfg(test)]
+#[path = "../tests/units/control_ipc_codec.rs"]
+mod tests;
