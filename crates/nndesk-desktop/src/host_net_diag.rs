@@ -75,6 +75,16 @@ struct CachedEnvSlot {
 static LOCAL_NET_ENV_CACHE: OnceLock<RwLock<CachedEnvSlot>> = OnceLock::new();
 static LOCAL_NET_ENV_REFRESHING: AtomicBool = AtomicBool::new(false);
 
+/// 后台网络环境单飞标记 RAII 守卫：在任务完成、取消、panic 或运行时析构时自动复位，
+/// 防止 `LOCAL_NET_ENV_REFRESHING` 永久卡死在 `true`。
+struct RefreshFlagGuard(&'static AtomicBool);
+
+impl Drop for RefreshFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// 初始化使用与刷新相同的零发包采样，确保首次展示也包含内核路由信息。
 fn env_cache() -> &'static RwLock<CachedEnvSlot> {
     LOCAL_NET_ENV_CACHE.get_or_init(|| {
@@ -198,9 +208,10 @@ pub fn warm_local_net_env_async(runtime: &tokio::runtime::Handle) {
     if !stale || LOCAL_NET_ENV_REFRESHING.swap(true, Ordering::AcqRel) {
         return;
     }
+    let flag_guard = RefreshFlagGuard(&LOCAL_NET_ENV_REFRESHING);
     runtime.spawn(async move {
+        let _flag_guard = flag_guard;
         let _ = refresh_local_net_probe_full().await;
-        LOCAL_NET_ENV_REFRESHING.store(false, Ordering::Release);
     });
 }
 

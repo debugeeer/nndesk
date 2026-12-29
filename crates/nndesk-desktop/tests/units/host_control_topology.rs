@@ -147,7 +147,11 @@ impl ScreenCapturer for OrderTrackingCapturer {
                 "simulated switch fail #{display_id}"
             )));
         }
-        self.display_id = display_id;
+        self.display_id = self
+            .reported_display_id
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or(display_id);
         Ok(())
     }
 
@@ -156,11 +160,7 @@ impl ScreenCapturer for OrderTrackingCapturer {
         let height = 90u32;
         let stride = width * 4;
         Ok(CaptureOutcome::Frame(CapturedFrame {
-            display_id: self
-                .reported_display_id
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .unwrap_or(self.display_id),
+            display_id: self.display_id,
             width,
             height,
             stride,

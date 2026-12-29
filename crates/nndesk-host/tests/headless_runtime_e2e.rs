@@ -40,7 +40,9 @@ use nndesk_infrastructure::{
     ClipboardBackend, DataDirLayout, InfraError, MemoryClipboardBackend, MemoryMasterKeyProvider,
     SystemClipboardPort, SystemControlAdapter, SystemControlBackend,
 };
-use nndesk_protocol::{CodecCapabilities, ControlMessage, ReliableInputEvent};
+use nndesk_protocol::{
+    CodecCapabilities, ControlMessage, HostPlatformCapabilities, ReliableInputEvent,
+};
 use nndesk_transport::{EndpointConfig, IrohTransportEndpoint};
 use uuid::Uuid;
 
@@ -258,6 +260,23 @@ fn isolated_host_config_with_clipboard_and_injector(
         prefer_vram_zero_copy: false,
         enable_audio_capture: false,
         allow_file_transfer: true,
+        // 显式注入确定性平台能力，避免环回 E2E 在单线程 Tokio 运行时上同步触发真实 cpal 音频与权限探测。
+        platform_capabilities_override: Some(HostPlatformCapabilities {
+            supports_privacy_screen: true,
+            supports_lock_input: true,
+            supports_host_mute: true,
+            supports_virtual_display: true,
+            supports_ctrl_alt_del: true,
+            supports_system_audio: false,
+            supports_clipboard: true,
+            supports_mic_passthrough: false,
+            supports_voice_intercom: false,
+            supports_display_mode_switch: true,
+            supports_display_scale_switch: true,
+            supports_quick_launch: false,
+            supports_remote_terminal: false,
+            missing_permissions: Vec::new(),
+        }),
         displays_override: Some(vec![DisplayInfo {
             id: 0,
             name: "Synthetic-Display".to_owned(),

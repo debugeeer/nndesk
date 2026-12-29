@@ -23,7 +23,7 @@ use tracing::{debug, warn};
 
 use super::{HeadlessHostRuntime, SESSION_RECLAIM_TIMEOUT};
 use crate::{
-    session_pumps::{RunningHostSession, spawn_session_pumps},
+    session_pumps::{RunningHostSession, spawn_session_pumps_with_loopback},
     shared_peer::{SharedPeerTransport, display_infos_to_descriptors, format_media_start_failure},
 };
 
@@ -193,18 +193,19 @@ impl HeadlessHostRuntime {
             }
         }
 
-        match spawn_session_pumps(
+        match spawn_session_pumps_with_loopback(
             &effective_deps,
             &self.cancel,
             record.clone(),
             Arc::clone(&peer),
+            self.loopback_only,
         )
         .await
         {
             Ok(running) => {
                 let sid = running.session_id();
                 let reclaim_notify = running.reclaim_token();
-                // 闭合 `spawn_session_pumps` 首次发包与插入活跃表之间的能力更新窗口，仍由同一串行发布任务发送。
+                // 闭合 `spawn_session_pumps_with_loopback` 首次发包与插入活跃表之间的能力更新窗口，仍由同一串行发布任务发送。
                 let (previous, catchup_notify) = {
                     let mut guard = self.active_sessions.lock().await;
                     let current_bits = nndesk_protocol::encode_host_video_capability_bits(
@@ -221,10 +222,14 @@ impl HeadlessHostRuntime {
                         .await;
                 }
                 let host_reap = Arc::clone(&self);
-                tokio::spawn(async move {
+                let reclaim_task = tokio::spawn(async move {
                     reclaim_notify.cancelled().await;
                     host_reap.reclaim_session(sid).await;
                 });
+                let mut reclaim_tasks =
+                    self.reclaim_tasks.lock().unwrap_or_else(|p| p.into_inner());
+                reclaim_tasks.retain(|handle| !handle.is_finished());
+                reclaim_tasks.push(reclaim_task);
             }
             Err(err) => {
                 if is_desktop_video_session {
@@ -458,18 +463,7 @@ impl HeadlessHostRuntime {
             .unwrap_or_else(|p| p.into_inner())
             .drain(..)
             .collect();
-        for mut task in accepted_tasks {
-            let remaining = deadline.remaining();
-            if remaining.is_zero() {
-                task.abort();
-                let _ = task.await;
-                continue;
-            }
-            if tokio::time::timeout(remaining, &mut task).await.is_err() {
-                task.abort();
-                let _ = task.await;
-            }
-        }
+        drain_and_join_tasks(accepted_tasks, deadline).await;
 
         let sessions: Vec<RunningHostSession> = {
             let mut guard = self.active_sessions.lock().await;
@@ -480,6 +474,15 @@ impl HeadlessHostRuntime {
         for session in sessions {
             session.shutdown(deadline).await;
         }
+
+        // 在 orchestrator.shutdown_all 与 endpoint.shutdown 前有界收束异步回收任务，消除停机期并发析构竞态。
+        let reclaim_tasks: Vec<tokio::task::JoinHandle<()>> = self
+            .reclaim_tasks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain(..)
+            .collect();
+        drain_and_join_tasks(reclaim_tasks, deadline).await;
 
         let orch_res = self.orchestrator.shutdown_all(deadline).await;
         if let Some(ref mgr) = self.cloud_sync {
@@ -517,6 +520,26 @@ impl Drop for HeadlessHostRuntime {
                 tracing::warn!("无头宿主退出兜底恢复安全资源失败，保留恢复责任：{err}");
             }
             let _ = self.system_control.restore_display_settings();
+        }
+    }
+}
+
+/// 在 `deadline` 内有界等待任务队列收束；超时或已到期后调用 `abort()`，
+/// 并以 `deadline.remaining().min(250ms)` 封顶后续等待，避免不可让步的析构阻塞停机。
+async fn drain_and_join_tasks(tasks: Vec<tokio::task::JoinHandle<()>>, deadline: ShutdownDeadline) {
+    const POST_ABORT_AWAIT_CAP: Duration = Duration::from_millis(250);
+    for mut task in tasks {
+        let remaining = deadline.remaining();
+        if remaining.is_zero() {
+            task.abort();
+            continue;
+        }
+        if tokio::time::timeout(remaining, &mut task).await.is_err() {
+            task.abort();
+            let abort_wait = deadline.remaining().min(POST_ABORT_AWAIT_CAP);
+            if !abort_wait.is_zero() {
+                let _ = tokio::time::timeout(abort_wait, &mut task).await;
+            }
         }
     }
 }

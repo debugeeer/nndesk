@@ -114,6 +114,22 @@ pub struct SessionPumpHooks {
     pub service_adopt_patch_builder: Option<crate::host_service::ServiceAdoptPatchBuilder>,
 }
 
+/// 判定端点是否处于禁用中继且仅绑定本机环回地址的隔离模式，
+/// 避免环回测试会话在后台拉起公网 DNS 与 STUN 探测；生产局域网或中继模式保持原有预热行为。
+fn is_loopback_endpoint(endpoint: &nndesk_transport::IrohTransportEndpoint) -> bool {
+    matches!(
+        endpoint.relay_policy(),
+        nndesk_application::ports::transport::RelayPolicy::Disabled
+    ) && endpoint.local_peer_address().is_ok_and(|addr| {
+        addr.relay_url.is_none()
+            && !addr.direct_addrs.is_empty()
+            && addr.direct_addrs.iter().all(|raw| {
+                raw.parse::<std::net::SocketAddr>()
+                    .is_ok_and(|sock| sock.ip().is_loopback())
+            })
+    })
+}
+
 /// 为通过鉴权的单个入站会话拉起受管任务（自动识别免视频流轻量 Plane 0+3 会话与全量多屏桌面会话）。
 /// 主副屏共用连接配置并由共享预算分配器驱动；应用连接仅挂控制与剪贴板，不启用桌面编码、全局输入或通用批量通道。
 pub async fn spawn_session_pumps(
@@ -170,7 +186,9 @@ pub async fn spawn_session_pumps(
     let (effective_deps, _) =
         apply_effective_hardware_encoder_deps(raw_deps, raw_deps.prefer_hardware_encoder);
     let deps = &effective_deps;
-    warm_local_net_env_async(&tokio::runtime::Handle::current());
+    if !is_loopback_endpoint(&deps.endpoint) {
+        warm_local_net_env_async(&tokio::runtime::Handle::current());
+    }
     let standalone = record.connection_purpose
         == nndesk_application::ports::transport::ConnectionPurpose::StandaloneApp;
     let interactive = record.owns_interactive_slot();

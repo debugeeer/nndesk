@@ -303,14 +303,36 @@ fn is_keyboard_injection_message(msg: &ControlMessage) -> bool {
     )
 }
 
+/// 后台子任务 RAII 守卫：外层控制任务正常退出或被 `abort()` 时均确定性中止子任务，避免孤儿任务泄漏。
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// 剪贴板异步写盘任务 RAII 守卫：退出、替换写手或外层任务被 `abort()` 时同步取消令牌并中止工作任务。
+struct ClipWriterTaskGuard {
+    handle: JoinHandle<()>,
+    token: CancellationToken,
+}
+
+impl Drop for ClipWriterTaskGuard {
+    fn drop(&mut self) {
+        self.token.cancel();
+        self.handle.abort();
+    }
+}
+
 /// 生成单会话 Plane 0 非阻塞可靠控制消息接收任务。
 /// 在显示操作快速路径前按握手用途过滤，避免绕过应用层权限。
 pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
     let mut webrtc_ctrl_rx = std::mem::replace(&mut args.webrtc_ctrl_rx, mpsc::channel(1).1);
     let primary_recovery_rx = args.primary_recovery_rx.take();
     let ctx = Arc::new(ControlContext::from(args));
-    let cursor_privacy_task =
-        (!ctx.video_free).then(|| spawn_cursor_privacy_watch(Arc::clone(&ctx)));
+    let cursor_privacy_guard =
+        (!ctx.video_free).then(|| AbortOnDrop(spawn_cursor_privacy_watch(Arc::clone(&ctx))));
     let push_mailbox = ctx.proactive_push_mailbox.clone();
     let push_worker = proactive_push::spawn_proactive_security_push_worker(
         Arc::clone(&ctx),
@@ -321,23 +343,25 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
         nndesk_infrastructure::platform::PrivacyStatePushRegistration::new(Arc::new(move || {
             push_mailbox_cb.request_sample()
         }));
-    let recovery_task = primary_recovery_rx.map(|rx| {
-        spawn_primary_encoder_recovery_watcher(
+    let recovery_guard = primary_recovery_rx.map(|rx| {
+        AbortOnDrop(spawn_primary_encoder_recovery_watcher(
             Arc::clone(&ctx),
             rx,
             ctx.primary_runner_generation
                 .load(std::sync::atomic::Ordering::Acquire),
-        )
+        ))
     });
     tokio::spawn(async move {
         let _push_guard = push_guard;
         let _push_worker = push_worker;
+        let cursor_privacy_guard = cursor_privacy_guard;
+        let recovery_guard = recovery_guard;
         let mut clip_writer = if ctx.app.is_none() {
             ctx.clipboard.clone().map(|clip| {
                 let token = ctx.cancel.child_token();
                 let writer = HostLatestClipboardWriter::default();
                 let handle = writer.spawn_worker(clip, token.clone());
-                (writer, handle, token)
+                (writer, ClipWriterTaskGuard { handle, token })
             })
         } else {
             None
@@ -345,13 +369,13 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
         // 独立单所有权 QUIC Plane 0 读取任务：避免非取消安全的 `recv_control()` 在 `select!` 中被 WebRTC 帧打断破坏帧边界。
         let (quic_ctrl_tx, mut quic_ctrl_rx) = mpsc::channel::<ControlMessage>(256);
         let peer_quic_reader = Arc::clone(&ctx.peer);
-        let quic_reader_task = tokio::spawn(async move {
+        let quic_reader_guard = AbortOnDrop(tokio::spawn(async move {
             while let Ok(Some(msg)) = peer_quic_reader.recv_control().await {
                 if quic_ctrl_tx.send(msg).await.is_err() {
                     break;
                 }
             }
-        });
+        }));
         let mut handled_closing = false;
         let mut webrtc_open = true;
         loop {
@@ -416,7 +440,7 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
             // 剪贴板写入落盘即可以严格先后次序注入粘贴，而同流其他消息（Ping/SessionClosing）仍保持非阻塞。
             if ctx.granted_mode == AccessMode::FullControl
                 && is_keyboard_injection_message(&msg)
-                && let Some((writer, _, _)) = clip_writer.as_ref()
+                && let Some((writer, _)) = clip_writer.as_ref()
                 && !barrier_host_clipboard_before_paste(
                     writer,
                     &ctx.cancel,
@@ -551,22 +575,21 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                 let epoch = ctx.clip_gate.token();
                 if clip_writer
                     .as_ref()
-                    .is_some_and(|(_, _, token)| token.is_cancelled())
-                    && let Some((_, handle, _)) = clip_writer.take()
+                    .is_some_and(|(_, guard)| guard.token.is_cancelled())
                 {
-                    handle.abort();
+                    let _ = clip_writer.take();
                 }
                 if clip_writer.is_none()
                     && let (Some(token), Some(clip)) = (epoch, ctx.clipboard.clone())
                 {
                     let writer = HostLatestClipboardWriter::default();
                     let handle = writer.spawn_worker(clip, token.clone());
-                    clip_writer = Some((writer, handle, token));
+                    clip_writer = Some((writer, ClipWriterTaskGuard { handle, token }));
                 }
             }
             dispatch_authorized_control_side_effects(
                 &ctx,
-                clip_writer.as_ref().map(|(w, _, _)| w),
+                clip_writer.as_ref().map(|(w, _)| w),
                 msg,
                 media_profile_transaction,
                 explicit_display_switch_revision,
@@ -577,14 +600,9 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                 break;
             }
         }
-        quic_reader_task.abort();
-        if let Some(task) = cursor_privacy_task {
-            task.abort();
-        }
-        if let Some((_, handle, token)) = clip_writer {
-            token.cancel();
-            handle.abort();
-        }
+        drop(quic_reader_guard);
+        drop(cursor_privacy_guard);
+        drop(clip_writer);
         if let Some(app) = &ctx.app {
             if tokio::time::timeout(std::time::Duration::from_secs(2), app.shutdown())
                 .await
@@ -604,9 +622,7 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                 tracing::warn!(%error,"关闭应用连接失败");
             }
             ctx.reclaim_notify.cancel();
-            if let Some(task) = recovery_task {
-                task.abort();
-            }
+            drop(recovery_guard);
             return;
         }
         ctx.vclip_mount.withdraw();
@@ -645,9 +661,7 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
         .await;
         // 严格在释放超级屏并按 `handled_closing` 恢复状态后再唤醒回收器，杜绝 `shutdown()` 抢跑破坏恢复时序与重连宽限期。
         ctx.reclaim_notify.cancel();
-        if let Some(task) = recovery_task {
-            task.abort();
-        }
+        drop(recovery_guard);
     })
 }
 

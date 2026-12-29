@@ -130,8 +130,20 @@ pub struct SessionPumpDeps {
 pub async fn spawn_session_pumps(
     deps: &SessionPumpDeps,
     parent_cancel: &CancellationToken,
+    record: HostSessionRecord,
+    peer: Arc<IrohPeerTransport>,
+) -> Result<RunningHostSession, AppError> {
+    spawn_session_pumps_with_loopback(deps, parent_cancel, record, peer, false).await
+}
+
+/// 携带环回隔离标记启动单会话四平面任务泵：
+/// `loopback_only == true` 时跳过后台 `warm_local_net_env_async`，防止环回测试拉起公网 DNS/STUN 探测。
+pub(crate) async fn spawn_session_pumps_with_loopback(
+    deps: &SessionPumpDeps,
+    parent_cancel: &CancellationToken,
     mut record: HostSessionRecord,
     peer: Arc<IrohPeerTransport>,
+    loopback_only: bool,
 ) -> Result<RunningHostSession, AppError> {
     // 以拓扑刷新后的权威记录启动；若目标编号或几何改变，先让对端更新协商再启动首帧。
     let previous_target = (
@@ -161,7 +173,9 @@ pub async fn spawn_session_pumps(
     }
     record = current_record;
     let session_cancel = parent_cancel.child_token();
-    warm_local_net_env_async(&tokio::runtime::Handle::current());
+    if !loopback_only {
+        warm_local_net_env_async(&tokio::runtime::Handle::current());
+    }
     let standalone = record.connection_purpose
         == nndesk_application::ports::transport::ConnectionPurpose::StandaloneApp;
     let interactive = record.owns_interactive_slot();
