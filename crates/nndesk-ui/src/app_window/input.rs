@@ -132,6 +132,8 @@ impl StandaloneAppWindowView {
                 }
             }
         } else if self.interaction.accepts_input() {
+            self.keyboard
+                .set_physical_key_hid(self.interaction.bridge.physical_key_hid());
             match self
                 .keyboard
                 .on_key_down_remote_app(stroke, AccessMode::FullControl, true, false)
@@ -149,6 +151,8 @@ impl StandaloneAppWindowView {
 
     ///只有账本中真实按下的键才产生抬键；Launching/首帧等待期间也必须完成配对释放。
     pub(super) fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.keyboard
+            .set_physical_key_hid(self.interaction.bridge.physical_key_hid());
         if let Some(event) = self
             .keyboard
             .on_key_up(&event.keystroke, AccessMode::FullControl)
