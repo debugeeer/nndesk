@@ -130,6 +130,7 @@ pub fn run_native_windows_with_mode(
     application.run(move |cx| {
         record_gui_thread();
         gpui_kit::init(cx);
+        crate::win_key_message::install_on_gui_thread();
         let os_locale = crate::runtime::detect_system_locale_tag();
         nndesk_ui::i18n::init_system_locale(os_locale.as_deref());
         nndesk_ui::i18n::apply_language_preference(desktop_runtime.cached_settings().language);
