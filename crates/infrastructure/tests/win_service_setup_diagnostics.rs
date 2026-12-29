@@ -4,12 +4,13 @@
 
 #![cfg(feature = "desktop")]
 
-use std::error::Error;
+use std::{error::Error, path::Path};
 
 use nndesk_infrastructure::{
-    ELEVATED_OP_DIAGNOSTIC_FILENAME, ElevatedOpDiagnostic, HOST_INSTALL_SERVICE_ARG,
-    ServiceStartPollOutcome, classify_service_start_poll, extract_matching_elevated_error,
-    format_elevated_setup_exit_error, format_service_win32_error,
+    ELEVATED_DIAG_DIR_SDDL, ELEVATED_OP_DIAGNOSTIC_FILENAME, ElevatedOpDiagnostic,
+    HOST_INSTALL_SERVICE_ARG, SERVICE_DATA_DIR_SDDL, ServiceStartPollOutcome,
+    classify_service_start_poll, extract_matching_elevated_error, format_elevated_setup_exit_error,
+    format_service_win32_error, should_harden_service_parent_dir,
     write_elevated_op_diagnostic_to_path,
 };
 
@@ -202,4 +203,46 @@ fn write_elevated_op_diagnostic_to_path_round_trips_in_temp_dir() -> TestResult 
         None
     );
     Ok(())
+}
+
+/// 校验服务目录与诊断目录 SDDL 常量均包含 `O:BAD:P` 所有者接管前缀，且父目录仅对 `BU` 使用 `OINP`。
+#[test]
+fn directory_sddl_constants_take_admin_ownership_and_isolate_subdirectories() {
+    assert!(SERVICE_DATA_DIR_SDDL.starts_with("O:BAD:P"));
+    assert!(SERVICE_DATA_DIR_SDDL.contains("(A;OICI;FA;;;SY)"));
+    assert!(SERVICE_DATA_DIR_SDDL.contains("(A;OICI;FA;;;BA)"));
+    assert!(!SERVICE_DATA_DIR_SDDL.contains("BU"));
+
+    assert!(ELEVATED_DIAG_DIR_SDDL.starts_with("O:BAD:P"));
+    assert!(ELEVATED_DIAG_DIR_SDDL.contains("(A;OINP;FR;;;BU)"));
+    assert!(ELEVATED_DIAG_DIR_SDDL.contains("(A;;FRFX;;;BU)"));
+    assert!(!ELEVATED_DIAG_DIR_SDDL.contains("(A;OI;FR;;;BU)"));
+    assert!(!ELEVATED_DIAG_DIR_SDDL.contains("(A;OICI;FR;;;BU)"));
+}
+
+/// 验证标准 `nnDesk\host` 双层目录布局判定（大小写无关、兼容正反斜杠与尾随分隔符）。
+#[test]
+fn should_harden_service_parent_dir_matches_nndesk_host_layout() {
+    assert!(should_harden_service_parent_dir(Path::new(
+        r"C:\ProgramData\nnDesk\host"
+    )));
+    assert!(should_harden_service_parent_dir(Path::new(
+        r"C:\ProgramData\NNDESK\HOST\"
+    )));
+    assert!(should_harden_service_parent_dir(Path::new(
+        "/var/lib/nndesk/host"
+    )));
+    assert!(should_harden_service_parent_dir(Path::new(r"nnDesk\host")));
+
+    assert!(!should_harden_service_parent_dir(Path::new(
+        r"C:\CustomDir\host"
+    )));
+    assert!(!should_harden_service_parent_dir(Path::new(
+        r"C:\ProgramData\nnDesk\other"
+    )));
+    assert!(!should_harden_service_parent_dir(Path::new(
+        r"C:\ProgramData\nnDesk"
+    )));
+    assert!(!should_harden_service_parent_dir(Path::new("host")));
+    assert!(!should_harden_service_parent_dir(Path::new("")));
 }

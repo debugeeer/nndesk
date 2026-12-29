@@ -65,6 +65,36 @@ pub const MANAGED_VDD_MARKER_SCHEMA_VERSION: u32 = 1;
 /// UAC 提权子进程向父进程回传最近一次运维诊断结果的文件名（位于 `%ProgramData%\nnDesk\`）。
 pub const ELEVATED_OP_DIAGNOSTIC_FILENAME: &str = "last-elevated-op.json";
 
+/// 机器级系统服务数据目录（`%ProgramData%\nnDesk\host`）的 SDDL：
+/// 接管 Owner 为内置 `Administrators`，阻断继承并仅授予 `SYSTEM` + `Administrators` 完全控制。
+pub const SERVICE_DATA_DIR_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+/// 提权诊断根目录（`%ProgramData%\nnDesk`）的 SDDL：
+/// 接管 Owner 为内置 `Administrators`，对 `BUILTIN\Users` 仅授予根目录读/遍历与直接文件非传播只读（`OINP`），
+/// 保证普通用户可读取诊断文件且绝不向子目录（如 `host\` 或未来未受保护子目录）传播任何 `BU` 权限。
+pub const ELEVATED_DIAG_DIR_SDDL: &str =
+    "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OINP;FR;;;BU)(A;;FRFX;;;BU)";
+
+/// 判断指定服务数据目录是否位于标准 `nnDesk\host` 双层布局下，需要先行加固父目录 `nnDesk`。
+///
+/// 设计原因：当服务安装或运行体先于 `write_elevated_op_diagnostic` 执行，或用户预先创建并锁死了
+/// `%ProgramData%\nnDesk` 时，若不先以 `ELEVATED_DIAG_DIR_SDDL` 完成两步 Owner+DACL 接管，
+/// 创建或校验 `host` 子目录可能被拒；统一按 `\` 与 `/` 切分以保证跨平台单测语义一致。
+pub fn should_harden_service_parent_dir(dir: &Path) -> bool {
+    let raw = dir.to_string_lossy();
+    let mut segments = raw
+        .split(['\\', '/'])
+        .filter(|segment| !segment.is_empty())
+        .rev();
+    let Some(leaf) = segments.next() else {
+        return false;
+    };
+    let Some(parent_leaf) = segments.next() else {
+        return false;
+    };
+    leaf.eq_ignore_ascii_case("host") && parent_leaf.eq_ignore_ascii_case("nndesk")
+}
+
 /// `extract_matching_elevated_error` 返回诊断文本的最大 Unicode 字符数，防止异常长错误淹没 UI 提示框。
 const MAX_ELEVATED_ERROR_CHARS: usize = 480;
 
@@ -172,7 +202,7 @@ pub fn write_elevated_op_diagnostic(action: &str, outcome: Result<(), &str>) {
         if let Some(parent) = path.parent()
             && let Err(err) = crate::platform::win_service::apply_sddl_dacl_to_directory_win(
                 parent,
-                "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OINP;FR;;;BU)(A;;FRFX;;;BU)",
+                ELEVATED_DIAG_DIR_SDDL,
                 "elevated_diag_dir_acl",
             )
         {
