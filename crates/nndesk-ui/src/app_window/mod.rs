@@ -77,6 +77,7 @@ impl StandaloneAppWindowView {
         });
         let subscriptions = vec![
             cx.on_focus(&focus, window, |view, window, _| {
+                view.keyboard.sync_capslock_baseline(window.capslock().on);
                 view.interaction.set_focused(window.is_window_active());
             }),
             // P1-06 根因修复：使用 on_focus_out 替代 on_blur。
@@ -87,6 +88,7 @@ impl StandaloneAppWindowView {
             cx.on_focus_out(&focus, window, |view, _event, _, cx| view.blur(cx)),
             cx.observe_window_activation(window, |view, window, cx| {
                 if window.is_window_active() {
+                    view.keyboard.sync_capslock_baseline(window.capslock().on);
                     window.focus(&view.focus, cx);
                     let edge = !view.interaction.focused();
                     view.interaction.set_focused(true);

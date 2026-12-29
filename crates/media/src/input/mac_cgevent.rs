@@ -8,7 +8,10 @@
 //!
 //! @author kongweiguang
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 
 use nndesk_application::ports::media::DisplayInfo;
 use nndesk_protocol::{ModifierFlags, MouseButton, hid::usage};
@@ -40,6 +43,16 @@ pub const CG_EVENT_FLAG_ALTERNATE: u64 = 0x0008_0000;
 pub const CG_EVENT_FLAG_COMMAND: u64 = 0x0010_0000;
 pub const CG_EVENT_FLAG_NUMERIC_PAD: u64 = 0x0020_0000;
 pub const CG_EVENT_FLAG_SECONDARY_FN: u64 = 0x0080_0000;
+
+/// Apple `CGEventFlags` 低 16 位设备相关左右修饰键掩码常量（`NX_DEVICE*KEYMASK`）。
+pub const NX_DEVICE_LCTL_MASK: u64 = 0x0000_0001;
+pub const NX_DEVICE_LSHIFT_MASK: u64 = 0x0000_0002;
+pub const NX_DEVICE_RSHIFT_MASK: u64 = 0x0000_0004;
+pub const NX_DEVICE_LCMD_MASK: u64 = 0x0000_0008;
+pub const NX_DEVICE_RCMD_MASK: u64 = 0x0000_0010;
+pub const NX_DEVICE_LALT_MASK: u64 = 0x0000_0020;
+pub const NX_DEVICE_RALT_MASK: u64 = 0x0000_0040;
+pub const NX_DEVICE_RCTL_MASK: u64 = 0x0000_2000;
 
 /// 左右独立修饰键位追踪器：
 /// - 分别追踪 Left/Right Shift/Control/Option/Command，放开左侧 Shift 时若右侧 Shift 仍按下则保持 `SHIFT` 有效；
@@ -230,6 +243,236 @@ impl MacClickStateTracker {
         self.last_time = None;
         self.last_pos = None;
         self.click_count = 1;
+    }
+}
+
+/// 在保留全部高位 device-independent 掩码基础上，精准写入左右 `NX_DEVICE_*` 设备相关位；
+/// 若某修饰键仅在 `fallback_flags` 中置位且物理左右位均未按下，则兜底补左侧位。
+///
+/// 设计原因：部分 macOS AppKit / 终端 / 输入法路径会校验低 16 位 `NX_DEVICE*KEYMASK`，
+/// 仅设置高位 `CG_EVENT_FLAG_SHIFT` 而不设置 `NX_DEVICE_LSHIFT_MASK` 可能导致大小写与快捷键失灵。
+pub fn build_authoritative_cg_flags_for_tracker(
+    tracker: &MacModifierTracker,
+    caps_lock_on: bool,
+    mac_keycode: Option<u16>,
+) -> u64 {
+    let effective = tracker.effective_flags();
+    let mut flags = build_authoritative_cg_flags(effective, caps_lock_on, mac_keycode);
+    if tracker.left_shift {
+        flags |= NX_DEVICE_LSHIFT_MASK;
+    }
+    if tracker.right_shift {
+        flags |= NX_DEVICE_RSHIFT_MASK;
+    }
+    if !tracker.left_shift && !tracker.right_shift && effective.contains(ModifierFlags::SHIFT) {
+        flags |= NX_DEVICE_LSHIFT_MASK;
+    }
+    if tracker.left_ctrl {
+        flags |= NX_DEVICE_LCTL_MASK;
+    }
+    if tracker.right_ctrl {
+        flags |= NX_DEVICE_RCTL_MASK;
+    }
+    if !tracker.left_ctrl && !tracker.right_ctrl && effective.contains(ModifierFlags::CTRL) {
+        flags |= NX_DEVICE_LCTL_MASK;
+    }
+    if tracker.left_alt {
+        flags |= NX_DEVICE_LALT_MASK;
+    }
+    if tracker.right_alt {
+        flags |= NX_DEVICE_RALT_MASK;
+    }
+    if !tracker.left_alt && !tracker.right_alt && effective.contains(ModifierFlags::ALT) {
+        flags |= NX_DEVICE_LALT_MASK;
+    }
+    if tracker.left_meta {
+        flags |= NX_DEVICE_LCMD_MASK;
+    }
+    if tracker.right_meta {
+        flags |= NX_DEVICE_RCMD_MASK;
+    }
+    if !tracker.left_meta && !tracker.right_meta && effective.contains(ModifierFlags::META) {
+        flags |= NX_DEVICE_LCMD_MASK;
+    }
+    flags
+}
+
+/// 判断给定 macOS `CGKeyCode` 是否为左右修饰键或 CapsLock（共 9 个键码）。
+pub const fn is_mac_modifier_or_lock_keycode(kc: u16) -> bool {
+    matches!(kc, 0x36..=0x3E)
+}
+
+/// macOS 键盘 `CGEvent` 事件类型分类（修饰键与 CapsLock 必须投递 `FlagsChanged` 而非 `KeyDown`/`KeyUp`）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MacKeyEventKind {
+    KeyDown,
+    KeyUp,
+    FlagsChanged,
+}
+
+/// 单次键盘注入动作的纯数据执行计划，便于跨平台回归测试直接校验事件类型、键码、标志位与系统锁目标。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MacKeyEventPlan {
+    pub kind: MacKeyEventKind,
+    pub keycode: u16,
+    pub flags: u64,
+    /// 非 `None` 时指示 macOS FFI 薄层通过 `IOHIDSetModifierLockState` 同步硬件级 CapsLock 状态。
+    pub target_caps_lock: Option<bool>,
+}
+
+/// macOS 键盘修饰键、CapsLock 与已按键生命周期纯状态机（无平台 `cfg` 门控）。
+///
+/// 设计原因：将 CapsLock 翻转语义、左右修饰键 `FlagsChanged` 分派与防卡键释放序列收敛至跨平台状态机，
+/// 彻底隔离 `CoreGraphics`/`IOKit` 薄 FFI 并允许在 Windows/Linux/macOS 直接单测锁死。
+#[derive(Clone, Debug, Default)]
+pub struct MacKeyboardLifecycle {
+    modifier_tracker: MacModifierTracker,
+    caps_lock_on: bool,
+    pressed_keycodes: HashSet<u16>,
+}
+
+impl MacKeyboardLifecycle {
+    /// 以当前观察到的系统 CapsLock 初始状态创建键盘生命周期状态机。
+    pub fn new(caps_lock_on: bool) -> Self {
+        Self {
+            modifier_tracker: MacModifierTracker::default(),
+            caps_lock_on,
+            pressed_keycodes: HashSet::new(),
+        }
+    }
+
+    /// 返回状态机当前维护的 CapsLock 镜像状态。
+    pub const fn caps_lock_on(&self) -> bool {
+        self.caps_lock_on
+    }
+
+    /// 返回当前权威聚合修饰键标志。
+    pub fn modifier_flags(&self) -> ModifierFlags {
+        self.modifier_tracker.effective_flags()
+    }
+
+    /// 计算供鼠标/滚轮事件使用的完整权威 `CGEventFlags`（含左右 `NX_DEVICE_*` 与 `ALPHA_SHIFT`）。
+    pub fn mouse_cg_flags(&self) -> u64 {
+        build_authoritative_cg_flags_for_tracker(&self.modifier_tracker, self.caps_lock_on, None)
+    }
+
+    /// 根据一次可靠键盘事件更新内部状态并产出精确的 `MacKeyEventPlan`。
+    ///
+    /// 约束：
+    /// - `CAPS_LOCK` 仅在按下边缘翻转 `caps_lock_on` 并回填 `target_caps_lock`，释放边缘不重复翻转；
+    /// - 全部 9 个修饰/锁键统一输出 `MacKeyEventKind::FlagsChanged`；
+    /// - 普通键按 `pressed` 输出 `KeyDown`/`KeyUp` 并携带完整权威标志位。
+    pub fn plan_key_event(
+        &mut self,
+        hid: u16,
+        mac_kc: u16,
+        pressed: bool,
+        event_modifiers: ModifierFlags,
+    ) -> MacKeyEventPlan {
+        self.modifier_tracker
+            .on_key_event(hid, pressed, event_modifiers);
+        if hid == usage::CAPS_LOCK {
+            let target_caps_lock = if pressed {
+                self.caps_lock_on = !self.caps_lock_on;
+                Some(self.caps_lock_on)
+            } else {
+                None
+            };
+            let flags = build_authoritative_cg_flags_for_tracker(
+                &self.modifier_tracker,
+                self.caps_lock_on,
+                Some(mac_kc),
+            );
+            return MacKeyEventPlan {
+                kind: MacKeyEventKind::FlagsChanged,
+                keycode: mac_kc,
+                flags,
+                target_caps_lock,
+            };
+        }
+        if pressed {
+            self.pressed_keycodes.insert(mac_kc);
+        } else {
+            self.pressed_keycodes.remove(&mac_kc);
+        }
+        let kind = if is_mac_modifier_or_lock_keycode(mac_kc) {
+            MacKeyEventKind::FlagsChanged
+        } else if pressed {
+            MacKeyEventKind::KeyDown
+        } else {
+            MacKeyEventKind::KeyUp
+        };
+        let flags = build_authoritative_cg_flags_for_tracker(
+            &self.modifier_tracker,
+            self.caps_lock_on,
+            Some(mac_kc),
+        );
+        MacKeyEventPlan {
+            kind,
+            keycode: mac_kc,
+            flags,
+            target_caps_lock: None,
+        }
+    }
+
+    /// 生成防卡键全释放序列：先释放所有按住的普通键（保留 `caps_lock_on` 对应位），
+    /// 清空修饰追踪器后为曾按住的修饰键（或非空 `fallback_flags`）补发 `FlagsChanged` 清零事件。
+    pub fn plan_release_all(&mut self) -> Vec<MacKeyEventPlan> {
+        let mut normal_keys = Vec::new();
+        let mut held_mods = Vec::new();
+        for kc in self.pressed_keycodes.drain() {
+            if is_mac_modifier_or_lock_keycode(kc) {
+                if kc != 0x39 {
+                    held_mods.push(kc);
+                }
+            } else {
+                normal_keys.push(kc);
+            }
+        }
+        normal_keys.sort_unstable();
+        held_mods.sort_unstable();
+        let had_fallback_mods = self.modifier_tracker.effective_flags().0 != 0;
+        self.modifier_tracker.reset();
+
+        let mut plans = Vec::with_capacity(normal_keys.len() + held_mods.len().max(1));
+        for kc in normal_keys {
+            plans.push(MacKeyEventPlan {
+                kind: MacKeyEventKind::KeyUp,
+                keycode: kc,
+                flags: build_authoritative_cg_flags_for_tracker(
+                    &self.modifier_tracker,
+                    self.caps_lock_on,
+                    Some(kc),
+                ),
+                target_caps_lock: None,
+            });
+        }
+        if !held_mods.is_empty() {
+            for kc in held_mods {
+                plans.push(MacKeyEventPlan {
+                    kind: MacKeyEventKind::FlagsChanged,
+                    keycode: kc,
+                    flags: build_authoritative_cg_flags_for_tracker(
+                        &self.modifier_tracker,
+                        self.caps_lock_on,
+                        Some(kc),
+                    ),
+                    target_caps_lock: None,
+                });
+            }
+        } else if had_fallback_mods {
+            plans.push(MacKeyEventPlan {
+                kind: MacKeyEventKind::FlagsChanged,
+                keycode: 0x38,
+                flags: build_authoritative_cg_flags_for_tracker(
+                    &self.modifier_tracker,
+                    self.caps_lock_on,
+                    None,
+                ),
+                target_caps_lock: None,
+            });
+        }
+        plans
     }
 }
 
@@ -576,8 +819,8 @@ const fn is_extending_or_modifier(ch: char) -> bool {
 #[cfg(target_os = "macos")]
 mod platform {
     use std::{
-        collections::{HashMap, HashSet},
-        ffi::c_void,
+        collections::HashMap,
+        ffi::{c_char, c_void},
         ptr,
         time::{Duration, Instant},
     };
@@ -588,19 +831,22 @@ mod platform {
     };
     use nndesk_protocol::{
         KeyState, MacKeyboardLayout, ModifierFlags, MouseButton, ReliableInputEvent,
-        hid::{hid_to_mac_keycode, hid_to_mac_keycode_for_layout, resolve_hid_usage, usage},
+        hid::{hid_to_mac_keycode, hid_to_mac_keycode_for_layout, resolve_hid_usage},
     };
 
     use super::{
-        CG_EVENT_FLAG_SHIFT, MacHighResWheelAccumulator, MacLogicalDisplayRect, MacModifierTracker,
-        MacMouseLifecycle, MouseEventKind, MouseEventPlan, build_authoritative_cg_flags,
-        chunk_unicode_for_cgevent, compose_cg_flags, map_normalized_to_mac_logical_point,
+        CG_EVENT_FLAG_ALPHA_SHIFT, CG_EVENT_FLAG_SHIFT, MacHighResWheelAccumulator,
+        MacKeyEventKind, MacKeyEventPlan, MacKeyboardLifecycle, MacLogicalDisplayRect,
+        MacMouseLifecycle, MouseEventKind, MouseEventPlan, NX_DEVICE_LSHIFT_MASK,
+        NX_DEVICE_RSHIFT_MASK, chunk_unicode_for_cgevent, compose_cg_flags,
+        map_normalized_to_mac_logical_point,
     };
 
     type CfTypeRef = *const c_void;
     type CgEventSourceRef = *mut c_void;
     type CgEventRef = *mut c_void;
 
+    const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
     const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION: i32 = 0;
     const K_CG_HID_EVENT_TAP: u32 = 0;
     const NNDESK_EVENT_SOURCE_USER_DATA: i64 = 0x4E4E_4453; // "NNDS"
@@ -613,9 +859,15 @@ mod platform {
     const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
     const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
     const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: u32 = 7;
+    const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
     const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
     const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
     const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
+
+    // `IOKit` HID CapsLock 同步常量
+    const K_IO_MAIN_PORT_DEFAULT: u32 = 0;
+    const K_IO_HID_PARAM_CONNECT_TYPE: u32 = 1;
+    const K_IO_HID_CAPS_LOCK_STATE: i32 = 1;
 
     // `CGMouseButton` 枚举常量
     const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
@@ -630,20 +882,6 @@ mod platform {
     const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
     const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
     const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
-
-    // 全部 8 个左右 macOS 修饰键 CGKeyCode（用于 `release_all_modifiers` 兜底全释放）
-    const ALL_MAC_MODIFIER_KEYCODES: [u16; 8] = [
-        0x38, // Left Shift
-        0x3C, // Right Shift
-        0x3B, // Left Control
-        0x3E, // Right Control
-        0x3A, // Left Option
-        0x3D, // Right Option
-        0x37, // Left Command
-        0x36, // Right Command
-    ];
-
-    const K_VK_CAPS_LOCK: u16 = 0x39;
 
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default)]
@@ -678,6 +916,22 @@ mod platform {
         fn ax_is_process_trusted() -> bool;
     }
 
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        #[link_name = "IOServiceMatching"]
+        fn io_service_matching(name: *const c_char) -> *mut c_void;
+        #[link_name = "IOServiceGetMatchingService"]
+        fn io_service_get_matching_service(main_port: u32, matching: *mut c_void) -> u32;
+        #[link_name = "IOServiceOpen"]
+        fn io_service_open(service: u32, owning_task: u32, r#type: u32, connect: *mut u32) -> i32;
+        #[link_name = "IOServiceClose"]
+        fn io_service_close(connect: u32) -> i32;
+        #[link_name = "IOObjectRelease"]
+        fn io_object_release(object: u32) -> i32;
+        #[link_name = "IOHIDSetModifierLockState"]
+        fn io_hid_set_modifier_lock_state(handle: u32, selector: i32, state: bool) -> i32;
+    }
+
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         #[link_name = "CGGetActiveDisplayList"]
@@ -692,8 +946,8 @@ mod platform {
         fn cg_display_bounds(display: u32) -> CgRect;
         #[link_name = "CGEventSourceCreate"]
         fn cg_event_source_create(state_id: i32) -> CgEventSourceRef;
-        #[link_name = "CGEventSourceKeyState"]
-        fn cg_event_source_key_state(state_id: i32, key: u16) -> bool;
+        #[link_name = "CGEventSourceFlagsState"]
+        fn cg_event_source_flags_state(state_id: i32) -> u64;
         #[link_name = "CGEventCreate"]
         fn cg_event_create(source: CgEventSourceRef) -> CgEventRef;
         #[link_name = "CGEventGetLocation"]
@@ -722,6 +976,8 @@ mod platform {
             wheel2: i32,
             wheel3: i32,
         ) -> CgEventRef;
+        #[link_name = "CGEventSetType"]
+        fn cg_event_set_type(event: CgEventRef, event_type: u32);
         #[link_name = "CGEventSetFlags"]
         fn cg_event_set_flags(event: CgEventRef, flags: u64);
         #[link_name = "CGEventSetIntegerValueField"]
@@ -738,6 +994,53 @@ mod platform {
         fn cg_event_post(tap: u32, event: CgEventRef);
     }
 
+    /// 通过 IOKit `IOHIDSetModifierLockState` 同步 macOS 系统级 CapsLock 锁状态，确保句柄成对释放。
+    ///
+    /// 设计原因：合成 `FlagsChanged` 并不总能翻转系统硬件 CapsLock 锁；显式调用 IOKit 保证
+    /// 系统指示态与远端大小写状态一致，失败仅记告警而不阻断后续键盘事件投递。
+    fn set_mac_system_caps_lock(enabled: bool) {
+        // SAFETY: `IOServiceMatching` 的字典所有权由 `IOServiceGetMatchingService` 消费；
+        // `service` 与 `connect` 在退出前均成对释放/关闭。
+        unsafe {
+            let matching = io_service_matching(c"IOHIDSystem".as_ptr());
+            if matching.is_null() {
+                tracing::debug!("创建 IOHIDSystem 匹配字典失败，跳过 CapsLock 硬件态同步");
+                return;
+            }
+            let service = io_service_get_matching_service(K_IO_MAIN_PORT_DEFAULT, matching);
+            if service == 0 {
+                tracing::debug!("未找到 IOHIDSystem 服务，跳过 CapsLock 硬件态同步");
+                return;
+            }
+            let mut connect = 0u32;
+            let open_rc = io_service_open(
+                service,
+                libc::mach_task_self(),
+                K_IO_HID_PARAM_CONNECT_TYPE,
+                &mut connect,
+            );
+            if open_rc == 0 {
+                let set_rc =
+                    io_hid_set_modifier_lock_state(connect, K_IO_HID_CAPS_LOCK_STATE, enabled);
+                if set_rc != 0 {
+                    tracing::warn!(
+                        rc = set_rc,
+                        enabled,
+                        "IOHIDSetModifierLockState 同步 CapsLock 失败"
+                    );
+                }
+                let _ = io_service_close(connect);
+            } else {
+                tracing::warn!(
+                    rc = open_rc,
+                    enabled,
+                    "打开 IOHIDSystem 参数连接失败，跳过 CapsLock 硬件态同步"
+                );
+            }
+            let _ = io_object_release(service);
+        }
+    }
+
     /// 辅助功能权限缓存刷新周期（500ms），兼顾高频 500Hz 鼠标注入零开销与授权后秒级生效。
     const AX_TRUST_RECHECK_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -748,11 +1051,8 @@ mod platform {
         primary_display_id: Option<u16>,
         keyboard_layout: MacKeyboardLayout,
         mouse_state: MacMouseLifecycle,
-        pressed_keycodes: HashSet<u16>,
-        modifier_tracker: MacModifierTracker,
+        keyboard: MacKeyboardLifecycle,
         wheel_accumulator: MacHighResWheelAccumulator,
-        held_modifiers: ModifierFlags,
-        caps_lock_on: bool,
         ax_trusted_cache: Option<(Instant, bool)>,
     }
 
@@ -760,13 +1060,15 @@ mod platform {
     unsafe impl Send for MacCgEventInjector {}
 
     impl MacCgEventInjector {
-        /// 按初始显示器拓扑创建 macOS `CGEvent` 键鼠注入器并同步初始 CapsLock 状态。
+        /// 按初始显示器拓扑创建 macOS `CGEvent` 键鼠注入器：使用私有事件源隔离本地物理键盘态，
+        /// 并通过 `CGEventSourceFlagsState` 读取系统初始 CapsLock 锁状态。
         pub fn new(displays: Vec<DisplayInfo>) -> Self {
-            // SAFETY: 创建联合会话事件源并读取系统当前 CapsLock 状态。
-            let event_source =
-                unsafe { cg_event_source_create(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION) };
+            // SAFETY: 创建私有事件源隔离物理键盘污染，并通过组合会话标志位读取真实 CapsLock 锁态。
+            let event_source = unsafe { cg_event_source_create(K_CG_EVENT_SOURCE_STATE_PRIVATE) };
             let caps_lock_on = unsafe {
-                cg_event_source_key_state(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, K_VK_CAPS_LOCK)
+                (cg_event_source_flags_state(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION)
+                    & CG_EVENT_FLAG_ALPHA_SHIFT)
+                    != 0
             };
             let main_bounds = query_main_display_logical_rect();
             let initial_cursor = (
@@ -780,11 +1082,8 @@ mod platform {
                 primary_display_id: None,
                 keyboard_layout: MacKeyboardLayout::Ansi,
                 mouse_state: MacMouseLifecycle::new(initial_cursor),
-                pressed_keycodes: HashSet::new(),
-                modifier_tracker: MacModifierTracker::default(),
+                keyboard: MacKeyboardLifecycle::new(caps_lock_on),
                 wheel_accumulator: MacHighResWheelAccumulator::new(),
-                held_modifiers: ModifierFlags::default(),
-                caps_lock_on,
                 ax_trusted_cache: None,
             };
             injector.apply_displays(displays);
@@ -903,7 +1202,7 @@ mod platform {
             delta: Option<(i32, i32)>,
         ) -> Result<(), AppError> {
             self.ensure_accessibility_trusted()?;
-            let flags = build_authoritative_cg_flags(self.held_modifiers, self.caps_lock_on, None);
+            let flags = self.keyboard.mouse_cg_flags();
             let plan = self.mouse_state.plan_mouse_motion(pos, delta, flags);
             self.execute_mouse_plan(&plan)
         }
@@ -917,7 +1216,7 @@ mod platform {
             target_pos: Option<(f64, f64)>,
         ) -> Result<(), AppError> {
             self.ensure_accessibility_trusted()?;
-            let flags = build_authoritative_cg_flags(self.held_modifiers, self.caps_lock_on, None);
+            let flags = self.keyboard.mouse_cg_flags();
             let plans = if pressed {
                 let observed = self.query_observed_cursor_pos();
                 self.mouse_state.plan_mouse_press(
@@ -1006,21 +1305,26 @@ mod platform {
             self.post_event(event, plan.flags, true)
         }
 
-        /// 发送单次键盘按下/抬起事件并附带权威 `CGEventFlags`。
-        fn send_keycode(&mut self, keycode: u16, pressed: bool) -> Result<(), AppError> {
-            // SAFETY: 构造键盘事件并交由 `post_event` 释放。
-            let event =
-                unsafe { cg_event_create_keyboard_event(self.event_source, keycode, pressed) };
-            let flags =
-                build_authoritative_cg_flags(self.held_modifiers, self.caps_lock_on, Some(keycode));
-            self.post_event(event, flags, false)
+        /// 执行由 `MacKeyboardLifecycle` 产出的单条键盘事件计划；修饰键与 CapsLock 强制转为 `FlagsChanged`。
+        fn execute_key_plan(&mut self, plan: &MacKeyEventPlan) -> Result<(), AppError> {
+            if let Some(enabled) = plan.target_caps_lock {
+                set_mac_system_caps_lock(enabled);
+            }
+            let key_down = matches!(plan.kind, MacKeyEventKind::KeyDown);
+            // SAFETY: 构造键盘事件并交由 `post_event` 释放；修饰/锁键覆写类型为 `kCGEventFlagsChanged`。
+            let event = unsafe {
+                cg_event_create_keyboard_event(self.event_source, plan.keycode, key_down)
+            };
+            if plan.kind == MacKeyEventKind::FlagsChanged && !event.is_null() {
+                unsafe { cg_event_set_type(event, K_CG_EVENT_FLAGS_CHANGED) };
+            }
+            self.post_event(event, plan.flags, false)
         }
 
-        /// 将 UTF-8 文本按 Grapheme 簇且每块 <= 20 UTF-16 码元注入 macOS 键盘流。
+        /// 将 UTF-8 文本按 Grapheme 簇且每块 <= 20 UTF-16 码元注入 macOS 键盘流（传 `flags = 0` 不受锁态干扰）。
         fn send_unicode_text(&mut self, text: &str) -> Result<(), AppError> {
             for chunk in chunk_unicode_for_cgevent(text) {
-                let flags =
-                    build_authoritative_cg_flags(ModifierFlags::default(), self.caps_lock_on, None);
+                let flags = 0u64;
                 // SAFETY: 虚拟键码 0 配合 `CGEventKeyboardSetUnicodeString` 发送纯 Unicode 字符事件。
                 let down = unsafe { cg_event_create_keyboard_event(self.event_source, 0, true) };
                 if down.is_null() {
@@ -1045,24 +1349,6 @@ mod platform {
                 self.post_event(up, flags, false)?;
             }
             Ok(())
-        }
-
-        /// 根据按下的 USB HID 修饰键实时更新左右独立权威修饰键位图与 CapsLock 同步状态。
-        fn sync_modifier_state(&mut self, hid: u16, pressed: bool, event_modifiers: ModifierFlags) {
-            self.held_modifiers = self
-                .modifier_tracker
-                .on_key_event(hid, pressed, event_modifiers);
-
-            if hid == usage::CAPS_LOCK && pressed {
-                // SAFETY: 同步系统真实 CapsLock 硬件态后翻转本地镜像，避免远端与本机状态反转。
-                let current_sys = unsafe {
-                    cg_event_source_key_state(
-                        K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION,
-                        K_VK_CAPS_LOCK,
-                    )
-                };
-                self.caps_lock_on = !current_sys;
-            }
         }
     }
 
@@ -1098,13 +1384,10 @@ mod platform {
                     let pressed = *state == KeyState::Pressed;
                     // 与鼠标一致，先预检再更新修饰键和按键表，避免未投递的 Cmd 污染后续鼠标 flags。
                     self.ensure_accessibility_trusted()?;
-                    self.sync_modifier_state(hid, pressed, *modifiers);
-                    if pressed {
-                        self.pressed_keycodes.insert(mac_kc);
-                    } else {
-                        self.pressed_keycodes.remove(&mac_kc);
-                    }
-                    self.send_keycode(mac_kc, pressed)
+                    let plan = self
+                        .keyboard
+                        .plan_key_event(hid, mac_kc, pressed, *modifiers);
+                    self.execute_key_plan(&plan)
                 }
                 ReliableInputEvent::UnicodeText { text } => self.send_unicode_text(text),
                 ReliableInputEvent::MouseButton {
@@ -1124,7 +1407,10 @@ mod platform {
                     delta_y,
                     high_resolution,
                 } => {
-                    let shift_held = self.held_modifiers.contains(ModifierFlags::SHIFT);
+                    let shift_held = self
+                        .keyboard
+                        .modifier_flags()
+                        .contains(ModifierFlags::SHIFT);
                     let Some(action) = self.wheel_accumulator.compute_action(
                         *delta_x,
                         *delta_y,
@@ -1145,10 +1431,10 @@ mod platform {
                             0,
                         )
                     };
-                    let mut flags =
-                        build_authoritative_cg_flags(self.held_modifiers, self.caps_lock_on, None);
+                    let mut flags = self.keyboard.mouse_cg_flags();
                     if action.clear_shift_flag {
-                        flags &= !CG_EVENT_FLAG_SHIFT;
+                        flags &=
+                            !(CG_EVENT_FLAG_SHIFT | NX_DEVICE_LSHIFT_MASK | NX_DEVICE_RSHIFT_MASK);
                     }
                     self.post_event(ev, flags, true)
                 }
@@ -1204,22 +1490,14 @@ mod platform {
         }
 
         fn release_all_modifiers(&mut self) -> Result<(), AppError> {
-            // 1. 先释放所有尚未抬起的非修饰普通键
-            let held: Vec<u16> = self.pressed_keycodes.drain().collect();
-            self.modifier_tracker.reset();
             self.wheel_accumulator.reset();
-            self.held_modifiers = ModifierFlags::default();
-            for kc in held {
-                if !ALL_MAC_MODIFIER_KEYCODES.contains(&kc) {
-                    let _ = self.send_keycode(kc, false);
-                }
+            // 1. 经纯状态机释放全部按住普通键与修饰键，保留当前 CapsLock 锁状态。
+            let key_plans = self.keyboard.plan_release_all();
+            for plan in &key_plans {
+                let _ = self.execute_key_plan(plan);
             }
-            // 2. 统一释放全部 8 个左右修饰键（Shift / Control / Option / Command）
-            for kc in ALL_MAC_MODIFIER_KEYCODES {
-                let _ = self.send_keycode(kc, false);
-            }
-            // 3. 先保存每个按住键的 Up 身份，再由状态机统一清理，防止断链后卡在拖拽状态。
-            let flags = build_authoritative_cg_flags(self.held_modifiers, self.caps_lock_on, None);
+            // 2. 先保存每个按住键的 Up 身份，再由状态机统一清理，防止断链后卡在拖拽状态。
+            let flags = self.keyboard.mouse_cg_flags();
             let plans = self.mouse_state.plan_release_all_buttons(flags);
             for plan in &plans {
                 let _ = self.execute_mouse_plan(plan);

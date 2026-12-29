@@ -93,6 +93,8 @@ pub struct InputBridge {
     pub(super) remote_os: DeviceOs,
     pub(super) mac_key_mapping: MacKeyMapping,
     pub(super) modifiers: Modifiers,
+    /// 最近一次已知的本机 CapsLock 状态；`None` 表示尚未建立基线（首次事件仅静默播种不发键）。
+    pub(super) capslock_on: Option<bool>,
     pub(super) pressed_modifier_hids: [Option<TrackedKey>; 4],
     pub(super) pressed_keys: HashMap<u16, TrackedKey>,
     pub(super) cmd_held_keys: Vec<u16>,
@@ -125,6 +127,7 @@ impl InputBridge {
             remote_os: DeviceOs::Unknown,
             mac_key_mapping: MacKeyMapping::default(),
             modifiers: Modifiers::none(),
+            capslock_on: None,
             pressed_modifier_hids: [None; 4],
             pressed_keys: HashMap::new(),
             cmd_held_keys: Vec::new(),
@@ -185,6 +188,14 @@ impl InputBridge {
     /// 返回当前已记录的本地修饰键状态。
     pub const fn modifiers(&self) -> Modifiers {
         self.modifiers
+    }
+
+    /// 静默播种当前本机 CapsLock 基线（不生成任何远端按键事件），供窗口获焦或恢复捕获时对齐状态。
+    ///
+    /// 设计原因：GPUI 在失焦期间无法收到 CapsLock 翻转通知；切回画布时先用 `window.capslock().on`
+    /// 对齐基线，可避免下次真实按键时因过期基线误发一次反向 CapsLock。
+    pub fn sync_capslock_baseline(&mut self, on: bool) {
+        self.capslock_on = Some(on);
     }
 
     /// 返回当前仍被追踪为按下状态的远端普通键数量，用于验证非推流态及失焦后零幽灵按键。
@@ -367,7 +378,10 @@ impl InputBridge {
         let policy = self.modifier_policy();
         let mapped_hid = policy.remap_hid_usage(raw_hid);
         let scancode = hid_to_wire_scancode(mapped_hid);
-        let mapped_flags = self.effective_mapped_flags(keystroke.modifiers, policy);
+        // GPUI macOS 会将 Shift+1 归一化为 key="!", shift=false；并入桥接器已追踪的 shift 状态避免丢失 SHIFT。
+        let mut effective_mods = keystroke.modifiers;
+        effective_mods.shift = effective_mods.shift || self.modifiers.shift;
+        let mapped_flags = self.effective_mapped_flags(effective_mods, policy);
 
         // 以物理 `raw_hid` 为键追踪按下态，确保 Shift 或输入法在按下与抬起之间切换（如 `>` 按下、`.` 抬起，或 `。` 按下、`.` 抬起）仍严格成对释放。
         self.pressed_keys.insert(
@@ -409,7 +423,9 @@ impl InputBridge {
             return None;
         }
         let policy = self.modifier_policy();
-        let mapped_flags = self.effective_mapped_flags(keystroke.modifiers, policy);
+        let mut effective_mods = keystroke.modifiers;
+        effective_mods.shift = effective_mods.shift || self.modifiers.shift;
+        let mapped_flags = self.effective_mapped_flags(effective_mods, policy);
         Some(ReliableInputEvent::Key {
             scancode: tracked.scancode,
             hid_usage: Some(tracked.hid_usage),
@@ -427,7 +443,21 @@ impl InputBridge {
         next: Modifiers,
         access_mode: AccessMode,
     ) -> Vec<ReliableInputEvent> {
-        self.on_modifiers_changed_inner(next, access_mode, true)
+        self.on_modifiers_changed_inner(next, self.capslock_on, access_mode, true)
+    }
+
+    /// 处理修饰键与 CapsLock 状态变化：当已有基线且 CapsLock 发生真实翻转时，合成成对的 `CAPS_LOCK` 按下与抬起。
+    ///
+    /// 设计原因：macOS 下 GPUI 不会为 CapsLock 派发普通 `KeyDownEvent`/`KeyUpEvent`，而是仅通过
+    /// `ModifiersChangedEvent.capslock.on` 上报锁状态变化；合成成对的 HID `CAPS_LOCK` 边缘事件可使远端
+    /// （Windows/macOS/Linux）确定性同步大小写锁状态。
+    pub fn on_modifiers_changed_with_capslock(
+        &mut self,
+        next: Modifiers,
+        capslock_on: bool,
+        access_mode: AccessMode,
+    ) -> Vec<ReliableInputEvent> {
+        self.on_modifiers_changed_inner(next, Some(capslock_on), access_mode, true)
     }
 
     /// 阻塞期只释放已经登记的修饰键和补偿键，绝不把新物理按下登记成远端持键。
@@ -436,13 +466,24 @@ impl InputBridge {
         next: Modifiers,
         access_mode: AccessMode,
     ) -> Vec<ReliableInputEvent> {
-        self.on_modifiers_changed_inner(next, access_mode, false)
+        self.on_modifiers_changed_inner(next, self.capslock_on, access_mode, false)
+    }
+
+    /// 阻塞期修饰键释放路径（同时静默更新 CapsLock 基线而不合成翻转事件）。
+    pub fn on_modifiers_changed_release_only_with_capslock(
+        &mut self,
+        next: Modifiers,
+        capslock_on: bool,
+        access_mode: AccessMode,
+    ) -> Vec<ReliableInputEvent> {
+        self.on_modifiers_changed_inner(next, Some(capslock_on), access_mode, false)
     }
 
     /// 修饰键差分的共同内核；`allow_press` 由调用方的实时输入资格显式决定。
     fn on_modifiers_changed_inner(
         &mut self,
         next: Modifiers,
+        next_capslock: Option<bool>,
         access_mode: AccessMode,
         allow_press: bool,
     ) -> Vec<ReliableInputEvent> {
@@ -450,6 +491,9 @@ impl InputBridge {
         self.modifiers = next;
 
         if access_mode == AccessMode::ViewOnly {
+            if let Some(on) = next_capslock {
+                self.capslock_on = Some(on);
+            }
             if !next.platform {
                 self.cmd_held_keys.clear();
             }
@@ -551,6 +595,29 @@ impl InputBridge {
             }
         }
 
+        // 4. CapsLock 翻转合成：仅在已建立基线且允许按下（非阻塞、FullControl）时发出成对边缘事件。
+        if let Some(on) = next_capslock {
+            if allow_press
+                && let Some(prev) = self.capslock_on
+                && prev != on
+            {
+                let caps_sc = hid_to_wire_scancode(hid::usage::CAPS_LOCK);
+                events.push(ReliableInputEvent::Key {
+                    scancode: caps_sc,
+                    hid_usage: Some(hid::usage::CAPS_LOCK),
+                    state: KeyState::Pressed,
+                    modifiers: mapped_flags,
+                });
+                events.push(ReliableInputEvent::Key {
+                    scancode: caps_sc,
+                    hid_usage: Some(hid::usage::CAPS_LOCK),
+                    state: KeyState::Released,
+                    modifiers: mapped_flags,
+                });
+            }
+            self.capslock_on = Some(on);
+        }
+
         events
     }
 
@@ -558,6 +625,7 @@ impl InputBridge {
     pub fn on_focus_lost(&mut self, access_mode: AccessMode) -> Vec<ReliableInputEvent> {
         self.capturing = false;
         self.last_window_cursor = None;
+        self.capslock_on = None;
         self.wheel_accumulator.reset();
         if access_mode == AccessMode::ViewOnly {
             self.clear_local_tracking();

@@ -6,10 +6,13 @@
 use std::time::{Duration, Instant};
 
 use nndesk_media::input::mac_cgevent::{
-    CG_EVENT_FLAG_COMMAND, CG_EVENT_FLAG_CONTROL, CG_EVENT_FLAG_NON_COALESCED, CG_EVENT_FLAG_SHIFT,
-    MAC_MOUSE_MOVE_EPSILON_PT, MOUSE_BUTTON_PRIORITY, MacModifierTracker, MacMouseLifecycle,
-    MouseEventKind, MouseEventPlan, build_authoritative_cg_flags, compose_cg_flags,
-    mouse_button_number,
+    CG_EVENT_FLAG_ALPHA_SHIFT, CG_EVENT_FLAG_ALTERNATE, CG_EVENT_FLAG_COMMAND,
+    CG_EVENT_FLAG_CONTROL, CG_EVENT_FLAG_NON_COALESCED, CG_EVENT_FLAG_SHIFT,
+    MAC_MOUSE_MOVE_EPSILON_PT, MOUSE_BUTTON_PRIORITY, MacKeyEventKind, MacKeyboardLifecycle,
+    MacModifierTracker, MacMouseLifecycle, MouseEventKind, MouseEventPlan, NX_DEVICE_LALT_MASK,
+    NX_DEVICE_LCMD_MASK, NX_DEVICE_LCTL_MASK, NX_DEVICE_LSHIFT_MASK, NX_DEVICE_RALT_MASK,
+    NX_DEVICE_RCMD_MASK, NX_DEVICE_RCTL_MASK, NX_DEVICE_RSHIFT_MASK, build_authoritative_cg_flags,
+    build_authoritative_cg_flags_for_tracker, compose_cg_flags, mouse_button_number,
 };
 use nndesk_protocol::{ModifierFlags, MouseButton, hid::usage};
 
@@ -483,4 +486,156 @@ fn legacy_non_modifier_fallback_still_tracks_press_and_release() {
             .on_key_event(0x04, false, ModifierFlags::default())
             .contains(ModifierFlags::META)
     );
+}
+
+/// 回归测试（Issue #78）：`Shift+A` 生命周期必须发出 `FlagsChanged(0x38)` 并同时携带高位与低位左 Shift 掩码，
+/// `A` 按下/抬起均继承完整 Shift 掩码，释放 Shift 后归零。
+#[test]
+fn mac_keyboard_lifecycle_shift_a_emits_flags_changed_and_device_mask() {
+    let mut kb = MacKeyboardLifecycle::new(false);
+    let shift_flag = ModifierFlags(ModifierFlags::SHIFT);
+    let expected_shift = CG_EVENT_FLAG_SHIFT | NX_DEVICE_LSHIFT_MASK;
+
+    let shift_down = kb.plan_key_event(usage::SHIFT_LEFT, 0x38, true, shift_flag);
+    assert_eq!(shift_down.kind, MacKeyEventKind::FlagsChanged);
+    assert_eq!(shift_down.keycode, 0x38);
+    assert_eq!(shift_down.flags, expected_shift);
+    assert_eq!(shift_down.target_caps_lock, None);
+
+    let a_down = kb.plan_key_event(0x04, 0x00, true, shift_flag);
+    assert_eq!(a_down.kind, MacKeyEventKind::KeyDown);
+    assert_eq!(a_down.flags, expected_shift);
+
+    let a_up = kb.plan_key_event(0x04, 0x00, false, shift_flag);
+    assert_eq!(a_up.kind, MacKeyEventKind::KeyUp);
+    assert_eq!(a_up.flags, expected_shift);
+
+    let shift_up = kb.plan_key_event(usage::SHIFT_LEFT, 0x38, false, ModifierFlags::default());
+    assert_eq!(shift_up.kind, MacKeyEventKind::FlagsChanged);
+    assert_eq!(shift_up.flags, 0);
+}
+
+/// 回归测试（Issue #78）：CapsLock 仅在按下边缘翻转 `target_caps_lock` 与 `ALPHA_SHIFT`，
+/// 连续两次开关后随后按键必须分别带/清 `CG_EVENT_FLAG_ALPHA_SHIFT`。
+#[test]
+fn mac_keyboard_lifecycle_capslock_toggles_deterministically_on_press_only() {
+    let mut kb = MacKeyboardLifecycle::new(false);
+
+    // 第一次按下 -> true
+    let caps_on_down = kb.plan_key_event(usage::CAPS_LOCK, 0x39, true, ModifierFlags::default());
+    assert_eq!(caps_on_down.kind, MacKeyEventKind::FlagsChanged);
+    assert_eq!(caps_on_down.target_caps_lock, Some(true));
+    assert_ne!(caps_on_down.flags & CG_EVENT_FLAG_ALPHA_SHIFT, 0);
+    assert!(kb.caps_lock_on());
+
+    // 抬起不重复翻转
+    let caps_on_up = kb.plan_key_event(usage::CAPS_LOCK, 0x39, false, ModifierFlags::default());
+    assert_eq!(caps_on_up.kind, MacKeyEventKind::FlagsChanged);
+    assert_eq!(caps_on_up.target_caps_lock, None);
+    assert_ne!(caps_on_up.flags & CG_EVENT_FLAG_ALPHA_SHIFT, 0);
+
+    let a_upper = kb.plan_key_event(0x04, 0x00, true, ModifierFlags::default());
+    assert_ne!(a_upper.flags & CG_EVENT_FLAG_ALPHA_SHIFT, 0);
+
+    // 第二次按下 -> false
+    let caps_off_down = kb.plan_key_event(usage::CAPS_LOCK, 0x39, true, ModifierFlags::default());
+    assert_eq!(caps_off_down.kind, MacKeyEventKind::FlagsChanged);
+    assert_eq!(caps_off_down.target_caps_lock, Some(false));
+    assert_eq!(caps_off_down.flags & CG_EVENT_FLAG_ALPHA_SHIFT, 0);
+    assert!(!kb.caps_lock_on());
+
+    let caps_off_up = kb.plan_key_event(usage::CAPS_LOCK, 0x39, false, ModifierFlags::default());
+    assert_eq!(caps_off_up.target_caps_lock, None);
+    assert_eq!(caps_off_up.flags & CG_EVENT_FLAG_ALPHA_SHIFT, 0);
+
+    let a_lower = kb.plan_key_event(0x04, 0x00, true, ModifierFlags::default());
+    assert_eq!(a_lower.flags & CG_EVENT_FLAG_ALPHA_SHIFT, 0);
+}
+
+/// 回归测试（Issue #78）：校验左右独立 `NX_DEVICE_*` 掩码、兜底左侧位规则，
+/// 以及 `plan_release_all` 先释放普通键、再以 `FlagsChanged` 清零全部修饰键且保留 `caps_lock_on`。
+#[test]
+fn mac_keyboard_lifecycle_right_modifiers_and_release_all_preserve_capslock() {
+    let mut tracker = MacModifierTracker::default();
+    let _ = tracker.on_key_event(
+        usage::SHIFT_RIGHT,
+        true,
+        ModifierFlags(ModifierFlags::SHIFT),
+    );
+    let _ = tracker.on_key_event(
+        usage::CONTROL_RIGHT,
+        true,
+        ModifierFlags(ModifierFlags::SHIFT | ModifierFlags::CTRL),
+    );
+    let _ = tracker.on_key_event(
+        usage::ALT_RIGHT,
+        true,
+        ModifierFlags(ModifierFlags::SHIFT | ModifierFlags::CTRL | ModifierFlags::ALT),
+    );
+    let _ = tracker.on_key_event(
+        usage::META_RIGHT,
+        true,
+        ModifierFlags(
+            ModifierFlags::SHIFT | ModifierFlags::CTRL | ModifierFlags::ALT | ModifierFlags::META,
+        ),
+    );
+    assert_eq!(
+        build_authoritative_cg_flags_for_tracker(&tracker, false, None),
+        CG_EVENT_FLAG_SHIFT
+            | CG_EVENT_FLAG_CONTROL
+            | CG_EVENT_FLAG_ALTERNATE
+            | CG_EVENT_FLAG_COMMAND
+            | NX_DEVICE_RSHIFT_MASK
+            | NX_DEVICE_RCTL_MASK
+            | NX_DEVICE_RALT_MASK
+            | NX_DEVICE_RCMD_MASK
+    );
+
+    // 仅来自 fallback_flags（无物理左右记录）时兜底补左侧位
+    let mut fallback_tracker = MacModifierTracker::default();
+    let all_mods = ModifierFlags(
+        ModifierFlags::SHIFT | ModifierFlags::CTRL | ModifierFlags::ALT | ModifierFlags::META,
+    );
+    let _ = fallback_tracker.on_key_event(0x04, true, all_mods);
+    assert_eq!(
+        build_authoritative_cg_flags_for_tracker(&fallback_tracker, false, None),
+        CG_EVENT_FLAG_SHIFT
+            | CG_EVENT_FLAG_CONTROL
+            | CG_EVENT_FLAG_ALTERNATE
+            | CG_EVENT_FLAG_COMMAND
+            | NX_DEVICE_LSHIFT_MASK
+            | NX_DEVICE_LCTL_MASK
+            | NX_DEVICE_LALT_MASK
+            | NX_DEVICE_LCMD_MASK
+    );
+
+    // plan_release_all 先发普通键 KeyUp、再发修饰键 FlagsChanged 清零并保留 caps_lock_on
+    let mut kb = MacKeyboardLifecycle::new(true);
+    let _ = kb.plan_key_event(
+        usage::SHIFT_RIGHT,
+        0x3C,
+        true,
+        ModifierFlags(ModifierFlags::SHIFT),
+    );
+    let _ = kb.plan_key_event(0x04, 0x00, true, ModifierFlags(ModifierFlags::SHIFT));
+    let plans = kb.plan_release_all();
+    assert_eq!(plans.len(), 2);
+    assert_eq!(plans[0].kind, MacKeyEventKind::KeyUp);
+    assert_eq!(plans[0].keycode, 0x00);
+    assert_eq!(plans[0].flags, CG_EVENT_FLAG_ALPHA_SHIFT);
+    assert_eq!(plans[1].kind, MacKeyEventKind::FlagsChanged);
+    assert_eq!(plans[1].keycode, 0x3C);
+    assert_eq!(plans[1].flags, CG_EVENT_FLAG_ALPHA_SHIFT);
+    assert!(kb.caps_lock_on());
+    assert_eq!(kb.modifier_flags(), ModifierFlags::default());
+
+    // 无物理修饰键但存在 fallback_flags 时补发 0x38 FlagsChanged 清零
+    let mut fb_kb = MacKeyboardLifecycle::new(false);
+    let _ = fb_kb.plan_key_event(0x04, 0x00, true, ModifierFlags(ModifierFlags::SHIFT));
+    let fb_plans = fb_kb.plan_release_all();
+    assert_eq!(fb_plans.len(), 2);
+    assert_eq!(fb_plans[0].kind, MacKeyEventKind::KeyUp);
+    assert_eq!(fb_plans[1].kind, MacKeyEventKind::FlagsChanged);
+    assert_eq!(fb_plans[1].keycode, 0x38);
+    assert_eq!(fb_plans[1].flags, 0);
 }

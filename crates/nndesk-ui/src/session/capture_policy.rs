@@ -329,6 +329,8 @@ impl RemoteSessionView {
                 has_blocking_overlay: self.has_blocking_overlay(),
             });
         self.input_bridge.set_capturing(should_capture);
+        self.input_bridge
+            .sync_capslock_baseline(window.capslock().on);
         window.focus(&self.focus_handle, cx);
         self.sync_local_cursor_visibility();
         self.sync_os_input_hooks(window);

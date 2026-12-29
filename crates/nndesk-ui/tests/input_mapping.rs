@@ -658,3 +658,198 @@ fn issue62_lock_and_disconnect_shortcuts_match_and_format_across_platforms() {
         assert!(rows.iter().any(|(_, k)| *k == quit_key));
     }
 }
+
+/// 回归测试（Issue #78）：macOS 控制端 CapsLock 基线对齐与翻转成对合成，
+/// 确保 `FullControl` 仅在真实翻转时发出 `[CAPS_LOCK Pressed, Released]`，`ViewOnly` 与阻塞期仅更新基线不发键。
+#[test]
+fn macos_capslock_baseline_and_toggle_pairs() {
+    use nndesk_application::hid;
+    use nndesk_domain::DeviceOs;
+
+    let mut bridge = InputBridge::with_local_os(DeviceOs::MacOs);
+    bridge.set_remote_os(Some(DeviceOs::Windows));
+
+    // 无基线时的首次事件仅静默播种，不合成翻转
+    assert!(
+        bridge
+            .on_modifiers_changed_with_capslock(Modifiers::none(), false, AccessMode::FullControl)
+            .is_empty()
+    );
+    // 同值不重发
+    assert!(
+        bridge
+            .on_modifiers_changed_with_capslock(Modifiers::none(), false, AccessMode::FullControl)
+            .is_empty()
+    );
+    // false -> true 合成成对 [Pressed, Released]
+    let on_events =
+        bridge.on_modifiers_changed_with_capslock(Modifiers::none(), true, AccessMode::FullControl);
+    assert_eq!(on_events.len(), 2);
+    assert!(matches!(
+        (&on_events[0], &on_events[1]),
+        (
+            ReliableInputEvent::Key {
+                hid_usage: Some(h1),
+                state: KeyState::Pressed,
+                ..
+            },
+            ReliableInputEvent::Key {
+                hid_usage: Some(h2),
+                state: KeyState::Released,
+                ..
+            }
+        ) if *h1 == hid::usage::CAPS_LOCK && *h2 == hid::usage::CAPS_LOCK
+    ));
+
+    // 同值 true 不重发
+    assert!(
+        bridge
+            .on_modifiers_changed_with_capslock(Modifiers::none(), true, AccessMode::FullControl)
+            .is_empty()
+    );
+    // ViewOnly 仅更新基线不发包
+    assert!(
+        bridge
+            .on_modifiers_changed_with_capslock(Modifiers::none(), false, AccessMode::ViewOnly)
+            .is_empty()
+    );
+    // 基线已被 ViewOnly 更新为 false，切回 FullControl 同值不补发
+    assert!(
+        bridge
+            .on_modifiers_changed_with_capslock(Modifiers::none(), false, AccessMode::FullControl)
+            .is_empty()
+    );
+    // 阻塞期 release-only 仅更新基线不合成按键
+    assert!(
+        bridge
+            .on_modifiers_changed_release_only_with_capslock(
+                Modifiers::none(),
+                true,
+                AccessMode::FullControl,
+            )
+            .is_empty()
+    );
+    // 再次同步基线后翻转才发出成对事件
+    bridge.sync_capslock_baseline(true);
+    let off_events = bridge.on_modifiers_changed_with_capslock(
+        Modifiers::none(),
+        false,
+        AccessMode::FullControl,
+    );
+    assert_eq!(off_events.len(), 2);
+    assert!(matches!(
+        (&off_events[0], &off_events[1]),
+        (
+            ReliableInputEvent::Key {
+                hid_usage: Some(h1),
+                state: KeyState::Pressed,
+                ..
+            },
+            ReliableInputEvent::Key {
+                hid_usage: Some(h2),
+                state: KeyState::Released,
+                ..
+            }
+        ) if *h1 == hid::usage::CAPS_LOCK && *h2 == hid::usage::CAPS_LOCK
+    ));
+}
+
+/// 回归测试（Issue #78）：macOS `Shift+A` 与被 GPUI 归一化为 `key="!", shift=false` 的 `Shift+1`
+/// 在桥接器追踪到 `modifiers.shift=true` 时均必须保留 `ModifierFlags::SHIFT`，松开 Shift 后清零。
+#[test]
+fn macos_shift_letter_and_normalized_shifted_digit_preserve_shift_flag() {
+    use nndesk_domain::DeviceOs;
+
+    let mut bridge = InputBridge::with_local_os(DeviceOs::MacOs);
+    bridge.set_remote_os(Some(DeviceOs::MacOs));
+    let shift_mods = Modifiers {
+        shift: true,
+        ..Modifiers::none()
+    };
+    let shift_events =
+        bridge.on_modifiers_changed_with_capslock(shift_mods, false, AccessMode::FullControl);
+    assert!(!shift_events.is_empty());
+
+    // Shift+A (key="a", shift=true)
+    let key_a = Keystroke {
+        modifiers: shift_mods,
+        key: "a".to_owned(),
+        key_char: Some("A".to_owned()),
+    };
+    let KeyDispatchOutcome::RemoteEvents(a_down) =
+        bridge.on_key_down(&key_a, AccessMode::FullControl, true, false)
+    else {
+        panic!("Shift+A 应发往远端");
+    };
+    assert!(matches!(
+        a_down.as_slice(),
+        [ReliableInputEvent::Key {
+            state: KeyState::Pressed,
+            modifiers,
+            ..
+        }] if modifiers.contains(ModifierFlags::SHIFT)
+    ));
+    let Some(ReliableInputEvent::Key {
+        state: KeyState::Released,
+        modifiers: a_up_mods,
+        ..
+    }) = bridge.on_key_up(&key_a, AccessMode::FullControl)
+    else {
+        panic!("Shift+A 抬起应成对释放");
+    };
+    assert!(a_up_mods.contains(ModifierFlags::SHIFT));
+
+    // Shift+1 被 GPUI 归一化为 key="!", shift=false，但桥接器 modifiers.shift=true
+    let key_bang = Keystroke {
+        modifiers: Modifiers::none(),
+        key: "!".to_owned(),
+        key_char: Some("!".to_owned()),
+    };
+    let KeyDispatchOutcome::RemoteEvents(bang_down) =
+        bridge.on_key_down(&key_bang, AccessMode::FullControl, true, false)
+    else {
+        panic!("Shift+1 应发往远端");
+    };
+    assert!(matches!(
+        bang_down.as_slice(),
+        [ReliableInputEvent::Key {
+            state: KeyState::Pressed,
+            modifiers,
+            ..
+        }] if modifiers.contains(ModifierFlags::SHIFT)
+    ));
+    let Some(ReliableInputEvent::Key {
+        state: KeyState::Released,
+        modifiers: bang_up_mods,
+        ..
+    }) = bridge.on_key_up(&key_bang, AccessMode::FullControl)
+    else {
+        panic!("Shift+1 抬起应成对释放");
+    };
+    assert!(bang_up_mods.contains(ModifierFlags::SHIFT));
+
+    // 松开 Shift 后普通按键不再携带 SHIFT
+    let _ = bridge.on_modifiers_changed_with_capslock(
+        Modifiers::none(),
+        false,
+        AccessMode::FullControl,
+    );
+    let plain_a = Keystroke {
+        modifiers: Modifiers::none(),
+        key: "a".to_owned(),
+        key_char: Some("a".to_owned()),
+    };
+    let KeyDispatchOutcome::RemoteEvents(plain_down) =
+        bridge.on_key_down(&plain_a, AccessMode::FullControl, true, false)
+    else {
+        panic!("普通 a 应发往远端");
+    };
+    assert!(matches!(
+        plain_down.as_slice(),
+        [ReliableInputEvent::Key {
+            state: KeyState::Pressed,
+            modifiers,
+            ..
+        }] if !modifiers.contains(ModifierFlags::SHIFT)
+    ));
+}

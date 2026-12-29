@@ -341,9 +341,11 @@ impl RemoteSessionView {
         ) {
             return;
         }
-        let events = self
-            .input_bridge
-            .on_modifiers_changed(event.modifiers, self.snapshot.access_mode);
+        let events = self.input_bridge.on_modifiers_changed_with_capslock(
+            event.modifiers,
+            event.capslock.on,
+            self.snapshot.access_mode,
+        );
         for item in events {
             let _ = self.bridge.send_reliable_input(item);
         }

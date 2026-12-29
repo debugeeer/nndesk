@@ -166,11 +166,18 @@ impl StandaloneAppWindowView {
         _: &mut Context<Self>,
     ) {
         let events = if self.interaction.accepts_input() {
-            self.keyboard
-                .on_modifiers_changed(event.modifiers, AccessMode::FullControl)
+            self.keyboard.on_modifiers_changed_with_capslock(
+                event.modifiers,
+                event.capslock.on,
+                AccessMode::FullControl,
+            )
         } else {
             self.keyboard
-                .on_modifiers_changed_release_only(event.modifiers, AccessMode::FullControl)
+                .on_modifiers_changed_release_only_with_capslock(
+                    event.modifiers,
+                    event.capslock.on,
+                    AccessMode::FullControl,
+                )
         };
         for event in events {
             self.send_key(event);
