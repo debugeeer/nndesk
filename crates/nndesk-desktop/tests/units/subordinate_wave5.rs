@@ -522,9 +522,10 @@ async fn await_bridge(bridge: JoinHandle<()>) {
         .expect("bridge 不应 panic");
 }
 
-/// 编码帧 sender 断开后，桌面端 blocking bridge 必须结束，不能靠 session cancel 才退出。
+/// 编码帧 sender 断开后，会话级唯一主屏 bridge 必须存活等待热切换或恢复安装新代次通道，
+/// 且在会话取消令牌触发后有界退出（避免运行器重建期间永久杀死主屏视频桥接泵）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn primary_video_bridge_exits_after_encoded_channel_disconnect() {
+async fn primary_video_bridge_stays_alive_after_disconnect_until_cancelled() {
     let peers = loopback_peers().await;
     let map = test_map();
     let (sender, receiver) = crossbeam_channel::bounded(1);
@@ -533,8 +534,13 @@ async fn primary_video_bridge_exits_after_encoded_channel_disconnect() {
     let cancel = CancellationToken::new();
     let mut tasks = Vec::new();
     super::spawn_primary_video_bridge(&peers.host, &map, &encoded_rx, &cancel, &mut tasks);
-    await_bridge(tasks.pop().expect("video bridge task")).await;
-    assert!(!cancel.is_cancelled());
+    let mut bridge = tasks.pop().expect("video bridge task");
+    let exited_early = tokio::time::timeout(Duration::from_millis(80), &mut bridge)
+        .await
+        .is_ok();
+    assert!(!exited_early, "旧编码通道断开后主屏桥接泵绝不能提前退出");
+    cancel.cancel();
+    await_bridge(bridge).await;
     peers.close().await;
 }
 

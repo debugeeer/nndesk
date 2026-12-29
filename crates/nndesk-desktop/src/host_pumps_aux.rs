@@ -74,6 +74,47 @@ pub(crate) struct DatagramRxArgs {
     pub cancel_dgram: CancellationToken,
 }
 
+/// 主屏 Plane 2 视频桥接核心循环；独立为泛型发送闭包以便确定性验证热切换与断连恢复竞态。
+///
+/// 设计约束与取舍：
+/// - 通道返回 `Disconnected` 时绝不 `break` 退出整条会话生命周期唯一的桥接线程；
+/// - 立即重新读取槽位代次：代次已推进则零休眠 `continue` 抢接新运行器帧流，
+///   代次未变则短休眠 10ms 后重查取消令牌与槽位，给恢复监控任务留出重建安装窗口；
+/// - 仅在 `video_bridge_cancel` 取消或底层发送端明确返回错误时退出。
+fn run_primary_video_bridge_loop<F>(
+    encoded_slot_bridge: Arc<Mutex<(Receiver<EncodedFrame>, u64)>>,
+    video_bridge_cancel: CancellationToken,
+    mut send_frame: F,
+) where
+    F: FnMut(EncodedFrame, u64) -> Result<(), AppError>,
+{
+    while !video_bridge_cancel.is_cancelled() {
+        let (rx, runner_generation) = encoded_slot_bridge
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(frame) => {
+                if let Err(err) = send_frame(frame, runner_generation) {
+                    debug!("被控端发送视频帧结束：{err}");
+                    break;
+                }
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                let current_gen = encoded_slot_bridge
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .1;
+                if current_gen != runner_generation {
+                    continue;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
 /// 生成桌面被控端主屏 Plane 2 零拷贝视频入队泵；光标由共享邮箱泵独立驱动。
 pub(crate) fn spawn_primary_video_bridge(
     peer: &Arc<IrohPeerTransport>,
@@ -87,27 +128,18 @@ pub(crate) fn spawn_primary_video_bridge(
     let peer_video = Arc::clone(peer);
     let seq_video = subordinate_runners.clone();
     tasks.push(tokio::task::spawn_blocking(move || {
-        while !video_bridge_cancel.is_cancelled() {
-            let (rx, runner_generation) = encoded_slot_bridge
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
-            match rx.recv_timeout(Duration::from_millis(25)) {
-                Ok(frame) => {
-                    if let Err(err) = seq_video.send_sequenced_video_frame_owned(
-                        &peer_video,
-                        frame.header,
-                        frame.payload,
-                        runner_generation,
-                    ) {
-                        debug!("被控端发送视频帧结束：{err}");
-                        break;
-                    }
-                }
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-            }
-        }
+        run_primary_video_bridge_loop(
+            encoded_slot_bridge,
+            video_bridge_cancel,
+            |frame, runner_generation| {
+                seq_video.send_sequenced_video_frame_owned(
+                    &peer_video,
+                    frame.header,
+                    frame.payload,
+                    runner_generation,
+                )
+            },
+        );
     }));
 }
 
@@ -2305,3 +2337,7 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
         }
     })
 }
+
+#[cfg(test)]
+#[path = "../tests/suites/primary_video_bridge.rs"]
+mod primary_video_bridge_tests;

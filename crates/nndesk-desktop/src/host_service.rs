@@ -314,9 +314,11 @@ impl HostRuntimeService {
             service_adopt_patch_builder: StdMutex::new(None),
         });
 
-        let svc_for_loop = Arc::clone(&service);
+        let svc_weak = Arc::downgrade(&service);
+        let endpoint_for_loop = Arc::clone(&service.deps.endpoint);
+        let cancel_for_loop = service.cancel.clone();
         let handle = runtime.spawn(async move {
-            svc_for_loop.run_accept_loop().await;
+            HostRuntimeService::run_accept_loop(svc_weak, endpoint_for_loop, cancel_for_loop).await;
         });
         if let Ok(mut guard) = service.accept_task.try_lock() {
             *guard = Some(handle);
@@ -354,15 +356,19 @@ impl HostRuntimeService {
         })
     }
 
-    /// 持续接受 Iroh 入站 `nndesk/1` 连接，并在独立任务内执行鉴权与会话媒体泵。
-    async fn run_accept_loop(self: Arc<Self>) {
+    /// 持续接受 Iroh 入站 `nndesk/1` 连接；仅持 `Weak<Self>` 避免 `accept_task -> Arc<Self> -> accept_task` 强引用环。
+    async fn run_accept_loop(
+        weak_self: std::sync::Weak<Self>,
+        endpoint: Arc<IrohTransportEndpoint>,
+        cancel: CancellationToken,
+    ) {
         loop {
             let peer = tokio::select! {
-                _ = self.cancel.cancelled() => break,
-                accepted = self.deps.endpoint.accept_peer() => match accepted {
+                _ = cancel.cancelled() => break,
+                accepted = endpoint.accept_peer() => match accepted {
                     Ok(peer) => Arc::new(peer),
                     Err(err) => {
-                        if self.cancel.is_cancelled() || self.deps.endpoint.is_closed() {
+                        if cancel.is_cancelled() || endpoint.is_closed() {
                             break;
                         }
                         warn!("被控端接受入站连接失败：{err}");
@@ -372,14 +378,14 @@ impl HostRuntimeService {
                 }
             };
 
-            let svc = Arc::clone(&self);
+            let Some(svc) = weak_self.upgrade() else {
+                break;
+            };
+            let svc_for_task = Arc::clone(&svc);
             let task = tokio::spawn(async move {
-                svc.handle_accepted_peer(peer).await;
+                svc_for_task.handle_accepted_peer(peer).await;
             });
-            let mut tasks = self
-                .accepted_tasks
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let mut tasks = svc.accepted_tasks.lock().unwrap_or_else(|p| p.into_inner());
             tasks.retain(|handle| !handle.is_finished());
             tasks.push(task);
         }
@@ -497,10 +503,16 @@ impl HostRuntimeService {
                     old.shutdown(ShutdownDeadline::from_timeout(SESSION_RECLAIM_TIMEOUT))
                         .await;
                 }
-                let svc_reap = Arc::clone(&self);
+                let svc_weak = Arc::downgrade(&self);
+                let host_cancel = self.cancel.clone();
                 tokio::spawn(async move {
-                    reclaim_notify.cancelled().await;
-                    svc_reap.reclaim_session(sid).await;
+                    tokio::select! {
+                        _ = host_cancel.cancelled() => return,
+                        _ = reclaim_notify.cancelled() => {}
+                    }
+                    if let Some(svc_reap) = svc_weak.upgrade() {
+                        svc_reap.reclaim_session(sid).await;
+                    }
                 });
             }
             Err(err) => {
@@ -668,5 +680,36 @@ impl HostRuntimeService {
         let orch_res = self.deps.orchestrator.shutdown_all(deadline).await;
         let security_res = self.deps.system_control.reconcile_security_resources();
         orch_res.and(security_res)
+    }
+}
+
+impl Drop for HostRuntimeService {
+    fn drop(&mut self) {
+        // 同步非阻塞地取消监听并中止全部后台任务与活跃会话（严禁调用 block_on / block_in_place），
+        // 避免未显式调用 shutdown() 时泄漏线程或阻塞 current_thread 运行时析构。
+        self.cancel.cancel();
+        if let Ok(mut accept_guard) = self.accept_task.try_lock()
+            && let Some(handle) = accept_guard.take()
+        {
+            handle.abort();
+        }
+        {
+            let mut tasks = self
+                .accepted_tasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for handle in tasks.drain(..) {
+                handle.abort();
+            }
+        }
+        self.starting_peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        if let Ok(mut sessions_guard) = self.active_sessions.try_lock() {
+            for (_, session) in sessions_guard.drain() {
+                session.cancel_and_abort_for_drop();
+            }
+        }
     }
 }

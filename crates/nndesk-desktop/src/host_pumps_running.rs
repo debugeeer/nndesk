@@ -195,6 +195,18 @@ impl RunningHostSession {
         self.shutdown_inner(deadline, false).await;
     }
 
+    /// 供宿主 `Drop` 在同步上下文中快速终止单会话：
+    /// 取消全部子令牌并 `abort()` 全部后台任务（严禁调用 `block_on` / `block_in_place`），
+    /// 随后析构字段时由 `HostMediaRunner::drop` 回收底层采集/编码线程。
+    pub(crate) fn cancel_and_abort_for_drop(self) {
+        self.cancel.cancel();
+        self.reclaim_notify.cancel();
+        self.webrtc_slot.shutdown();
+        for handle in self.tasks {
+            handle.abort();
+        }
+    }
+
     /// 统一内部停机序列：先取消全部协程与 WebRTC 槽位，再有序恢复音频/键鼠/防窥、媒体线程与后台任务。
     async fn shutdown_inner(self, deadline: ShutdownDeadline, active_client_exit: bool) {
         self.cancel.cancel();
