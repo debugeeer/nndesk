@@ -401,20 +401,29 @@ async fn headless_host_set_display_mode_auto_mounts_super_screen_and_handles_ele
     let (host, viewer_ep, transport) =
         start_headless_host_session(layout, Arc::clone(&vdd)).await?;
 
-    // 1. 验证 RequestInputElevation 即时返回结构化 EnableHostService 高权限确认
+    // 1. 验证 RequestInputElevation 跨平台回执：Windows 具备高权限确认受理，非 Windows 如实拒绝
     transport
         .send_control(&ControlMessage::RequestInputElevation)
         .await?;
-    let elev_detail = recv_matching_control(&transport, Duration::from_secs(3), |msg| match msg {
-        ControlMessage::SystemControlAck {
-            action: SystemControlKind::EnableHostService,
-            accepted: true,
-            detail,
-        } => Some(detail.unwrap_or_default()),
-        _ => None,
-    })
-    .await?;
-    assert_eq!(elev_detail, "被控端已运行于系统服务高权限模式");
+    let (elev_accepted, elev_detail) =
+        recv_matching_control(&transport, Duration::from_secs(3), |msg| match msg {
+            ControlMessage::SystemControlAck {
+                action: SystemControlKind::EnableHostService,
+                accepted,
+                detail,
+            } => Some((accepted, detail.unwrap_or_default())),
+            _ => None,
+        })
+        .await?;
+    assert_eq!(elev_accepted, cfg!(windows));
+    if cfg!(windows) {
+        assert_eq!(elev_detail, "被控端已运行于系统服务高权限模式");
+    } else {
+        assert!(
+            elev_detail.contains("非 Windows"),
+            "非 Windows 平台应明确返回原因，实际：{elev_detail}"
+        );
+    }
 
     // 2. 验证 SetDisplayMode(3840x2160, refresh_hz=0) 超物理屏上限自动回退独占超级屏
     transport
@@ -668,15 +677,23 @@ async fn headless_host_uipi_tracker_ignores_release_move_and_undispatched_and_fo
     transport
         .send_control(&ControlMessage::RequestInputElevation)
         .await?;
-    recv_matching_control(&transport, Duration::from_secs(3), |msg| match msg {
-        ControlMessage::SystemControlAck {
-            action: SystemControlKind::EnableHostService,
-            accepted: true,
-            ..
-        } => Some(()),
-        _ => None,
-    })
-    .await?;
+    let (elev_accepted, elev_detail) =
+        recv_matching_control(&transport, Duration::from_secs(3), |msg| match msg {
+            ControlMessage::SystemControlAck {
+                action: SystemControlKind::EnableHostService,
+                accepted,
+                detail,
+            } => Some((accepted, detail.unwrap_or_default())),
+            _ => None,
+        })
+        .await?;
+    assert_eq!(elev_accepted, cfg!(windows));
+    if !cfg!(windows) {
+        assert!(
+            elev_detail.contains("非 Windows"),
+            "非 Windows 平台应明确返回原因，实际：{elev_detail}"
+        );
+    }
     transport
         .send_control(&ControlMessage::InputReliable(
             ReliableInputEvent::MouseButton {
@@ -687,20 +704,31 @@ async fn headless_host_uipi_tracker_ignores_release_move_and_undispatched_and_fo
             },
         ))
         .await?;
-    let after_force_clear =
-        recv_matching_control(&transport, Duration::from_millis(250), |msg| match msg {
-            ControlMessage::SystemControlAck {
-                action: SystemControlKind::InputElevationRequired,
-                accepted: true,
-                ..
-            } => Some(()),
-            _ => None,
-        })
-        .await;
-    assert!(
-        after_force_clear.is_err(),
-        "force_clear 清除阻断后不应再发出多余的被动恢复 ACK"
-    );
+    let wait_timeout = if cfg!(windows) {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_secs(3)
+    };
+    let after_elevation_req = recv_matching_control(&transport, wait_timeout, |msg| match msg {
+        ControlMessage::SystemControlAck {
+            action: SystemControlKind::InputElevationRequired,
+            accepted: true,
+            ..
+        } => Some(()),
+        _ => None,
+    })
+    .await;
+    if cfg!(windows) {
+        assert!(
+            after_elevation_req.is_err(),
+            "force_clear 清除阻断后不应再发出多余的被动恢复 ACK"
+        );
+    } else {
+        assert!(
+            after_elevation_req.is_ok(),
+            "非 Windows 平台拒绝提权请求后不得调用 force_clear()，后续真实输入仍应发出被动恢复 ACK"
+        );
+    }
 
     let sd = ShutdownDeadline::from_timeout(Duration::from_secs(4));
     let _ = transport.close("test done", sd.as_instant()).await;
@@ -929,4 +957,65 @@ async fn headless_host_without_elevation_privilege_rejects_request_and_keeps_uip
     host.shutdown(sd).await?;
     viewer_ep.shutdown(sd.as_instant()).await?;
     Ok(())
+}
+
+/// 回归测试：在 `current_thread` Tokio 运行时上建立活跃无头会话后，
+/// 不调用 `host.shutdown()` 直接释放 `Arc<HeadlessHostRuntime>` 与运输句柄，
+/// 验证 `Weak` 断环与同步非 `block_on` `Drop` 不会 panic 且可在 3s 内退出运行时。
+#[test]
+fn headless_host_drop_without_shutdown_exits_current_thread_runtime_promptly() -> TestResult {
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let worker = std::thread::Builder::new()
+        .name("headless-drop-regression".to_owned())
+        .spawn(move || {
+            let outcome = (|| -> Result<(), String> {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|err| format!("创建 current_thread 运行时失败：{err}"))?;
+                let tmp = TempDir::new().map_err(|err| format!("创建临时目录失败：{err}"))?;
+                let layout = DataDirLayout::from_root(tmp.path())
+                    .map_err(|err| format!("初始化布局失败：{err}"))?;
+                let vdd = Arc::new(MockSuperScreenVdd::new(false));
+                let (host, viewer_ep, transport) = runtime
+                    .block_on(start_headless_host_session(layout, vdd))
+                    .map_err(|err| format!("启动会话失败：{err}"))?;
+                runtime.block_on(async {
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while host.active_session_count().await == 0 && Instant::now() < deadline {
+                        tokio::task::yield_now().await;
+                    }
+                    // 让已接纳任务完成最后的返回与 Arc 释放，避免误测尚未收尾的临时引用。
+                    for _ in 0..32 {
+                        tokio::task::yield_now().await;
+                    }
+                });
+                let weak_host = Arc::downgrade(&host);
+                // 刻意不调用 host.shutdown()，验证 Drop 同步取消/中止任务且不触发 block_on panic。
+                drop(transport);
+                drop(viewer_ep);
+                drop(host);
+                if weak_host.strong_count() != 0 {
+                    return Err(format!(
+                        "断开 accept/reclaim 循环引用后强引用仍未归零：{}",
+                        weak_host.strong_count()
+                    ));
+                }
+                let started = Instant::now();
+                runtime.shutdown_timeout(Duration::from_secs(3));
+                if started.elapsed() >= Duration::from_secs(3) {
+                    return Err("current_thread 运行时在 Drop 宿主后未能于 3s 内退出".to_owned());
+                }
+                Ok(())
+            })();
+            let _ = done_tx.send(outcome);
+        })?;
+
+    let result = done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .map_err(|_| "无头宿主未 shutdown 直接 Drop 回归测试超时卡死")?;
+    worker
+        .join()
+        .map_err(|_| "回归测试线程发生 panic（可能误在 Drop 中调用 block_on）")?;
+    result.map_err(Into::into)
 }
