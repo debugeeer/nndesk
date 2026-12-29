@@ -923,3 +923,84 @@ async fn exclusive_virtual_display_fence_blocks_concurrent_drift_and_keeps_input
         "独占虚拟屏接管 display_id=0 后输入拓扑缓存不得被污染"
     );
 }
+
+/// 回归测试（Issue #76）：确认桌面端虚拟屏超时预算大于 6s（>=20s），
+/// 且会话级 `in_flight` 守卫在超时后拒绝并发堆积并在原阻塞线程迟到完成后自动复位自愈。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_virtual_display_timeout_budget_and_in_flight_reentry_guard() {
+    use super::super::{VIRTUAL_DISPLAY_OP_TIMEOUT, run_virtual_display_blocking_bounded};
+    use std::sync::Condvar;
+
+    assert!(VIRTUAL_DISPLAY_OP_TIMEOUT > Duration::from_secs(6));
+    assert!(VIRTUAL_DISPLAY_OP_TIMEOUT >= Duration::from_secs(20));
+
+    let harness = build_harness().await;
+    let in_flight = Arc::clone(&harness.ctx.virtual_display_op_in_flight);
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let late_cleaned = Arc::new(Notify::new());
+
+    let gate_op = Arc::clone(&gate);
+    let cleanup_notify = Arc::clone(&late_cleaned);
+    let first = run_virtual_display_blocking_bounded(
+        "测试挂载",
+        Duration::from_millis(40),
+        Arc::clone(&in_flight),
+        Arc::clone(&harness.ctx.orchestrator),
+        move || {
+            let (lock, cv) = &*gate_op;
+            let mut release = lock.lock().expect("gate lock");
+            while !*release {
+                release = cv.wait(release).expect("gate wait");
+            }
+            Ok(())
+        },
+        Some(move || async move {
+            cleanup_notify.notify_one();
+        }),
+    )
+    .await;
+    assert!(first.is_err());
+    assert!(in_flight.load(Ordering::Acquire));
+
+    let second = run_virtual_display_blocking_bounded(
+        "测试挂载",
+        Duration::from_secs(1),
+        Arc::clone(&in_flight),
+        Arc::clone(&harness.ctx.orchestrator),
+        || Ok(()),
+        None::<fn() -> std::future::Ready<()>>,
+    )
+    .await;
+    assert_eq!(
+        second.as_ref().map_err(String::as_str),
+        Err("上一次虚拟屏操作仍在执行中，请稍候重试")
+    );
+
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().expect("gate lock") = true;
+        cv.notify_all();
+    }
+    tokio::time::timeout(Duration::from_secs(2), late_cleaned.notified())
+        .await
+        .expect("迟到完成必须触发清理回调");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while in_flight.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < deadline,
+            "in_flight 标记未在 watcher 结束后复位"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    let third = run_virtual_display_blocking_bounded(
+        "测试挂载",
+        Duration::from_secs(1),
+        Arc::clone(&in_flight),
+        Arc::clone(&harness.ctx.orchestrator),
+        || Ok(()),
+        None::<fn() -> std::future::Ready<()>>,
+    )
+    .await;
+    assert!(third.is_ok());
+}

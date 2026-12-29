@@ -183,6 +183,8 @@ pub(crate) struct ControlRxContext {
     pub cancel_ctrl: CancellationToken,
     pub reclaim_notify: CancellationToken,
     pub display_op_lock: AsyncMutex<()>,
+    /// 会话级虚拟屏阻塞驱动操作在途守卫：超时返回后阻止新请求继续向驱动堆积阻塞线程。
+    pub(crate) virtual_display_op_in_flight: Arc<AtomicBool>,
     pub runner_op_lock: Arc<AsyncMutex<()>>,
     /// 每会话发射互斥锁：串行化正常 Tracked ACK 发送与主动安全状态推送的采样/入队。
     pub(crate) security_ack_tx_lock: Arc<AsyncMutex<()>>,
@@ -257,6 +259,7 @@ impl From<ControlRxArgs> for ControlRxContext {
             cancel_ctrl: args.cancel_ctrl,
             reclaim_notify: args.reclaim_notify,
             display_op_lock: AsyncMutex::new(()),
+            virtual_display_op_in_flight: Arc::new(AtomicBool::new(false)),
             runner_op_lock: args.runner_op_lock,
             security_ack_tx_lock: Arc::new(AsyncMutex::new(())),
             proactive_push_mailbox: proactive_push::ProactiveSecurityMailbox::default(),
