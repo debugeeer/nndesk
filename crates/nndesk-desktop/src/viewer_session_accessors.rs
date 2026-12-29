@@ -221,6 +221,11 @@ impl LiveViewerSession {
         self.uac_warning.load(Ordering::Relaxed)
     }
 
+    /// 返回最近一次握手因会话槽位占用被拒绝时收到的结构化接管冲突详情（新连接开始后自动清空）。
+    pub fn last_takeover_conflict(&self) -> Option<nndesk_application::SessionTakeoverConflict> {
+        self.orchestrator.last_takeover_conflict()
+    }
+
     /// 返回当前只读会话快照：优先保护在途乐观 `UpdateProfile` 不被 240ms 轮询闪回覆盖，收到 `NegotiateStream` 后平滑对齐权威参数。
     pub fn snapshot(&self) -> ViewerSessionSnapshot {
         let mut snap = self.orchestrator.snapshot();

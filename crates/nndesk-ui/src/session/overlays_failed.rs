@@ -16,9 +16,10 @@ use gpui_kit::{
     px,
 };
 use nndesk_application::{
-    is_graphics_capture_unsupported_reason, is_windows_access_denied_reason,
-    strip_redundant_media_error_prefix,
+    SessionTakeoverConflict, is_graphics_capture_unsupported_reason,
+    is_windows_access_denied_reason, strip_redundant_media_error_prefix,
 };
+use nndesk_domain::SessionPhase;
 
 use crate::{session::RemoteSessionView, theme::ThemeTokens};
 
@@ -59,6 +60,11 @@ pub fn classify_failed_card_guidance(reason: &str) -> Option<&'static str> {
         || reason.contains("管理员")
     {
         return Some(crate::i18n::t("session.overlays.failed_guide_uipi"));
+    }
+    if reason.contains("已被您的另一台设备")
+        || (reason.contains("会话") && reason.contains("已被") && reason.contains("接管"))
+    {
+        return Some(crate::i18n::t("session.overlays.failed_guide_taken_over"));
     }
     if reason.contains("受信任设备免密接入") || reason.contains("TrustedPeerKey") {
         return Some(crate::i18n::t("session.overlays.failed_guide_trusted_peer"));
@@ -155,6 +161,52 @@ pub fn build_failed_card_presentation(reason: &str) -> FailedCardPresentation {
     }
 }
 
+/// 将结构化 `SessionTakeoverConflict` 提炼为冲突卡片展示模型（零 GPUI 依赖，便于独立单测）。
+pub fn build_takeover_conflict_presentation(
+    conflict: &SessionTakeoverConflict,
+) -> FailedCardPresentation {
+    let holder = conflict.holder_name.trim();
+    if conflict.takeover_allowed {
+        let summary = if holder.is_empty() {
+            crate::i18n::t("session.overlays.takeover_conflict_allowed_summary_unknown").to_owned()
+        } else {
+            crate::i18n::tf(
+                "session.overlays.takeover_conflict_allowed_summary",
+                &[("holder", holder)],
+            )
+        };
+        return FailedCardPresentation {
+            summary,
+            guidance: Some(crate::i18n::t(
+                "session.overlays.takeover_conflict_guidance",
+            )),
+            technical_detail: None,
+        };
+    }
+
+    let clean_reason = conflict.reason.trim();
+    let has_readable_reason = !clean_reason.is_empty() && !clean_reason.contains("SessionConflict");
+    let summary = if !holder.is_empty() {
+        let base = crate::i18n::tf(
+            "session.overlays.takeover_conflict_denied_summary",
+            &[("holder", holder)],
+        );
+        if has_readable_reason {
+            format!("{base}\n{clean_reason}")
+        } else {
+            base
+        }
+    } else {
+        build_failed_card_presentation(&conflict.reason).summary
+    };
+    let guidance = classify_failed_card_guidance(&conflict.reason);
+    FailedCardPresentation {
+        summary,
+        guidance,
+        technical_detail: None,
+    }
+}
+
 /// 构造用于一键复制的结构化连接失败诊断信息（方便用户直接粘贴反馈或排障）。
 pub fn build_failed_card_copy_text(title: &str, device_name: &str, raw_reason: &str) -> String {
     let clean = strip_redundant_media_error_prefix(raw_reason);
@@ -189,12 +241,29 @@ pub(super) fn render_failed_card(
         view.snapshot.last_error.clone().unwrap_or_else(|| {
             crate::i18n::t("session.overlays.failed_reason_fallback").to_owned()
         });
-    let model = build_failed_card_presentation(&raw_reason);
-    let copy_payload = build_failed_card_copy_text(title, &view.device_name, &raw_reason);
+    let takeover_conflict = (view.snapshot.phase == SessionPhase::Failed)
+        .then(|| view.bridge.last_takeover_conflict())
+        .flatten();
+    let allow_takeover = takeover_conflict
+        .as_ref()
+        .is_some_and(|conflict| conflict.takeover_allowed);
+    let card_title = if takeover_conflict.is_some() {
+        crate::i18n::t("session.overlays.takeover_conflict_title")
+    } else {
+        title
+    };
+    let model = match &takeover_conflict {
+        Some(conflict) => build_takeover_conflict_presentation(conflict),
+        None => build_failed_card_presentation(&raw_reason),
+    };
+    let copy_payload = build_failed_card_copy_text(card_title, &view.device_name, &raw_reason);
     let retrying = view.reconnect_in_flight;
-    let badge_bg = theme
-        .danger
-        .opacity(if theme.is_dark() { 0.16 } else { 0.10 });
+    let accent = if allow_takeover {
+        theme.warning
+    } else {
+        theme.danger
+    };
+    let badge_bg = accent.opacity(if theme.is_dark() { 0.16 } else { 0.10 });
 
     div()
         .id("session-failed-overlay")
@@ -239,7 +308,7 @@ pub(super) fn render_failed_card(
                                 .child(
                                     Icon::new(IconName::CircleAlert)
                                         .size(px(16.0))
-                                        .text_color(theme.danger),
+                                        .text_color(accent),
                                 ),
                         )
                         .child(
@@ -253,7 +322,7 @@ pub(super) fn render_failed_card(
                                         .text_size(theme.text_heading)
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.foreground)
-                                        .child(title),
+                                        .child(card_title),
                                 )
                                 .child(
                                     div()
@@ -351,7 +420,21 @@ pub(super) fn render_failed_card(
                                             );
                                         })),
                                 )
-                                .child(
+                                .child(if allow_takeover {
+                                    Button::new("session-failed-takeover")
+                                        .primary()
+                                        .small()
+                                        .disabled(retrying)
+                                        .label(if retrying {
+                                            crate::i18n::t("session.overlays.takeover_pending")
+                                        } else {
+                                            crate::i18n::t("session.overlays.takeover_confirm")
+                                        })
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.trigger_takeover_from_overlay(cx);
+                                        }))
+                                        .into_any_element()
+                                } else {
                                     Button::new("session-failed-retry")
                                         .primary()
                                         .small()
@@ -365,8 +448,9 @@ pub(super) fn render_failed_card(
                                         })
                                         .on_click(cx.listener(|view, _, _, cx| {
                                             view.trigger_reconnect_from_overlay(cx);
-                                        })),
-                                ),
+                                        }))
+                                        .into_any_element()
+                                }),
                         ),
                 ),
         )

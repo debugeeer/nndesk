@@ -374,6 +374,29 @@ impl SessionCommandBridge for DesktopSessionBridge {
         Ok(())
     }
 
+    fn last_takeover_conflict(&self) -> Option<nndesk_application::SessionTakeoverConflict> {
+        self.session.last_takeover_conflict()
+    }
+
+    fn reconnect_with_takeover(&self) -> Result<(), String> {
+        let session = Arc::clone(&self.session);
+        let reconnect_error = Arc::clone(&self.reconnect_error);
+        *reconnect_error.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        self.session.runtime.spawn(async move {
+            let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(25));
+            if let Err(err) = session
+                .reconnect_and_takeover("user confirmed session takeover", deadline)
+                .await
+            {
+                warn!("主控端显式接管重连失败：{err}");
+                *reconnect_error.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(format_manual_reconnect_failure(&err));
+                session.notify_all_session_windows();
+            }
+        });
+        Ok(())
+    }
+
     fn take_reconnect_error(&self) -> Option<String> {
         self.reconnect_error
             .lock()

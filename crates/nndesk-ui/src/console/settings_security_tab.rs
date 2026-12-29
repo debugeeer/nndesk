@@ -420,6 +420,43 @@ pub(super) fn render_security_tab(
                 .into_any_element(),
         ))
         .child(setting_row(
+            t("settings.security.allow_same_account_takeover_title"),
+            if prefs.allow_same_account_control {
+                t("settings.security.allow_same_account_takeover_desc")
+            } else {
+                t("settings.security.allow_same_account_takeover_desc_disabled")
+            },
+            true,
+            theme,
+            Switch::new("settings-allow-same-account-takeover")
+                .checked(settings.access_policy.allow_same_account_takeover)
+                .disabled(!prefs.allow_same_account_control)
+                .on_click(cx.listener(|view, checked: &bool, window, cx| {
+                    let enabled = *checked;
+                    if !view.commit_settings_change(
+                        |draft| draft.access_policy.allow_same_account_takeover = enabled,
+                        window,
+                        cx,
+                    ) {
+                        view.settings_draft
+                            .access_policy
+                            .allow_same_account_takeover = view
+                            .bridge
+                            .settings()
+                            .access_policy
+                            .allow_same_account_takeover;
+                        if let Some(err) = view.last_settings_error().map(str::to_owned) {
+                            view.show_notice(
+                                NoticeKind::Error,
+                                tf("settings.security.switch_failed", &[("err", err.as_str())]),
+                                cx,
+                            );
+                        }
+                    }
+                }))
+                .into_any_element(),
+        ))
+        .child(setting_row(
             t("settings.security.allow_incoming_title"),
             t("settings.security.allow_incoming_desc"),
             true,
