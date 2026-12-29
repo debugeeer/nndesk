@@ -62,6 +62,181 @@ pub const HOST_UNINSTALL_SERVICE_ARG: &str = "--uninstall-service";
 /// 托管标记文件当前 schema 版本号。
 pub const MANAGED_VDD_MARKER_SCHEMA_VERSION: u32 = 1;
 
+/// UAC 提权子进程向父进程回传最近一次运维诊断结果的文件名（位于 `%ProgramData%\nnDesk\`）。
+pub const ELEVATED_OP_DIAGNOSTIC_FILENAME: &str = "last-elevated-op.json";
+
+/// `extract_matching_elevated_error` 返回诊断文本的最大 Unicode 字符数，防止异常长错误淹没 UI 提示框。
+const MAX_ELEVATED_ERROR_CHARS: usize = 480;
+
+/// UAC 提权子进程（`nndesk-host.exe` 运维模式）回写给桌面普通用户父进程的结构化诊断记录。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ElevatedOpDiagnostic {
+    /// 执行该提权操作的子进程 PID（用于与 `GetProcessId` 精确核对，防止误读陈旧诊断）。
+    pub pid: u32,
+    /// 受控提权白名单 CLI 参数（如 `--install-service`、`--setup-vdd`）。
+    pub action: String,
+    /// 记录写入时的 Unix 毫秒时间戳。
+    pub timestamp_unix_ms: i64,
+    /// 运维操作是否成功完成。
+    pub ok: bool,
+    /// 失败时的中文可操作错误详情；成功时为 `None`。
+    pub error: Option<String>,
+}
+
+/// 解析跨进程提权诊断文件的默认路径。
+///
+/// Windows 下固定落于 `%ProgramData%\nnDesk\last-elevated-op.json`（缺失环境变量时回退 `C:\ProgramData`），
+/// 使提权子进程写入后普通用户父进程可按严格目录 ACL 只读回查失败原因；非 Windows 下仅返回临时目录占位路径。
+pub fn elevated_op_diagnostic_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("ProgramData")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        base.join("nnDesk").join(ELEVATED_OP_DIAGNOSTIC_FILENAME)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::temp_dir()
+            .join("nndesk")
+            .join(ELEVATED_OP_DIAGNOSTIC_FILENAME)
+    }
+}
+
+/// 将提权运维诊断记录原子写入指定路径（供正式逻辑与外部临时目录回归测试共用）。
+///
+/// 安全约束：Windows 下若目标文件或父目录已存在且为重解析点（符号链接/联接点），直接拒绝覆写以防提权进程误写敏感系统文件。
+pub fn write_elevated_op_diagnostic_to_path(
+    path: &Path,
+    pid: u32,
+    action: &str,
+    outcome: Result<(), &str>,
+) -> Result<(), InfraError> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+        };
+        use windows::core::PCWSTR;
+
+        let check_not_reparse = |candidate: &Path, label: &str| -> Result<(), InfraError> {
+            let wide: Vec<u16> = candidate
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            // SAFETY: `wide` 为以 NUL 结尾的 UTF-16 路径缓冲。
+            let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+            if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                return Err(InfraError::invalid_input(
+                    "diagnostic_path",
+                    format!("{label} {} 为重解析点，已拒绝写入", candidate.display()),
+                ));
+            }
+            Ok(())
+        };
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            check_not_reparse(parent, "诊断目录")?;
+        }
+        check_not_reparse(path, "诊断文件")?;
+    }
+
+    let diag = ElevatedOpDiagnostic {
+        pid,
+        action: action.to_owned(),
+        timestamp_unix_ms: chrono::Utc::now().timestamp_millis(),
+        ok: outcome.is_ok(),
+        error: outcome.err().map(str::to_owned),
+    };
+    let bytes = serde_json::to_vec_pretty(&diag).map_err(|err| InfraError::InvalidInput {
+        field: "elevated_op_diagnostic",
+        reason: format!("序列化提权运维诊断失败：{err}"),
+    })?;
+    crate::storage::atomic::atomic_write_file(path, &bytes)
+}
+
+/// 在提权子进程返回前尽力回写结构化诊断文件，供父进程精确还原真实失败原因。
+///
+/// 设计约束：
+/// - 仅在 `%ProgramData%\nnDesk` 根目录授予 `BUILTIN\Users` 非传播对象继承只读权限（`(A;OINP;FR;;;BU)(A;;FRFX;;;BU)`），
+///   保证普通用户可读根目录诊断文件且不会向子目录（包括未来未加 `D:P` 的子目录与 `host\`）传播任何 `BU` 继承 ACE；
+/// - 诊断落盘或 ACL 失败仅记录告警日志，绝不覆盖主业务返回结果。
+pub fn write_elevated_op_diagnostic(action: &str, outcome: Result<(), &str>) {
+    #[cfg(windows)]
+    {
+        let path = elevated_op_diagnostic_path();
+        if let Some(parent) = path.parent()
+            && let Err(err) = crate::platform::win_service::apply_sddl_dacl_to_directory_win(
+                parent,
+                "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OINP;FR;;;BU)(A;;FRFX;;;BU)",
+                "elevated_diag_dir_acl",
+            )
+        {
+            tracing::warn!(
+                path = %parent.display(),
+                %err,
+                "配置提权诊断目录 ACL 失败，父进程可能无法读取子进程诊断详情"
+            );
+        }
+        if let Err(err) =
+            write_elevated_op_diagnostic_to_path(&path, std::process::id(), action, outcome)
+        {
+            tracing::warn!(
+                path = %path.display(),
+                action,
+                %err,
+                "写入提权运维诊断文件失败（不影响主操作退出码）"
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (action, outcome);
+    }
+}
+
+/// 纯函数：从诊断 JSON 中提取与本次子进程 PID 和动作精确匹配的失败原因。
+///
+/// 安全与准确性约束：严格校验 `pid == expected_pid`、`action == expected_action` 与 `!ok`，
+/// 防止父进程在子进程提前崩溃未写文件时误展示上一次操作残留的旧错误；按字符边界安全截断至 480 字。
+pub fn extract_matching_elevated_error(
+    raw_json: &str,
+    expected_pid: u32,
+    expected_action: &str,
+) -> Option<String> {
+    let diag: ElevatedOpDiagnostic = serde_json::from_str(raw_json).ok()?;
+    if diag.pid != expected_pid || diag.action != expected_action || diag.ok {
+        return None;
+    }
+    let trimmed = diag.error?.trim().to_owned();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let truncated: String = trimmed.chars().take(MAX_ELEVATED_ERROR_CHARS).collect();
+    Some(truncated)
+}
+
+/// 纯函数：格式化提权运维子进程非零退出时的面向用户错误说明。
+///
+/// 若捕获到匹配的诊断详情则优先展示真实原因并附带退出码；否则区分 NTSTATUS 异常码（十六进制）与常规退出码。
+pub fn format_elevated_setup_exit_error(
+    action_arg: &str,
+    exit_code: u32,
+    diagnostic_error: Option<&str>,
+) -> String {
+    if let Some(detail) = diagnostic_error {
+        format!("{detail}（子进程退出码 {exit_code}）")
+    } else if exit_code >= 0x8000_0000 {
+        format!("驱动维护子进程（nndesk-host.exe {action_arg}）异常退出，状态码 0x{exit_code:08X}")
+    } else {
+        format!("驱动维护子进程（nndesk-host.exe {action_arg}）执行失败，退出码 {exit_code}")
+    }
+}
+
 /// 虚拟显示器驱动只读健康状态（供桌面设置页与 CLI 复用）。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum VirtualDisplayDriverHealth {
@@ -901,7 +1076,7 @@ mod win_ops {
             },
             System::{
                 LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
-                Threading::{GetExitCodeProcess, WaitForSingleObject},
+                Threading::{GetExitCodeProcess, GetProcessId, WaitForSingleObject},
             },
             UI::{
                 Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
@@ -914,10 +1089,11 @@ mod win_ops {
     use super::{
         BUILTIN_USERS_SID, DriverSetupAction, MANAGED_VDD_MARKER_SCHEMA_VERSION,
         MTT_VDD_CONFIG_DIR, MTT_VDD_DEFAULT_HARDWARE_ID, ManagedVddMarker,
-        NNDESK_MANAGED_VDD_MARKER_FILENAME, find_oem_inf_in_pnputil_enum,
-        find_steam_audio_driver_infs, is_valid_inf_filename, is_valid_oem_inf_name,
-        parse_inf_catalog_filename, parse_inf_root_hardware_id, parse_published_oem_inf,
-        resolve_host_exe_path_from, should_disable_idle_mtt_for_setup,
+        NNDESK_MANAGED_VDD_MARKER_FILENAME, elevated_op_diagnostic_path,
+        extract_matching_elevated_error, find_oem_inf_in_pnputil_enum,
+        find_steam_audio_driver_infs, format_elevated_setup_exit_error, is_valid_inf_filename,
+        is_valid_oem_inf_name, parse_inf_catalog_filename, parse_inf_root_hardware_id,
+        parse_published_oem_inf, resolve_host_exe_path_from, should_disable_idle_mtt_for_setup,
     };
     use crate::{
         error::InfraError,
@@ -1453,6 +1629,8 @@ mod win_ops {
             return Ok(());
         }
         let proc_guard = OwnedProcessHandle(exec_info.hProcess);
+        // SAFETY: `proc_guard.0` 为有效进程句柄，立刻捕获 PID 以便退出失败时与诊断文件精确核对。
+        let child_pid = unsafe { GetProcessId(proc_guard.0) };
         // SAFETY: 等待受控提权运维子进程退出（上限 120s），随后检查真实退出码。
         let wait_rc = unsafe { WaitForSingleObject(proc_guard.0, ELEVATED_SETUP_WAIT_MS) };
         if wait_rc != WAIT_OBJECT_0 {
@@ -1473,11 +1651,15 @@ mod win_ops {
             });
         }
         if exit_code != 0 {
+            let diag_error = fs::read_to_string(elevated_op_diagnostic_path())
+                .ok()
+                .and_then(|raw| extract_matching_elevated_error(&raw, child_pid, action.cli_arg()));
             return Err(InfraError::SystemControl {
                 action: "launch_elevated_host_driver_setup",
-                reason: format!(
-                    "驱动维护子进程（nndesk-host.exe {}）执行失败，退出码 {exit_code}",
-                    action.cli_arg()
+                reason: format_elevated_setup_exit_error(
+                    action.cli_arg(),
+                    exit_code,
+                    diag_error.as_deref(),
                 ),
             });
         }

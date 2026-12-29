@@ -112,51 +112,268 @@ pub fn query_windows_service_status(
     Ok(HostServiceRuntimeState::Unsupported)
 }
 
-/// 创建机器级系统服务数据目录并施加仅限 `SYSTEM` + `Administrators` 访问的 NTFS ACL（防止标准用户读取服务 Vault）。
+/// 等待 Windows 服务进入 `SERVICE_RUNNING` 的最大预算（吸收新装未签名二进制首跑杀软扫描耗时）。
 #[cfg(windows)]
-pub fn ensure_service_data_dir_acl(dir: &Path) -> Result<(), InfraError> {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
+const SERVICE_START_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const SYSTEM_SID_ACL: &str = "*S-1-5-18:(OI)(CI)F";
-    const ADMINS_SID_ACL: &str = "*S-1-5-32-544:(OI)(CI)F";
+/// 启动轮询时连续看到无错误码且未经历 `START_PENDING` 的 `SERVICE_STOPPED` 上限次数。
+const SERVICE_STOPPED_POLL_FAILURE_THRESHOLD: usize = 6;
 
-    std::fs::create_dir_all(dir)
-        .map_err(|err| InfraError::storage_io("创建系统服务数据目录", err))?;
+/// Windows 服务启动轮询单次采样判定结果。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ServiceStartPollOutcome {
+    /// 服务已进入 `SERVICE_RUNNING`。
+    Running,
+    /// 仍处于启动过渡或允许短暂观察的初始停止态。
+    Pending,
+    /// 启动失败或意外停止，附带可展示的诊断原因。
+    Failed { reason: String },
+}
 
-    let system_root = std::env::var_os("SystemRoot")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
-    let icacls_path = system_root.join("System32").join("icacls.exe");
-    let output = Command::new(&icacls_path)
-        .arg(dir)
-        .args(["/inheritance:r", "/grant:r", SYSTEM_SID_ACL, ADMINS_SID_ACL])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|err| InfraError::SystemControl {
-            action: "service_dir_acl",
-            reason: format!(
-                "调用 {} 锁定服务数据目录权限失败：{err}",
-                icacls_path.display()
-            ),
-        })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
+/// 纯函数：根据 SCM 返回的当前状态码与退出码判定本次服务启动轮询结果。
+///
+/// 设计原因：部分主机在 `StartServiceW` 返回成功后前几拍仍短暂汇报 `SERVICE_STOPPED`，
+/// 但若带有非零退出码、曾进入 `START_PENDING` 后退回停止态，或连续 6 拍滞留停止态，
+/// 则说明服务进程未能正常启动，应尽早失败返回具体退出码而非傻等满 20 秒超时。
+pub fn classify_service_start_poll(
+    service_name: &str,
+    state_code: u32,
+    win32_exit: u32,
+    service_specific_exit: u32,
+    saw_start_pending: bool,
+    consecutive_stopped_polls: usize,
+) -> ServiceStartPollOutcome {
+    const STATE_STOPPED: u32 = 1;
+    const STATE_START_PENDING: u32 = 2;
+    const STATE_RUNNING: u32 = 4;
+
+    match state_code {
+        STATE_RUNNING => ServiceStartPollOutcome::Running,
+        STATE_STOPPED => {
+            if win32_exit != 0
+                || service_specific_exit != 0
+                || saw_start_pending
+                || consecutive_stopped_polls >= SERVICE_STOPPED_POLL_FAILURE_THRESHOLD
+            {
+                ServiceStartPollOutcome::Failed {
+                    reason: format!(
+                        "Windows 服务 {service_name} 启动后意外停止（win32_exit={win32_exit}, service_exit={service_specific_exit}）"
+                    ),
+                }
+            } else {
+                ServiceStartPollOutcome::Pending
+            }
+        }
+        STATE_START_PENDING => ServiceStartPollOutcome::Pending,
+        _ => ServiceStartPollOutcome::Pending,
+    }
+}
+
+/// 纯函数：将 SCM 关键操作失败时的 Win32 错误码映射为面向排查的中文错误文案。
+///
+/// 针对桌面用户最常遇到的 `5`（拒绝访问）、`1072`（待删除挂起）与 `1053`（启动超时）
+/// 给出直接可执行的排查建议，其余错误码保留原始编号便于定位。
+pub fn format_service_win32_error(
+    stage: &str,
+    service_name: &str,
+    raw_code: u32,
+    detail: &str,
+) -> String {
+    match raw_code {
+        5 => format!(
+            "{stage} Windows 服务 {service_name} 失败（Win32=5，拒绝访问）：可能被安全软件（如 360/火绒/Defender）拦截，或 LocalSystem 无权访问自定义安装目录（{detail}）"
+        ),
+        1072 => format!(
+            "{stage} Windows 服务 {service_name} 失败（Win32=1072）：服务已被标记为删除，请关闭服务管理器（services.msc）/任务管理器或重启系统后重试（{detail}）"
+        ),
+        1053 => format!(
+            "{stage} Windows 服务 {service_name} 失败（Win32=1053）：服务启动响应超时，可能被安全软件拦截或系统高负载，请稍后重试（{detail}）"
+        ),
+        _ => format!("{stage} Windows 服务 {service_name} 失败（Win32={raw_code}）：{detail}"),
+    }
+}
+
+/// 从 `windows::core::Error` 或紧随调用捕获的 `GetLastError()` 中提取真实 Win32 错误码。
+#[cfg(windows)]
+fn extract_win32_error_code(err: &windows::core::Error, last_error: u32) -> u32 {
+    let hr = err.code().0 as u32;
+    if (hr & 0xFFFF_0000) == 0x8007_0000 {
+        hr & 0xFFFF
+    } else if last_error != 0 {
+        last_error
+    } else {
+        hr
+    }
+}
+
+/// 持有 `ConvertStringSecurityDescriptorToSecurityDescriptorW` 分配的安全描述符并确保释放。
+#[cfg(windows)]
+struct OwnedSecurityDescriptor(windows::Win32::Security::PSECURITY_DESCRIPTOR);
+
+#[cfg(windows)]
+impl Drop for OwnedSecurityDescriptor {
+    /// 离开作用域时成对释放本地堆安全描述符，避免任何早退路径内存泄漏。
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            // SAFETY: 句柄由 `ConvertStringSecurityDescriptorToSecurityDescriptorW` 分配且仅释放一次。
+            let _ = unsafe {
+                windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(
+                    self.0.0,
+                )))
+            };
+        }
+    }
+}
+
+/// 创建目录并以原生 Win32 安全 API 施加受保护的 SDDL DACL，避免派生 `icacls.exe` 触发延迟或安全软件拦截。
+///
+/// 安全约束：
+/// - 在写入 ACL 前校验目录并非重解析点（符号链接/联接点），防止借由目录链接篡改系统目录权限；
+/// - 使用 `DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION` 显式阻断父级权限继承；
+/// - 对非 NTFS 卷（`ERROR_INVALID_FUNCTION` / `ERROR_NOT_SUPPORTED`）与拒绝访问返回可操作的中文诊断。
+#[cfg(windows)]
+pub(crate) fn apply_sddl_dacl_to_directory_win(
+    dir: &Path,
+    sddl: &str,
+    action: &'static str,
+) -> Result<(), InfraError> {
+    use windows::Win32::{
+        Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_SUCCESS,
+            GetLastError,
+        },
+        Security::{
+            ACL,
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+                SE_FILE_OBJECT, SetNamedSecurityInfoW,
+            },
+            DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+            PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        },
+        Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+        },
+    };
+    use windows::core::{BOOL, PCWSTR, PWSTR};
+
+    use super::to_wide_null;
+
+    std::fs::create_dir_all(dir).map_err(|err| InfraError::storage_io("创建目标目录", err))?;
+
+    let mut dir_wide = to_wide_null(&dir.to_string_lossy());
+    // SAFETY: `dir_wide` 为以 NUL 结尾的 UTF-16 路径。
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(dir_wide.as_ptr())) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        let code = unsafe { GetLastError() }.0;
         return Err(InfraError::SystemControl {
-            action: "service_dir_acl",
+            action,
+            reason: format!("读取目录 {} 属性失败（Win32={code}）", dir.display()),
+        });
+    }
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return Err(InfraError::SystemControl {
+            action,
             reason: format!(
-                "配置服务数据目录 {} ACL 失败（exit={:?}）：{} {}",
-                dir.display(),
-                output.status.code(),
-                stdout.trim(),
-                stderr.trim()
+                "检测到目录 {} 为重解析点（符号链接或联接），已拒绝修改 ACL",
+                dir.display()
             ),
         });
     }
+
+    let sddl_wide = to_wide_null(sddl);
+    let mut raw_sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: `sddl_wide` 以 NUL 结尾，返回的安全描述符立即交给 RAII 守卫释放。
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl_wide.as_ptr()),
+            SDDL_REVISION_1,
+            &mut raw_sd,
+            None,
+        )
+    }
+    .map_err(|err| {
+        let last = unsafe { GetLastError() }.0;
+        let code = extract_win32_error_code(&err, last);
+        InfraError::SystemControl {
+            action,
+            reason: format!(
+                "解析目录 {} 的安全描述符 SDDL 失败（Win32={code}）：{err}",
+                dir.display()
+            ),
+        }
+    })?;
+    let sd_guard = OwnedSecurityDescriptor(raw_sd);
+
+    let mut dacl_present = BOOL::default();
+    let mut p_dacl: *mut ACL = std::ptr::null_mut();
+    let mut dacl_defaulted = BOOL::default();
+    // SAFETY: `sd_guard.0` 为有效自相对安全描述符，`p_dacl` 指针寿命受 `sd_guard` 覆盖。
+    unsafe {
+        GetSecurityDescriptorDacl(
+            sd_guard.0,
+            &mut dacl_present,
+            &mut p_dacl,
+            &mut dacl_defaulted,
+        )
+    }
+    .map_err(|err| {
+        let last = unsafe { GetLastError() }.0;
+        let code = extract_win32_error_code(&err, last);
+        InfraError::SystemControl {
+            action,
+            reason: format!(
+                "提取目录 {} 的 DACL 失败（Win32={code}）：{err}",
+                dir.display()
+            ),
+        }
+    })?;
+    if !dacl_present.as_bool() || p_dacl.is_null() {
+        return Err(InfraError::SystemControl {
+            action,
+            reason: format!("目录 {} 的 SDDL 安全描述符不包含有效 DACL", dir.display()),
+        });
+    }
+
+    // SAFETY: `dir_wide` 为可变 NUL 结尾路径缓冲，`p_dacl` 在 `sd_guard` 存活期间有效。
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            PWSTR(dir_wide.as_mut_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(p_dacl),
+            None,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        let reason = match status {
+            ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED => format!(
+                "配置目录 {} ACL 失败（Win32={}）：目标路径可能位于非 NTFS 卷或不支持目录 ACL 的文件系统",
+                dir.display(),
+                status.0
+            ),
+            ERROR_ACCESS_DENIED => format!(
+                "配置目录 {} ACL 失败（Win32={}，拒绝访问）：可能存在目录权限/所有权异常或被安全软件拦截",
+                dir.display(),
+                status.0
+            ),
+            _ => format!("配置目录 {} ACL 失败（Win32={}）", dir.display(), status.0),
+        };
+        return Err(InfraError::SystemControl { action, reason });
+    }
     Ok(())
+}
+
+/// 创建机器级系统服务数据目录并施加仅限 `SYSTEM` + `Administrators` 访问的 NTFS ACL（防止标准用户读取服务 Vault）。
+#[cfg(windows)]
+pub fn ensure_service_data_dir_acl(dir: &Path) -> Result<(), InfraError> {
+    apply_sddl_dacl_to_directory_win(
+        dir,
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+        "service_dir_acl",
+    )
 }
 
 /// 非 Windows 平台按常规目录创建处理。
@@ -199,14 +416,23 @@ pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Resul
             ChangeServiceConfig2W, ChangeServiceConfigW, CreateServiceW, OpenSCManagerW,
             OpenServiceW, QueryServiceStatus, SC_ACTION, SC_ACTION_RESTART, SC_MANAGER_CONNECT,
             SC_MANAGER_CREATE_SERVICE, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
-            SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW,
-            SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STOP_PENDING,
-            SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS, StartServiceW,
+            SERVICE_CHANGE_CONFIG, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_ERROR_NORMAL,
+            SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START,
+            SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STOP_PENDING, SERVICE_STOPPED,
+            SERVICE_WIN32_OWN_PROCESS, StartServiceW,
         },
     };
     use windows::core::{PCWSTR, PWSTR};
 
     use super::{ScHandleGuard, to_wide_null};
+
+    if !crate::platform::win_power_win32::is_current_process_elevated()? {
+        return Err(InfraError::PermissionDenied {
+            action: "install_service",
+            reason: "安装或启动后台系统服务需要管理员权限（请确认 UAC 授权或以管理员身份运行）"
+                .to_owned(),
+        });
+    }
 
     if let Some(root) = &config.config_root {
         ensure_service_data_dir_acl(root)?;
@@ -234,9 +460,18 @@ pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Resul
             SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE,
         )
     }
-    .map_err(|err| InfraError::InvalidInput {
-        field: "scm",
-        reason: format!("打开 Windows 服务管理器失败（请使用管理员权限运行）：{err}"),
+    .map_err(|err| {
+        let last = unsafe { GetLastError() }.0;
+        let code = extract_win32_error_code(&err, last);
+        InfraError::InvalidInput {
+            field: "scm",
+            reason: format_service_win32_error(
+                "打开 SCM 管理",
+                &config.service_name,
+                code,
+                &err.to_string(),
+            ),
+        }
     })?;
     let _scm_guard = ScHandleGuard(scm);
 
@@ -272,17 +507,27 @@ pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Resul
                     continue;
                 }
                 if err.code() == ERROR_SERVICE_EXISTS.to_hresult() || last == ERROR_SERVICE_EXISTS {
-                    // 已存在同名服务：立即以 `ScHandleGuard` 包装句柄并幂等校准配置，防止配置更新失败时泄漏句柄。
+                    // 已存在同名服务：按最小必需权限打开并立即交由 `ScHandleGuard` 包装，防止配置更新失败时泄漏句柄。
                     let existing = ScHandleGuard(
                         unsafe {
-                            OpenServiceW(scm, PCWSTR(service_name_w.as_ptr()), SERVICE_ALL_ACCESS)
+                            OpenServiceW(
+                                scm,
+                                PCWSTR(service_name_w.as_ptr()),
+                                SERVICE_QUERY_STATUS | SERVICE_CHANGE_CONFIG | SERVICE_START,
+                            )
                         }
-                        .map_err(|open_err| InfraError::InvalidInput {
-                            field: "service",
-                            reason: format!(
-                                "打开既有 Windows 服务 {} 失败：{open_err}",
-                                config.service_name
-                            ),
+                        .map_err(|open_err| {
+                            let open_last = unsafe { GetLastError() }.0;
+                            let code = extract_win32_error_code(&open_err, open_last);
+                            InfraError::InvalidInput {
+                                field: "service",
+                                reason: format_service_win32_error(
+                                    "打开既有",
+                                    &config.service_name,
+                                    code,
+                                    &open_err.to_string(),
+                                ),
+                            }
                         })?,
                     );
                     // SAFETY: 所有宽字符串均以 NUL 结尾且在调用期间存活。
@@ -301,18 +546,30 @@ pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Resul
                             PCWSTR(display_name_w.as_ptr()),
                         )
                     }
-                    .map_err(|cfg_err| InfraError::InvalidInput {
-                        field: "service",
-                        reason: format!(
-                            "更新 Windows 服务 {} 启动配置失败：{cfg_err}",
-                            config.service_name
-                        ),
+                    .map_err(|cfg_err| {
+                        let cfg_last = unsafe { GetLastError() }.0;
+                        let code = extract_win32_error_code(&cfg_err, cfg_last);
+                        InfraError::InvalidInput {
+                            field: "service",
+                            reason: format_service_win32_error(
+                                "更新启动配置",
+                                &config.service_name,
+                                code,
+                                &cfg_err.to_string(),
+                            ),
+                        }
                     })?;
                     break existing;
                 }
+                let code = extract_win32_error_code(&err, last.0);
                 return Err(InfraError::InvalidInput {
                     field: "service",
-                    reason: format!("注册 Windows 服务 {} 失败：{err}", config.service_name),
+                    reason: format_service_win32_error(
+                        "注册",
+                        &config.service_name,
+                        code,
+                        &err.to_string(),
+                    ),
                 });
             }
         }
@@ -415,45 +672,70 @@ pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Resul
                     if retry_err.code() != ERROR_SERVICE_ALREADY_RUNNING.to_hresult()
                         && retry_last != ERROR_SERVICE_ALREADY_RUNNING
                     {
+                        let code = extract_win32_error_code(&retry_err, retry_last.0);
                         return Err(InfraError::InvalidInput {
                             field: "service_start",
-                            reason: format!(
-                                "启动 Windows 服务 {} 失败：{retry_err}",
-                                config.service_name
+                            reason: format_service_win32_error(
+                                "重试启动",
+                                &config.service_name,
+                                code,
+                                &retry_err.to_string(),
                             ),
                         });
                     }
                 }
             }
         } else {
+            let code = extract_win32_error_code(&err, last.0);
             return Err(InfraError::InvalidInput {
                 field: "service_start",
-                reason: format!("启动 Windows 服务 {} 失败：{err}", config.service_name),
+                reason: format_service_win32_error(
+                    "启动",
+                    &config.service_name,
+                    code,
+                    &err.to_string(),
+                ),
             });
         }
     }
 
-    // 有界等待至多 8s 确认服务进入 `SERVICE_RUNNING`；若服务启动后立即退回 `SERVICE_STOPPED` 或超时未就绪则返回错误。
-    let start_deadline = Instant::now() + Duration::from_secs(8);
+    // 有界等待至多 20s 确认服务进入 `SERVICE_RUNNING`；若服务带错停止、启动后退回停止态或连续多拍滞留停止态则立即返回诊断错误。
+    let start_deadline = Instant::now() + SERVICE_START_WAIT_TIMEOUT;
     let mut saw_start_pending = false;
+    let mut consecutive_stopped_polls = 0usize;
     let mut last_state = SERVICE_STOPPED;
     while Instant::now() < start_deadline {
         let mut status = SERVICE_STATUS::default();
         if unsafe { QueryServiceStatus(service.0, &mut status) }.is_ok() {
             last_state = status.dwCurrentState;
-            if status.dwCurrentState == SERVICE_RUNNING {
-                return Ok(());
+            match status.dwCurrentState {
+                SERVICE_START_PENDING => {
+                    saw_start_pending = true;
+                    consecutive_stopped_polls = 0;
+                }
+                SERVICE_STOPPED => {
+                    consecutive_stopped_polls += 1;
+                }
+                _ => {
+                    consecutive_stopped_polls = 0;
+                }
             }
-            if status.dwCurrentState == SERVICE_START_PENDING {
-                saw_start_pending = true;
-            } else if status.dwCurrentState == SERVICE_STOPPED && saw_start_pending {
-                return Err(InfraError::InvalidInput {
-                    field: "service_start",
-                    reason: format!(
-                        "Windows 服务 {} 启动后意外停止（win32_exit={}）",
-                        config.service_name, status.dwWin32ExitCode
-                    ),
-                });
+            match classify_service_start_poll(
+                &config.service_name,
+                status.dwCurrentState.0,
+                status.dwWin32ExitCode,
+                status.dwServiceSpecificExitCode,
+                saw_start_pending,
+                consecutive_stopped_polls,
+            ) {
+                ServiceStartPollOutcome::Running => return Ok(()),
+                ServiceStartPollOutcome::Failed { reason } => {
+                    return Err(InfraError::InvalidInput {
+                        field: "service_start",
+                        reason,
+                    });
+                }
+                ServiceStartPollOutcome::Pending => {}
             }
         }
         std::thread::sleep(Duration::from_millis(150));
@@ -461,7 +743,7 @@ pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Resul
     Err(InfraError::InvalidInput {
         field: "service_start",
         reason: format!(
-            "等待 Windows 服务 {} 进入运行态超时（最后状态码：{:?}）",
+            "等待 Windows 服务 {} 进入运行态超时（20s，最后状态码：{:?}）",
             config.service_name, last_state
         ),
     })

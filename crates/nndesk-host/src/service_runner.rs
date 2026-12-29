@@ -10,12 +10,14 @@ use nndesk_application::{
     ports::{media::VirtualDisplayPort, storage::SecretVault},
 };
 use nndesk_infrastructure::{
-    DataDirLayout, EncryptedSecretVault, InfraError, LocalSealedKeyFileProvider,
+    DataDirLayout, EncryptedSecretVault, HOST_INSTALL_SERVICE_ARG, HOST_SETUP_STEAM_AUDIO_ARG,
+    HOST_SETUP_VDD_ARG, HOST_UNINSTALL_SERVICE_ARG, InfraError, LocalSealedKeyFileProvider,
     ServiceDispatchHooks, SystemVirtualDisplayPort, WindowsServiceConfig,
     WindowsSessionSupervisorBackend, create_audio_endpoint_port, create_persistent_terminal_port,
     ensure_service_data_dir_acl, find_bundled_vdd_dir, install_or_update_windows_service,
     run_windows_service_dispatcher, setup_bundled_vdd_driver, setup_steam_virtual_audio,
     uninstall_managed_vdd_driver, uninstall_windows_service, virtual_display_state_path,
+    write_elevated_op_diagnostic,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -84,7 +86,7 @@ pub fn execute_cli(options: HostCliOptions) -> Result<(), AppError> {
             println!("{}", format_usage());
             Ok(())
         }
-        HostRunMode::InstallService => {
+        HostRunMode::InstallService => run_and_record_elevated_op(HOST_INSTALL_SERVICE_ARG, || {
             let mut config = WindowsServiceConfig::for_current_exe(&options.service_name)?;
             let resolved_root = match options.config_root {
                 Some(root) => root,
@@ -101,27 +103,32 @@ pub fn execute_cli(options: HostCliOptions) -> Result<(), AppError> {
                 "Windows 宿主服务已安装并启动"
             );
             Ok(())
-        }
+        }),
         HostRunMode::UninstallService => {
-            uninstall_windows_service(&options.service_name)?;
-            cleanup_service_state_on_uninstall(&options);
-            info!(service = %options.service_name, "Windows 宿主服务已卸载");
-            Ok(())
+            run_and_record_elevated_op(HOST_UNINSTALL_SERVICE_ARG, || {
+                uninstall_windows_service(&options.service_name)?;
+                cleanup_service_state_on_uninstall(&options);
+                info!(service = %options.service_name, "Windows 宿主服务已卸载");
+                Ok(())
+            })
         }
         HostRunMode::SetupVdd { driver_dir } => {
-            let resolved_dir = match driver_dir {
-                Some(dir) => dir,
-                None => find_bundled_vdd_dir().ok_or_else(|| {
-                    AppError::from(InfraError::InvalidInput {
-                        field: "driver_dir",
-                        reason: "未在安装目录同级 drivers\\vdd 下找到随包虚拟显示器驱动".to_owned(),
-                    })
-                })?,
-            };
-            let summary = setup_bundled_vdd_driver(&resolved_dir)?;
-            info!(driver_dir = %resolved_dir.display(), %summary, "虚拟显示器驱动安装/修复完成");
-            println!("{summary}");
-            Ok(())
+            run_and_record_elevated_op(HOST_SETUP_VDD_ARG, || {
+                let resolved_dir = match driver_dir {
+                    Some(dir) => dir,
+                    None => find_bundled_vdd_dir().ok_or_else(|| {
+                        AppError::from(InfraError::InvalidInput {
+                            field: "driver_dir",
+                            reason: "未在安装目录同级 drivers\\vdd 下找到随包虚拟显示器驱动"
+                                .to_owned(),
+                        })
+                    })?,
+                };
+                let summary = setup_bundled_vdd_driver(&resolved_dir)?;
+                info!(driver_dir = %resolved_dir.display(), %summary, "虚拟显示器驱动安装/修复完成");
+                println!("{summary}");
+                Ok(())
+            })
         }
         HostRunMode::UninstallVdd => {
             let summary = uninstall_managed_vdd_driver()?;
@@ -130,10 +137,12 @@ pub fn execute_cli(options: HostCliOptions) -> Result<(), AppError> {
             Ok(())
         }
         HostRunMode::SetupSteamAudio => {
-            let summary = setup_steam_virtual_audio()?;
-            info!(%summary, "Steam 虚拟音频驱动启用流程完成");
-            println!("{summary}");
-            Ok(())
+            run_and_record_elevated_op(HOST_SETUP_STEAM_AUDIO_ARG, || {
+                let summary = setup_steam_virtual_audio()?;
+                info!(%summary, "Steam 虚拟音频驱动启用流程完成");
+                println!("{summary}");
+                Ok(())
+            })
         }
         HostRunMode::RunConsole => run_headless_until_signal(options, None, None, false),
         HostRunMode::RunWorker {
@@ -392,9 +401,6 @@ fn run_headless_until_signal(
 
 fn run_windows_service_mode(options: HostCliOptions) -> Result<(), AppError> {
     let layout = resolve_layout(&options)?;
-    if !options.loopback_only {
-        let _ = ensure_service_data_dir_acl(layout.root());
-    }
     let exe_path = std::env::current_exe()
         .map_err(|err| AppError::from(InfraError::storage_io("获取服务可执行路径", err)))?;
     let mut base_worker_args = vec![
@@ -414,15 +420,9 @@ fn run_windows_service_mode(options: HostCliOptions) -> Result<(), AppError> {
     ));
     let vdisp_state_path = virtual_display_state_path(layout.root());
     let sys_vdisp = Arc::new(SystemVirtualDisplayPort::with_state_file(vdisp_state_path));
-    if !options.loopback_only
-        && let Err(err) = sys_vdisp.startup_self_heal()
-    {
-        warn!("无头被控端启动自检还原历史虚拟显示器状态失败：{err}");
-    }
     let virtual_display: Arc<dyn VirtualDisplayPort> =
         Arc::clone(&sys_vdisp) as Arc<dyn VirtualDisplayPort>;
     let audio_endpoint = create_audio_endpoint_port(layout.root());
-    let _ = audio_endpoint.recover_stale_endpoint_on_startup();
     let helper_spawner: Arc<dyn TerminalHelperSpawner> = Arc::new(
         WindowsTerminalHelperSpawner::new(exe_path, layout.root().to_path_buf()),
     );
@@ -441,6 +441,9 @@ fn run_windows_service_mode(options: HostCliOptions) -> Result<(), AppError> {
     let stop_trigger = stop_cancel.clone();
     let wake_handle = supervisor.wake_handle();
     let supervisor_for_body = Arc::clone(&supervisor);
+    let layout_root_for_body = layout.root().to_path_buf();
+    let loopback_only = options.loopback_only;
+    let sys_vdisp_for_body = Arc::clone(&sys_vdisp);
     let vdisp_for_body = Arc::clone(&virtual_display);
     let audio_for_body = Arc::clone(&audio_endpoint);
 
@@ -456,8 +459,23 @@ fn run_windows_service_mode(options: HostCliOptions) -> Result<(), AppError> {
             wake_handle.notify_one();
         }),
         run_body: Box::new(move || {
-            let _restore_guard =
-                VirtualDisplayRestoreGuard::new(vdisp_for_body).with_audio_endpoint(audio_for_body);
+            let _restore_guard = VirtualDisplayRestoreGuard::new(vdisp_for_body)
+                .with_audio_endpoint(Arc::clone(&audio_for_body));
+            // 将 ACL 校验、虚拟屏自愈与音频恢复移入 `run_body`（`SERVICE_RUNNING` 之后），
+            // 确保 SCM 启动握手零磁盘/显示/子进程阻塞，根治 1053 启动超时竞态。
+            if !loopback_only {
+                if let Err(err) = ensure_service_data_dir_acl(&layout_root_for_body) {
+                    warn!(
+                        path = %layout_root_for_body.display(),
+                        %err,
+                        "服务运行体校准机器级数据目录 ACL 失败"
+                    );
+                }
+                if let Err(err) = sys_vdisp_for_body.startup_self_heal() {
+                    warn!("无头被控端启动自检还原历史虚拟显示器状态失败：{err}");
+                }
+            }
+            let _ = audio_for_body.recover_stale_endpoint_on_startup();
             let rt = build_tokio_runtime().map_err(|err| InfraError::InvalidInput {
                 field: "tokio_runtime",
                 reason: err.to_string(),
@@ -474,6 +492,22 @@ fn run_windows_service_mode(options: HostCliOptions) -> Result<(), AppError> {
         error!("Windows SCM 服务运行异常：{err}");
         AppError::from(err)
     })
+}
+
+/// 执行受控提权运维操作并在返回前统一回写诊断文件，确保父进程能精准还原真实失败原因。
+fn run_and_record_elevated_op(
+    action_arg: &str,
+    op: impl FnOnce() -> Result<(), AppError>,
+) -> Result<(), AppError> {
+    let outcome = op();
+    match &outcome {
+        Ok(()) => write_elevated_op_diagnostic(action_arg, Ok(())),
+        Err(err) => {
+            let detail = err.to_string();
+            write_elevated_op_diagnostic(action_arg, Err(&detail));
+        }
+    }
+    outcome
 }
 
 fn build_tokio_runtime() -> Result<tokio::runtime::Runtime, AppError> {
