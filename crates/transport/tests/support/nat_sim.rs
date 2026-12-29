@@ -8,7 +8,7 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -78,7 +78,8 @@ struct State {
     seed: u64,
 }
 
-/// 单侧 NAT 网关：客户端套接字绑定 127.0.0.1，出口套接字绑定专属 127/8 公网 IP。
+/// 单侧 NAT 网关：客户端套接字绑定 127.0.0.1；出口套接字优先使用专属 127/8 子网 IP，
+/// 在环回仅配置 127.0.0.1 的平台（如默认 macOS）回退至共享 127.0.0.1 并以独立端口区分网关。
 pub struct Gateway {
     kind: NatKind,
     public_ip: Ipv4Addr,
@@ -88,8 +89,27 @@ pub struct Gateway {
     delivered: AtomicU64,
 }
 
-/// 生成当前测试独占的 127/8 子网，避免并行测试的固定端口互相干扰。
+/// 探测当前系统环回网卡是否支持绑定非 127.0.0.1 的 127/8 子网别名。
+///
+/// macOS 的 lo0 默认仅配置 127.0.0.1，绑定 127.20.x.y 会直接返回 EADDRNOTAVAIL；
+/// 使用 OnceLock 缓存一次探测结果，避免重复创建临时套接字或改变分配语义。
+fn loopback_subnet_supported() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        std::net::UdpSocket::bind(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(127, 20, 40, 1)),
+            0,
+        ))
+        .is_ok()
+    })
+}
+
+/// 生成当前测试独占的 127/8 子网，避免并行测试的固定端口互相干扰；
+/// 平台不支持 127/8 子网别名时回退至共享 127.0.0.1，由独立 UDP 端口隔离网关。
 fn next_public_pair() -> (Ipv4Addr, Ipv4Addr) {
+    if !loopback_subnet_supported() {
+        return (Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST);
+    }
     let pair = NEXT_SUBNET.fetch_add(1, Ordering::Relaxed);
     let subnet = 40 + (pair % 180) as u8;
     let third = 20 + (pair / 180) as u8;
@@ -151,6 +171,16 @@ impl Gateway {
     pub async fn new(kind: NatKind, seed: u64) -> Self {
         let (left, right) = next_public_pair();
         let public_ip = if seed & 1 == 0 { left } else { right };
+        Self::new_with_ip(kind, seed, public_ip).await
+    }
+
+    /// 强制以 127.0.0.1 作为出口公网 IP 构造网关，供不支持 127/8 别名的回退路径做确定性回归验证。
+    pub async fn new_on_localhost_for_test(kind: NatKind, seed: u64) -> Self {
+        Self::new_with_ip(kind, seed, Ipv4Addr::LOCALHOST).await
+    }
+
+    /// 使用指定出口公网 IP 绑定 slot 0 并初始化映射表；alias 模式仅偏移通告 IP 而不实际绑定。
+    async fn new_with_ip(kind: NatKind, seed: u64, public_ip: Ipv4Addr) -> Self {
         let advertised_ip = if matches!(kind, NatKind::Alias) {
             Ipv4Addr::new(
                 public_ip.octets()[0],

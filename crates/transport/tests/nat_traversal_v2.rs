@@ -258,7 +258,8 @@ fn stun_profile_separates_mapping_from_filtering_and_detects_jittered_strides() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn predictable_apdm_strides_succeed_against_stable_eim() {
     for (case, stride, jitter) in [(0_u64, 2_i32, 1_u16), (1, 16, 2)] {
-        let base = 40_000_u16 + case as u16 * 1000;
+        // 基址避开 dual_predictable_apdm（40_000/41_000/44_000/45_000）与临时端口段，防止回退 127.0.0.1 并行时撞端口。
+        let base = 30_000_u16 + case as u16 * 1000;
         let left = Arc::new(Gateway::new(NatKind::Full, 100 + case).await);
         let right = Arc::new(
             Gateway::new(
@@ -879,4 +880,70 @@ fn is_nominated_pong(bytes: &[u8], nonce: u64, key: &[u8; 32]) -> bool {
     use nndesk_transport::oob_punch_wire::{PunchKind, decode_punch_packet};
     decode_punch_packet(bytes, nonce, key)
         .is_some_and(|packet| packet.kind == PunchKind::Pong && packet.seq & 0x8000 != 0)
+}
+
+/// 验证 127.0.0.1 共享 IP 回退路径（macOS 默认 lo0 仅绑定 127.0.0.1）下，
+/// Alias 认证 peer-reflexive 打洞与转发以及 ApdmStride 预留映射均无端口冲突。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn localhost_fallback_supports_alias_and_apdm_stride_without_subnet_aliases() {
+    let left = Arc::new(Gateway::new_on_localhost_for_test(NatKind::Full, 1101).await);
+    let right = Arc::new(Gateway::new_on_localhost_for_test(NatKind::Alias, 1100).await);
+    assert_eq!(left.public_ip(), Ipv4Addr::LOCALHOST);
+    assert_eq!(right.public_ip(), Ipv4Addr::LOCALHOST);
+    assert_ne!(
+        right.advertised().ip(),
+        IpAddr::V4(right.public_ip()),
+        "alias 模式在 127.0.0.1 回退下仍须通告未绑定的偏移公网 IP"
+    );
+    let ids = identities();
+    let left_cfg = config(1103, 0, &right, &ids.0, &ids.1, PunchMode::ConeDirect);
+    let right_cfg = config(1103, 1, &left, &ids.1, &ids.0, PunchMode::ConeDirect);
+    let (l, r) = run_punch(
+        left.clone(),
+        right.clone(),
+        vec![client_socket().await],
+        vec![client_socket().await],
+        left_cfg,
+        right_cfg,
+    )
+    .await;
+    let (l, r) = (l.unwrap(), r.unwrap());
+    assert_eq!(l.remote_addr.ip(), IpAddr::V4(right.public_ip()));
+    assert_eq!(r.remote_addr.ip(), IpAddr::V4(left.public_ip()));
+    assert!(l.remote_addr.port() != 0 && r.remote_addr.port() != 0);
+    timeout(
+        Duration::from_secs(5),
+        sidecar_roundtrip(left, right, [l, r], ids, Duration::from_secs(4)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // 基址 36_000 与本文件其余步长用例（30_000..32_000、40_000..46_000）及临时端口段完全错开。
+    let stride = Gateway::new_on_localhost_for_test(
+        NatKind::ApdmStride {
+            base: 36_000,
+            stride: 4,
+            jitter: 1,
+        },
+        1102,
+    )
+    .await;
+    assert_eq!(stride.public_ip(), Ipv4Addr::LOCALHOST);
+    stride.reserve_observations(4);
+    let observed: Vec<u16> = (0..4).map(|index| stride.planned_port(index)).collect();
+    assert!(
+        observed.windows(2).all(|pair| pair[0] < pair[1]),
+        "步长预留端口应严格递增：{observed:?}"
+    );
+    for (index, port) in observed.iter().enumerate() {
+        let err = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, *port)))
+            .expect_err("已预留槽位应真实占用 127.0.0.1 端口");
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::AddrInUse,
+            "index={index} port={port} 未如预期占用"
+        );
+    }
+    assert!(stride.planned_port(4) > observed[3]);
 }

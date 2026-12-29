@@ -136,6 +136,12 @@ async fn shared_nat_variants_produce_bounded_observation_ports() {
         assert_ne!(gateway.planned_port(0), 0);
         assert_ne!(gateway.planned_port(1), 0);
     }
+    let localhost = Gateway::new_on_localhost_for_test(NatKind::Alias, 9020).await;
+    assert_eq!(localhost.public_ip(), Ipv4Addr::LOCALHOST);
+    assert_ne!(
+        localhost.advertised().ip(),
+        IpAddr::V4(localhost.public_ip())
+    );
 }
 
 /// 实际 STUN 样本、分类器与领域预测必须对映射端口使用同一奇偶语义。
