@@ -662,10 +662,8 @@ impl HostSessionOrchestrator {
             });
         let mut guard = self.state.lock().expect("host state mutex poisoned");
         if let Some(hardware) = &hardware {
-            let single_same_peer = replaced.len() == 1
-                && guard.sessions.get(&replaced[0]).is_some_and(|owner| {
-                    owner.record.peer_endpoint == incoming.record.peer_endpoint
-                });
+            let single_same_peer =
+                guard.is_single_same_peer_replacement(replaced, &incoming.record.peer_endpoint);
             if guard.keep_virtual_displays_on_disconnect
                 && incoming.record.is_desktop_video_session()
                 && (replaced.is_empty() || single_same_peer)
@@ -754,7 +752,10 @@ impl HostSessionOrchestrator {
         by_client_name: &str,
         deadline: ShutdownDeadline,
     ) {
-        use nndesk_protocol::{ControlMessage, FEAT_SAME_ACCOUNT_TAKEOVER};
+        use nndesk_protocol::{
+            ControlMessage, FEAT_SAME_ACCOUNT_TAKEOVER, MAX_TAKEOVER_NAME_BYTES,
+            truncate_utf8_bytes,
+        };
 
         for stale in evicted {
             let is_cross_peer = stale.record.peer_endpoint != *incoming_peer;
@@ -762,6 +763,7 @@ impl HostSessionOrchestrator {
                 .as_instant()
                 .min(Instant::now() + SUPERSEDED_TRANSPORT_CLOSE_BUDGET);
             if is_cross_peer {
+                let by_client_name = truncate_utf8_bytes(by_client_name, MAX_TAKEOVER_NAME_BYTES);
                 let reason = format!("会话已被您的另一台设备（{by_client_name}）接管");
                 let supports_takeover = stale
                     .peer_capabilities_ext
@@ -769,13 +771,11 @@ impl HostSessionOrchestrator {
                     .is_some_and(|ext| (ext.feature_bits & FEAT_SAME_ACCOUNT_TAKEOVER) != 0);
                 let notice = if supports_takeover {
                     ControlMessage::SessionTakenOver {
-                        by_client_name: by_client_name.to_owned(),
-                        reason: reason.clone(),
+                        by_client_name,
+                        reason,
                     }
                 } else {
-                    ControlMessage::SessionClosing {
-                        reason: reason.clone(),
-                    }
+                    ControlMessage::SessionClosing { reason }
                 };
                 let _ = tokio::time::timeout(
                     SUPERSEDED_TRANSPORT_CLOSE_BUDGET,
@@ -798,6 +798,22 @@ impl HostSessionOrchestrator {
 }
 
 impl HostInternalState {
+    /// 判断本次准入是否仅替换同一对端的单个旧会话，与 `commit_admission` 共用唯一判定口径。
+    ///
+    /// 设计原因：防止 `displays_for_admission` 在多会话替换（`replaced.len() > 1`）中继续广告同对端
+    /// 旧会话的虚拟屏，而 `commit_admission` 实际将其全部卸载，造成首帧拓扑与真实状态失配。
+    fn is_single_same_peer_replacement(
+        &self,
+        replaced: &[SessionId],
+        incoming_peer: &EndpointIdentity,
+    ) -> bool {
+        replaced.len() == 1
+            && self
+                .sessions
+                .get(&replaced[0])
+                .is_some_and(|owner| owner.record.peer_endpoint == *incoming_peer)
+    }
+
     /// 协商写完前不能拆旧屏，只从拓扑副本中排除即将卸载的设备，保留其他桌面会话的在线屏幕。
     pub(crate) fn displays_for_admission(
         &self,
@@ -805,15 +821,15 @@ impl HostInternalState {
         incoming_peer: &EndpointIdentity,
     ) -> Vec<DisplayDescriptor> {
         let mut displays = self.config.displays.clone();
+        if self.keep_virtual_displays_on_disconnect
+            && self.is_single_same_peer_replacement(replaced, incoming_peer)
+        {
+            return displays;
+        }
         for &id in replaced {
             let Some(owner) = self.sessions.get(&id) else {
                 continue;
             };
-            let keep_for_same_peer = self.keep_virtual_displays_on_disconnect
-                && owner.record.peer_endpoint == *incoming_peer;
-            if keep_for_same_peer {
-                continue;
-            }
             let handles = owner.display_slots.active_handles();
             let mut detached = resolve_detached_display_ids_in_topology(&displays, &handles);
             if let Some(snapshot) = exclusive_snapshot(&handles, &displays) {

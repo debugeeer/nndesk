@@ -77,6 +77,10 @@ pub const KNOWN_FEATURE_BITS: u64 = FEAT_DIAG_PROBE
 pub const MAX_APP_ICONS: usize = 32;
 pub const MAX_APP_ICON_BYTES: usize = 64 * 1024;
 pub const MAX_APP_PATH_BYTES: usize = 4096;
+/// `SessionTakeoverConflict.holder_name` 与 `SessionTakenOver.by_client_name` 的线缆 UTF-8 字节上限。
+pub const MAX_TAKEOVER_NAME_BYTES: usize = 256;
+/// `SessionTakeoverConflict.reason` 与 `SessionTakenOver.reason` 的线缆 UTF-8 字节上限。
+pub const MAX_TAKEOVER_REASON_BYTES: usize = 1024;
 
 /// 同账号会话接管冲突详情：被控端在非接管连接发生交互槽位冲突时返回，
 /// 供主控端向用户展示当前占用设备名并决定是否发起二次确认接管。
@@ -786,4 +790,19 @@ pub fn fill_xorshift64_payload(seed: u64, buf: &mut [u8]) -> u64 {
         chunk.copy_from_slice(&bytes[..chunk.len()]);
     }
     state
+}
+
+/// 按 UTF-8 字符边界将文本安全截断至不超过 `max_bytes` 字节，避免多字节字符被截断或突破线缆长度上限。
+///
+/// 设计原因：展示名可能来自按字符数限长的入口或未来直传字段，在构造线缆消息前统一按字节边界收口，
+/// 确保输出恒为合法 UTF-8 且可通过 `ControlMessage` 编码校验。
+pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    input[..end].to_owned()
 }

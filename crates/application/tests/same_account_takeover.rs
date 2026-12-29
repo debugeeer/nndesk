@@ -905,3 +905,356 @@ async fn same_peer_stale_claim_with_takeover_preserves_monotonic_generation() ->
     );
     Ok(())
 }
+
+/// 回归验证（跟进 1）：`keep_virtual_displays_on_disconnect = true` 下，
+/// `displays_for_admission` 必须与 `commit_admission` 共用 `single_same_peer` 判定口径：
+/// 1. 仅替换同一对端的单个旧会话（`replaced.len() == 1`）时，握手拓扑保留该虚拟屏并由新会话纳管；
+/// 2. 同时替换多个会话（`replaced.len() > 1`，如 `[A, B]`）时，握手拓扑必须剔除 A 的虚拟屏，
+///    与 `commit_admission` 实际卸载全部被替换虚拟屏的行为保持一致。
+#[tokio::test]
+async fn displays_for_admission_matches_single_same_peer_rule_under_keep_vdd()
+-> Result<(), AppError> {
+    use nndesk_protocol::{
+        AuthProof, DisplayDescriptor, HandshakeHello, PROTOCOL_VERSION, compute_auth_proof_digest,
+    };
+
+    async fn handshake_capture_topology(
+        host: &Arc<HostSessionOrchestrator>,
+        peer_id: EndpointIdentity,
+        host_id: EndpointIdentity,
+        client_name: &str,
+        force_replace_desktop: Option<bool>,
+    ) -> Result<
+        (
+            nndesk_application::HostSessionRecord,
+            Vec<DisplayDescriptor>,
+        ),
+        AppError,
+    > {
+        let (client_t, host_t) = MemoryPeerTransport::pair(peer_id, host_id);
+        let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(5));
+        let host_clone = Arc::clone(host);
+        let host_task = tokio::spawn(async move {
+            host_clone
+                .handle_incoming_peer(Box::new(host_t), Utc::now(), deadline)
+                .await
+        });
+
+        client_t
+            .send_control(&ControlMessage::Hello(HandshakeHello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: client_name.to_owned(),
+                os: DeviceOs::Windows,
+                requested_mode: AccessMode::FullControl,
+                capabilities: CodecCapabilities::baseline(),
+            }))
+            .await?;
+        let nonce = match client_t.recv_control().await? {
+            Some(ControlMessage::AuthChallenge { nonce, .. }) => nonce,
+            other => panic!("expected AuthChallenge, got {other:?}"),
+        };
+        let client_nonce = *uuid::Uuid::new_v4().as_bytes();
+        let proof_bytes = compute_auth_proof_digest(&nonce, &client_nonce, b"trusted-peer");
+        client_t
+            .send_control(&ControlMessage::AuthResponse(AuthProof {
+                method: AuthMethod::TrustedPeerKey,
+                proof_bytes,
+                client_nonce,
+            }))
+            .await?;
+        assert!(matches!(
+            client_t.recv_control().await?,
+            Some(ControlMessage::AuthResult { accepted: true, .. })
+        ));
+        if let Some(force_flag) = force_replace_desktop {
+            client_t
+                .send_control(&ControlMessage::SessionTakeoverRequest {
+                    force_replace_desktop: force_flag,
+                })
+                .await?;
+        }
+        client_t
+            .send_control(&ControlMessage::UpdateProfile(StreamProfile::balanced()))
+            .await?;
+        assert!(matches!(
+            client_t.recv_control().await?,
+            Some(ControlMessage::HostInfo { .. })
+        ));
+        let topology = match client_t.recv_control().await? {
+            Some(ControlMessage::DisplayTopology(displays)) => displays,
+            other => panic!("expected DisplayTopology, got {other:?}"),
+        };
+        let negotiated = match client_t.recv_control().await? {
+            Some(ControlMessage::NegotiateStream(n)) => n,
+            other => panic!("expected NegotiateStream, got {other:?}"),
+        };
+        let rec = host_task.await.expect("host join")?;
+        assert!(
+            topology.iter().any(|d| d.id == negotiated.display_id),
+            "NegotiateStream.display_id 必须存在于同次下发的 DisplayTopology 中"
+        );
+        Ok((rec, topology))
+    }
+
+    let peer_a = endpoint_id("same_peer_multi_replace_a");
+    let peer_b = endpoint_id("same_peer_multi_replace_b");
+    let host_id = endpoint_id("home_host_multi_replace");
+
+    let mut policy = AccessPolicy::default();
+    policy.upsert_trust(trusted_record(
+        peer_a.clone(),
+        SAME_ACCOUNT_HOST_TRUST_LABEL,
+    ));
+    policy.upsert_trust(trusted_record(
+        peer_b.clone(),
+        SAME_ACCOUNT_MOBILE_TRUST_LABEL,
+    ));
+
+    let vdd = SpyVirtualDisplayPort::new();
+    let host = build_host_with_policy(policy, Arc::clone(&vdd));
+    host.set_keep_virtual_displays_on_disconnect(true);
+
+    // 1. 设备 A 建链并挂载非独占扩展虚拟屏，提交到宿主机拓扑。
+    let (rec_a1, _) =
+        handshake_capture_topology(&host, peer_a.clone(), host_id.clone(), "Peer-A", None).await?;
+    let mut injector = NoopInjector;
+    host.handle_control_message(
+        rec_a1.session_id,
+        &ControlMessage::AttachVirtualDisplay {
+            slot: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            mode: VirtualDisplayMode::Extend,
+        },
+        &mut injector,
+    )?;
+    let (base_gen, vdd_handle) = host
+        .active_display_attachment(rec_a1.session_id)
+        .expect("attached extend vdd");
+    let mut live = host.displays();
+    let mut vdesc = live[0].clone();
+    vdesc.id = vdd_handle.display_id;
+    vdesc.name = vdd_handle.device_name().unwrap_or("virtual").to_owned();
+    vdesc.is_virtual = true;
+    vdesc.is_primary = false;
+    live.push(vdesc);
+    host.try_commit_control_displays(
+        rec_a1.session_id,
+        base_gen,
+        live,
+        Some((&vdd_handle, vdd_handle.display_id)),
+    )
+    .expect("commit extend vdd");
+
+    // 2. replaced.len() == 1 且为同对端 A：DisplayTopology 必须保留 A 的虚拟屏，且 commit 后继续纳管。
+    let (rec_a2, topo_single) =
+        handshake_capture_topology(&host, peer_a.clone(), host_id.clone(), "Peer-A", Some(true))
+            .await?;
+    assert!(
+        topo_single
+            .iter()
+            .any(|d| d.is_virtual && d.id == vdd_handle.display_id),
+        "single_same_peer 替换时 DisplayTopology 必须保留 A 的虚拟屏，实际：{topo_single:?}"
+    );
+    assert_eq!(host.session_virtual_displays(rec_a2.session_id).len(), 1);
+    assert_eq!(vdd.active_specs().len(), 1);
+
+    // 3. 设备 B 以非独占桌面并发接入，与 A 共存（活跃会话为 [A, B]）。
+    let (_rec_b, _) =
+        handshake_capture_topology(&host, peer_b, host_id.clone(), "Peer-B", None).await?;
+    assert_eq!(host.active_sessions().len(), 2);
+
+    // 4. replaced.len() == 2（A 重连同时替换 [A, B]）：DisplayTopology 必须剔除 A 的虚拟屏，且 commit 实际卸载。
+    let (rec_a3, topo_multi) =
+        handshake_capture_topology(&host, peer_a, host_id, "Peer-A", Some(true)).await?;
+    assert!(
+        !topo_multi
+            .iter()
+            .any(|d| d.is_virtual && d.id == vdd_handle.display_id),
+        "multi-session 替换（replaced.len() > 1）时 DisplayTopology 不得继续广告 A 的虚拟屏，实际：{topo_multi:?}"
+    );
+    assert_eq!(host.active_sessions().len(), 1);
+    assert_eq!(host.active_sessions()[0].session_id, rec_a3.session_id);
+    assert!(
+        vdd.active_specs().is_empty(),
+        "multi-session 替换 commit_admission 必须卸载全部被替换虚拟屏"
+    );
+    Ok(())
+}
+
+/// 回归验证（跟进 2）：超 256 字节的多字节 CJK/UTF-8 设备名在 `SessionTakeoverConflict` 与
+/// `SessionTakenOver` 中必须按 UTF-8 字符边界安全截断至 `<= 256` 字节，并通过线缆编码校验。
+#[tokio::test]
+async fn takeover_messages_truncate_long_multibyte_names_on_utf8_boundaries() -> Result<(), AppError>
+{
+    use nndesk_protocol::{
+        MAX_TAKEOVER_NAME_BYTES, MAX_TAKEOVER_REASON_BYTES, SessionTakeoverConflict,
+        decode_control_frame, encode_control_frame, truncate_utf8_bytes,
+    };
+
+    // 1. 直接验证截断函数与协议校验边界：未截断必然报错，截断后严格 <= 256 字节且可往返编解码。
+    let long_cjk = "中文测试设备".repeat(30); // 180 chars / 540 bytes
+    assert!(long_cjk.len() > MAX_TAKEOVER_NAME_BYTES);
+    assert!(
+        encode_control_frame(&ControlMessage::SessionTakeoverConflict(
+            SessionTakeoverConflict {
+                holder_name: long_cjk.clone(),
+                takeover_allowed: true,
+                reason: "conflict".to_owned(),
+            },
+        ))
+        .is_err()
+    );
+    assert!(
+        encode_control_frame(&ControlMessage::SessionTakenOver {
+            by_client_name: long_cjk.clone(),
+            reason: "taken over".to_owned(),
+        })
+        .is_err()
+    );
+
+    let truncated_cjk = truncate_utf8_bytes(&long_cjk, MAX_TAKEOVER_NAME_BYTES);
+    assert_eq!(truncated_cjk.len(), 255); // 85 * 3-byte CJK chars
+    assert!(truncated_cjk.len() <= MAX_TAKEOVER_NAME_BYTES);
+    assert!(long_cjk.starts_with(&truncated_cjk));
+
+    let straddle = format!("{}中", "a".repeat(255)); // 258 bytes, '中' 跨 256 字节边界
+    assert_eq!(
+        truncate_utf8_bytes(&straddle, MAX_TAKEOVER_NAME_BYTES).len(),
+        255
+    );
+
+    let long_emoji = "😀".repeat(80); // 320 bytes (4-byte UTF-8 chars)
+    let truncated_emoji = truncate_utf8_bytes(&long_emoji, MAX_TAKEOVER_NAME_BYTES);
+    assert_eq!(truncated_emoji.len(), 256);
+    assert!(long_emoji.starts_with(&truncated_emoji));
+
+    for msg in [
+        ControlMessage::SessionTakeoverConflict(SessionTakeoverConflict {
+            holder_name: truncated_cjk.clone(),
+            takeover_allowed: true,
+            reason: "conflict".to_owned(),
+        }),
+        ControlMessage::SessionTakenOver {
+            by_client_name: truncated_emoji,
+            reason: format!("会话已被您的另一台设备（{truncated_cjk}）接管"),
+        },
+    ] {
+        let encoded = encode_control_frame(&msg).expect("truncated takeover message must encode");
+        assert_eq!(decode_control_frame(&encoded).expect("decode"), msg);
+    }
+
+    // 2. 端到端握手回归：超长 CJK 持有者与超长 4 字节 UTF-8 接管者均顺利完成冲突通告与接管通知。
+    let peer_a = endpoint_id("same_account_long_name_a");
+    let peer_b = endpoint_id("same_account_long_name_b");
+    let host_id = endpoint_id("home_host_long_name");
+
+    let mut policy = AccessPolicy::default();
+    policy.upsert_trust(trusted_record(
+        peer_a.clone(),
+        SAME_ACCOUNT_HOST_TRUST_LABEL,
+    ));
+    policy.upsert_trust(trusted_record(
+        peer_b.clone(),
+        SAME_ACCOUNT_MOBILE_TRUST_LABEL,
+    ));
+
+    let vdd = SpyVirtualDisplayPort::new();
+    let host = build_host_with_policy(policy, Arc::clone(&vdd));
+
+    let (viewer_a, v_a_res, h_a_res) = connect_viewer(
+        &host,
+        peer_a,
+        host_id.clone(),
+        make_connect_request(
+            host_id.clone(),
+            &long_cjk,
+            AuthMethod::TrustedPeerKey,
+            b"trusted-peer".to_vec(),
+        ),
+        ViewerConnectOptions::default(),
+    )
+    .await;
+    v_a_res?;
+    let rec_a = h_a_res?;
+    let mut injector = NoopInjector;
+    host.handle_control_message(
+        rec_a.session_id,
+        &ControlMessage::PeerCapabilitiesExt {
+            feature_bits: nndesk_protocol::KNOWN_FEATURE_BITS | FEAT_SAME_ACCOUNT_TAKEOVER,
+            hw_encode: false,
+            capture_backend: String::new(),
+        },
+        &mut injector,
+    )?;
+    host.handle_control_message(
+        rec_a.session_id,
+        &ControlMessage::AttachVirtualDisplay {
+            slot: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            mode: VirtualDisplayMode::SuperScreenExclusive,
+        },
+        &mut injector,
+    )?;
+
+    let (viewer_b_probe, v_b_probe_res, _) = connect_viewer(
+        &host,
+        peer_b.clone(),
+        host_id.clone(),
+        make_connect_request(
+            host_id.clone(),
+            &long_emoji,
+            AuthMethod::TrustedPeerKey,
+            b"trusted-peer".to_vec(),
+        ),
+        ViewerConnectOptions::default(),
+    )
+    .await;
+    assert!(matches!(v_b_probe_res, Err(AppError::Conflict(_))));
+    let conflict = viewer_b_probe
+        .last_takeover_conflict()
+        .expect("structured SessionTakeoverConflict");
+    assert!(!conflict.holder_name.is_empty());
+    assert!(conflict.holder_name.len() <= MAX_TAKEOVER_NAME_BYTES);
+    encode_control_frame(&ControlMessage::SessionTakeoverConflict(conflict))
+        .expect("wire SessionTakeoverConflict must pass validation");
+
+    let (_viewer_b, v_b_res, _) = connect_viewer(
+        &host,
+        peer_b,
+        host_id.clone(),
+        make_connect_request(
+            host_id,
+            &long_emoji,
+            AuthMethod::TrustedPeerKey,
+            b"trusted-peer".to_vec(),
+        ),
+        ViewerConnectOptions {
+            force_takeover: true,
+        },
+    )
+    .await;
+    v_b_res?;
+
+    let transport_a = viewer_a.active_transport().expect("viewer_a transport");
+    let notice = tokio::time::timeout(Duration::from_secs(2), transport_a.recv_control())
+        .await
+        .expect("timeout waiting SessionTakenOver")?
+        .expect("expected SessionTakenOver");
+    match &notice {
+        ControlMessage::SessionTakenOver {
+            by_client_name,
+            reason,
+        } => {
+            assert!(!by_client_name.is_empty());
+            assert!(by_client_name.len() <= MAX_TAKEOVER_NAME_BYTES);
+            assert!(reason.len() <= MAX_TAKEOVER_REASON_BYTES);
+        }
+        other => panic!("expected SessionTakenOver, got {other:?}"),
+    }
+    encode_control_frame(&notice).expect("wire SessionTakenOver must pass validation");
+    Ok(())
+}

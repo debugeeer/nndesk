@@ -24,11 +24,12 @@ pub use crate::control_ext::{
     FEAT_TRAVERSAL_V3, FEAT_VIDEO_DELIVERY_FEEDBACK, FEAT_WEBRTC_SIGNAL, HostVideoCapabilities,
     KNOWN_FEATURE_BITS, MAX_APP_ICON_BYTES, MAX_APP_ICONS, MAX_APP_PATH_BYTES,
     MAX_DIAG_PROBE_PAYLOAD_BYTES, MAX_P2P_UPGRADE_CANDIDATES, MAX_P2P_UPGRADE_REASON_BYTES,
-    MAX_VIRTUAL_FILE_TREE_ENTRIES, MobileViewportFitParams, OfferedRemoteFile, P2pUpgradeMessage,
-    PeerCapabilitiesExtInfo, PunchMode, RemoteAppWindowCommand, RemoteAppWindowDescriptor,
-    RemoteAppWindowKind, RemoteAppWindowState, SessionTakeoverConflict, VirtualClipboardTopItem,
+    MAX_TAKEOVER_NAME_BYTES, MAX_TAKEOVER_REASON_BYTES, MAX_VIRTUAL_FILE_TREE_ENTRIES,
+    MobileViewportFitParams, OfferedRemoteFile, P2pUpgradeMessage, PeerCapabilitiesExtInfo,
+    PunchMode, RemoteAppWindowCommand, RemoteAppWindowDescriptor, RemoteAppWindowKind,
+    RemoteAppWindowState, SessionTakeoverConflict, VirtualClipboardTopItem,
     VirtualClipboardTreeEntry, WebRtcSignalKind, encode_host_video_capability_bits,
-    fill_xorshift64_payload, negotiate_virtual_files_offer_for_peer,
+    fill_xorshift64_payload, negotiate_virtual_files_offer_for_peer, truncate_utf8_bytes,
     validate_wire_virtual_relative_path, xorshift64_payload,
 };
 pub use crate::control_types::{
@@ -544,15 +545,15 @@ impl ControlMessage {
                 .validate()
                 .map_err(|reason| ProtocolError::InvalidPayload { reason }),
             Self::SessionTakeoverConflict(conflict) => {
-                check(conflict.holder_name.len(), 256)?;
-                check(conflict.reason.len(), 1024)
+                check(conflict.holder_name.len(), MAX_TAKEOVER_NAME_BYTES)?;
+                check(conflict.reason.len(), MAX_TAKEOVER_REASON_BYTES)
             }
             Self::SessionTakenOver {
                 by_client_name,
                 reason,
             } => {
-                check(by_client_name.len(), 256)?;
-                check(reason.len(), 1024)
+                check(by_client_name.len(), MAX_TAKEOVER_NAME_BYTES)?;
+                check(reason.len(), MAX_TAKEOVER_REASON_BYTES)
             }
             Self::P2pUpgradeSignal(
                 P2pUpgradeMessage::Offer {

@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use nndesk_domain::{AccessDecision, AccessMode, EndpointIdentity, PinRotationPolicy, SessionId};
-use nndesk_protocol::{AuthMethod, ControlMessage, PROTOCOL_VERSION};
+use nndesk_protocol::{
+    AuthMethod, ControlMessage, MAX_TAKEOVER_NAME_BYTES, PROTOCOL_VERSION, truncate_utf8_bytes,
+};
 
 use crate::{
     error::AppError,
@@ -272,7 +274,10 @@ impl HostSessionOrchestrator {
                         &transport,
                         &ControlMessage::SessionTakeoverConflict(
                             nndesk_protocol::SessionTakeoverConflict {
-                                holder_name: conflict.holder_name.clone(),
+                                holder_name: truncate_utf8_bytes(
+                                    &conflict.holder_name,
+                                    MAX_TAKEOVER_NAME_BYTES,
+                                ),
                                 takeover_allowed: conflict.takeover_allowed,
                                 reason: conflict.reason.clone(),
                             },
