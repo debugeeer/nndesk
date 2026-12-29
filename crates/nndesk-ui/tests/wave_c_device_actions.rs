@@ -45,7 +45,13 @@ fn replace_input(
     cx: &mut gpui_kit::App,
 ) {
     window.click(id, cx);
-    window.press("ctrl-a", cx);
+    // macOS 下 ctrl-a 仅移至行首而非全选，需使用 cmd-a 才能稳定替换输入框默认值。
+    let select_all = if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    };
+    window.press(select_all, cx);
     window.press("backspace", cx);
     window.input(value, cx);
 }
