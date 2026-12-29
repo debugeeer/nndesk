@@ -321,10 +321,11 @@ async fn receive_snapshot(
     }
 }
 
-/// P1-10：确定性轮询等待后台硬编探测完成。
+/// P1-10：确定性轮询等待后台硬编探测完成（仅由下方 Windows/macOS 恢复探测测试使用）。
 /// 由于硬编探测已解耦为后台任务（最长 15s），测试不能再假设 UpdateConfig 返回后状态立即可用。
 /// 本函数在快照之间仅 `yield_now`，直到 `predicate` 满足或有界超时，
 /// 不用固定 sleep 猜测后台探测时序，同时允许探测任务在同运行时取得执行权。
+#[cfg(any(windows, target_os = "macos"))]
 async fn wait_for_codec_state(
     host: &Arc<HeadlessHostRuntime>,
     predicate: impl Fn(&nndesk_infrastructure::HostHardwareCodecDto) -> bool,
@@ -694,6 +695,8 @@ async fn concurrent_unrelated_and_codec_prefs_patches_do_not_race_on_temp_file()
 }
 
 /// M4 回归：服务已处于 ProbeUnavailable 且用户偏好本为 true 时，显式 UpdateConfig(true) 仍必须触发一次非强制恢复探测。
+/// Linux 平台固定短路为 `SoftwareOnlyNoHardware`，而非 `ProbeUnavailable`。
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test]
 async fn explicit_enable_on_already_enabled_probe_unavailable_service_triggers_recovery_probe() {
     let _lock = CONTROL_IPC_TEST_LOCK.lock().await;

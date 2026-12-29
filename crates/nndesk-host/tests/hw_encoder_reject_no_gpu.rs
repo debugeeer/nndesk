@@ -52,6 +52,24 @@ fn expected_hw_reject_reason() -> &'static str {
     }
 }
 
+/// 有界轮询等待无头宿主登记活跃会话，避免 `viewer_orch.connect` 返回瞬间尚未完成入表触发偶发失败。
+async fn wait_for_active_session_id(
+    host: &Arc<HeadlessHostRuntime>,
+    timeout: Duration,
+) -> nndesk_domain::SessionId {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(record) = host.orchestrator().active_sessions().into_iter().next() {
+            return record.session_id;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "等待无头宿主登记活跃会话超时（{timeout:?}）"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 static HOST_HW_REJECT_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
@@ -278,13 +296,7 @@ async fn headless_host_rejects_enable_hw_codec_without_gpu_encoder() {
 
     // 等待启动期媒体泵完成 `commit_effective_stream`，既消除启动并发竞态，
     // 又让拒绝前的 `effective_fallback` 为非空约束，确保断言能真实捕获误清空问题（B1）。
-    let sid = host
-        .orchestrator()
-        .active_sessions()
-        .into_iter()
-        .next()
-        .expect("active headless session")
-        .session_id;
+    let sid = wait_for_active_session_id(&host, Duration::from_secs(5)).await;
     let settle_deadline = Instant::now() + Duration::from_secs(5);
     while !matches!(
         host.orchestrator().session_effective_fallback(sid),
@@ -495,13 +507,7 @@ async fn headless_host_hardware_codec_toggle_failure_preserves_orchestrator_stat
         .await
         .expect("connect");
 
-    let sid = host
-        .orchestrator()
-        .active_sessions()
-        .into_iter()
-        .next()
-        .expect("active headless session")
-        .session_id;
+    let sid = wait_for_active_session_id(&host, Duration::from_secs(5)).await;
     let settle_deadline = Instant::now() + Duration::from_secs(5);
     while !matches!(
         host.orchestrator().session_effective_fallback(sid),
@@ -875,13 +881,7 @@ async fn headless_host_hardware_codec_overlap_with_update_profile_recomputes_hev
         .await
         .expect("connect");
 
-    let sid = host
-        .orchestrator()
-        .active_sessions()
-        .into_iter()
-        .next()
-        .expect("active session")
-        .session_id;
+    let sid = wait_for_active_session_id(&host, Duration::from_secs(5)).await;
     let transport = viewer_orch.active_transport().expect("transport");
     transport
         .send_control(&ControlMessage::SetHardwareCodec { enabled: false })
