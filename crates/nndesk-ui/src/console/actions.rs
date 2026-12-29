@@ -305,6 +305,7 @@ impl MainConsoleView {
                     .any(|item| &item.endpoint_id == endpoint_id)
         );
         if active_device_missing {
+            self.device_info_ui.reset();
             self.active_nav = self.resolve_fallback_nav();
             ui_changed = true;
         }
@@ -346,6 +347,9 @@ impl MainConsoleView {
 
     /// 切换导航目标并收起残留的设备上下文浮层与右侧抽屉；进入账号、设置或被控页前记住原页面便于二次切回。
     pub fn select_nav(&mut self, nav: ConsoleNav, cx: &mut Context<Self>) {
+        if self.active_nav != nav {
+            self.device_info_ui.reset();
+        }
         let is_transient = matches!(
             nav,
             ConsoleNav::Settings | ConsoleNav::Account | ConsoleNav::BeingControlled
@@ -555,6 +559,33 @@ impl MainConsoleView {
         })
         .detach();
         cx.notify();
+    }
+
+    /// 复制只读设备信息页文本并在剪贴板真正成功后触发代次感知的短暂行内「已复制」反馈。
+    pub(crate) fn copy_device_info_text(
+        &mut self,
+        target_key: String,
+        text: &str,
+        success_message: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.copy_text(text, success_message, cx) {
+            return false;
+        }
+        let generation = self.device_info_ui.mark_copied(target_key);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(crate::console::device_info_model::DEVICE_INFO_COPY_FEEDBACK_DURATION)
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.device_info_ui.clear_copied_if(generation) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        true
     }
 
     /// 复制文本到剪贴板并反馈结果，返回是否复制成功（严禁伪造成功态）。

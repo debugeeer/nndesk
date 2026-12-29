@@ -26,7 +26,7 @@ use crate::{
     },
     theme::{
         ThemeTokens,
-        ui_surface::{panel_card, soft_tag, status_dot},
+        ui_surface::{panel_card, selectable_text, soft_tag, status_dot},
     },
 };
 
@@ -731,8 +731,9 @@ fn render_local_node_identity_card(
         )
         .child(
             div()
-                .h(px(36.0))
+                .min_h(px(36.0))
                 .px(px(10.0))
+                .py(px(6.0))
                 .rounded(theme.radius_ctrl)
                 .border_1()
                 .border_color(theme.border)
@@ -742,30 +743,33 @@ fn render_local_node_identity_card(
                 .justify_between()
                 .gap(px(8.0))
                 .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(ThemeTokens::mono_font_family())
-                        .text_size(theme.text_xs)
-                        .text_color(theme.foreground)
-                        .child(endpoint_full),
+                    selectable_text(
+                        format!("account-local-endpoint-{endpoint_full}"),
+                        endpoint_full.clone(),
+                        theme,
+                        true,
+                        1,
+                    )
+                    .flex_1(),
                 )
                 .child(
-                    Button::new("account-copy-endpoint")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Copy)
-                        .label(crate::i18n::t("console.account.copy"))
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.copy_text(
-                                &endpoint_copy,
-                                crate::i18n::tf(
-                                    "console.account.copied_endpoint",
-                                    &[("id", &endpoint_short)],
-                                ),
-                                cx,
-                            );
-                        })),
+                    div().flex_shrink_0().child(
+                        Button::new("account-copy-endpoint")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Copy)
+                            .label(crate::i18n::t("console.account.copy"))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.copy_text(
+                                    &endpoint_copy,
+                                    crate::i18n::tf(
+                                        "console.account.copied_endpoint",
+                                        &[("id", &endpoint_short)],
+                                    ),
+                                    cx,
+                                );
+                            })),
+                    ),
                 ),
         )
         .into_any_element()

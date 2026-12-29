@@ -169,7 +169,12 @@ pub fn direct_addr_priority(ip: IpAddr) -> u8 {
 }
 
 /// 清洗并排序直连 `SocketAddr` 列表：剔除 TUN Fake-IP / 链路本地 / 保留段，
-/// 在存在非环回地址时自动剥离 `127.0.0.1` / `::1`，并按 `direct_addr_priority` 稳定排序去重。
+/// 在存在非环回地址时自动剥离 `127.0.0.1` / `::1`，并按 `(direct_addr_priority, ip, port)`
+/// 确定性排序去重。
+///
+/// 设计原因：仅按优先级桶排序会保留网卡枚举/探测返回顺序，导致同优先级候选在相邻轮询间
+/// 来回翻转并击穿 UI 快照 diff 门控；追加 `(ip, port)` 二级全序比较（零堆分配，`V4 < V6`）
+/// 可确保输入任意排列均产出稳定序列。
 pub fn sanitize_direct_socket_addrs(
     addrs: impl IntoIterator<Item = SocketAddr>,
 ) -> Vec<SocketAddr> {
@@ -180,7 +185,7 @@ pub fn sanitize_direct_socket_addrs(
     if cleaned.iter().any(|sa| !sa.ip().is_loopback()) {
         cleaned.retain(|sa| !sa.ip().is_loopback());
     }
-    cleaned.sort_by_key(|sa| direct_addr_priority(sa.ip()));
+    cleaned.sort_by_key(|sa| (direct_addr_priority(sa.ip()), sa.ip(), sa.port()));
     let mut deduped = Vec::with_capacity(cleaned.len());
     for sa in cleaned {
         if !deduped.contains(&sa) {

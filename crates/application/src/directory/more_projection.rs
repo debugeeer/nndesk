@@ -18,6 +18,8 @@ pub fn build_more_device_info_items(
     cloud_controllers: &[CloudControllerEntry],
 ) -> Vec<DeviceInfoItem> {
     local_self.is_local = true;
+    local_self.relay_url = normalize_relay_url(local_self.relay_url.as_deref());
+    local_self.direct_addrs = normalize_direct_addrs(&local_self.direct_addrs);
     let mut known_hosts: BTreeSet<_> = cloud_host_endpoints.iter().cloned().collect();
     known_hosts.extend(self_endpoints.iter().cloned());
     let self_endpoints: BTreeSet<_> = self_endpoints.iter().cloned().collect();
@@ -44,8 +46,8 @@ pub fn build_more_device_info_items(
             platform: controller.platform.clone(),
             online: Some(controller.online),
             last_seen_at: controller.last_seen_at,
-            relay_url: controller.relay_url.clone(),
-            direct_addrs: controller.direct_addrs.clone(),
+            relay_url: normalize_relay_url(controller.relay_url.as_deref()),
+            direct_addrs: normalize_direct_addrs(&controller.direct_addrs),
             is_local: false,
             service_mode_summary: None,
         });
@@ -60,6 +62,27 @@ pub fn build_more_device_info_items(
             .then_with(|| left.endpoint_id.cmp(&right.endpoint_id))
     });
     items
+}
+
+/// 去除中继地址首尾空白并将空串折叠为 `None`，防止纯空白差异破坏展示层快照去重。
+fn normalize_relay_url(relay_url: Option<&str>) -> Option<String> {
+    relay_url
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_owned)
+}
+
+/// 清洗直连地址列表：裁剪首尾空白、剔除空项并保序去重，避免重复或空白候选导致展示抖动。
+fn normalize_direct_addrs(addrs: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut normalized = Vec::with_capacity(addrs.len());
+    for addr in addrs {
+        let trimmed = addr.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed) {
+            normalized.push(trimmed.to_owned());
+        }
+    }
+    normalized
 }
 
 /// 仅允许纯主控形态（移动端、网页端）进入侧栏「更多」，阻断桌面伴生主控与未知脏数据泄漏。

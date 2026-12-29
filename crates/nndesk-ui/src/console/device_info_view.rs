@@ -1,458 +1,487 @@
 //! 侧栏「更多」只读设备信息页：仅展示本机与未配对移动端/浏览器/桌面主控端的静态身份与在线状态，
 //! 严格不提供远程控制、文件传输、终端、端口映射、电源、重命名或删除入口。
 //!
+//! 纯数据归一化、文案映射与瞬态 UI 状态拆离至 `device_info_model.rs`，
+//! 平台徽标与身份头卡拆离至 `device_info_header.rs`，本文件专注对齐一致的详情卡片与直连地址列表。
+//!
 //! @author kongweiguang
 
-use chrono::{DateTime, Local, Utc};
 use gpui_kit::{
     AnyElement, Context, Div, FontWeight, SharedString, TestSupportExt as _,
     assets::IconName,
     component::{
-        Icon, Sizable as _,
+        Sizable as _,
         button::{Button, ButtonVariants as _},
     },
     div,
     prelude::*,
     px,
 };
-use nndesk_domain::{DeviceInfoItem, DeviceInfoKind, DeviceOs, EndpointIdentity};
+use nndesk_domain::{DeviceInfoItem, EndpointIdentity};
 
+#[path = "device_info_header.rs"]
+mod header;
+
+pub(crate) use header::platform_badge;
+use header::{render_header_card, status_dot_color, style_copy_button};
+
+pub use crate::console::device_info_model::{
+    DEVICE_INFO_COPY_FEEDBACK_DURATION, DEVICE_INFO_EMPTY_TITLE, DEVICE_INFO_READ_ONLY_NOTICE,
+    DIRECT_ADDRS_COLLAPSED_LIMIT, DeviceInfoUiState, DirectAddrFamily, classify_direct_addr_family,
+    display_device_name, format_device_info_summary, format_last_seen, kind_label,
+    normalize_platform, normalized_direct_addrs, platform_label, role_label, status_label,
+};
 use crate::{
     console::MainConsoleView,
+    i18n::{t, tf},
     theme::{
         ThemeTokens,
-        ui_surface::{empty_state, os_badge, panel_card, soft_tag},
+        ui_surface::{empty_state, panel_card, selectable_text},
     },
 };
 
-/// 只读设备信息页的固定说明文案，明确此页不承载远控与设备操作。
-pub const DEVICE_INFO_READ_ONLY_NOTICE: &str = "此设备仅展示状态信息，不支持远程控制或设备操作";
-/// 目标设备不在「更多」列表时的空态标题。
-pub const DEVICE_INFO_EMPTY_TITLE: &str = "未找到该设备信息";
-
-/// 将服务端平台原文归一化为固定展示键，未知值统一收敛为 `unknown`。
-pub fn normalize_platform(platform: &str) -> &'static str {
-    match platform.trim().to_ascii_lowercase().as_str() {
-        "windows" | "win" | "win32" => "windows",
-        "macos" | "mac" | "osx" | "darwin" => "macos",
-        "linux" => "linux",
-        "android" => "android",
-        "ios" | "iphone" | "ipad" => "ios",
-        _ => "unknown",
-    }
+/// 渲染分组小标题，区分基本信息与网络标识两组字段。
+fn section_heading(theme: ThemeTokens, title: &'static str) -> Div {
+    div()
+        .text_size(theme.text_xs)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme.muted)
+        .pb(px(4.0))
+        .child(title)
 }
 
-/// 返回平台系统的精确中文/产品展示标签。
-pub fn platform_label(platform: &str) -> &'static str {
-    match normalize_platform(platform) {
-        "windows" => "Windows",
-        "macos" => "macOS",
-        "linux" => "Linux",
-        "android" => "Android",
-        "ios" => "iOS",
-        _ => crate::i18n::t("console.device_info.platform_unknown"),
-    }
-}
-
-/// 返回设备只读设备类型的准确中文标签，覆盖全部 `DeviceInfoKind` 变体。
-pub fn kind_label(kind: DeviceInfoKind) -> &'static str {
-    match kind {
-        DeviceInfoKind::LocalHost => crate::i18n::t("console.device_info.kind_local_host"),
-        DeviceInfoKind::LocalController => {
-            crate::i18n::t("console.device_info.kind_local_controller")
-        }
-        DeviceInfoKind::MobileController => {
-            crate::i18n::t("console.device_info.kind_mobile_controller")
-        }
-        DeviceInfoKind::BrowserController => {
-            crate::i18n::t("console.device_info.kind_browser_controller")
-        }
-        DeviceInfoKind::DesktopController => {
-            crate::i18n::t("console.device_info.kind_desktop_controller")
-        }
-        DeviceInfoKind::UnknownController => crate::i18n::t("console.device_info.kind_controller"),
-    }
-}
-
-/// 返回页头角色短标签：本机优先标为「本机」，其余按主控端形态区分。
-pub fn role_label(item: &DeviceInfoItem) -> &'static str {
-    if item.is_local
-        || matches!(
-            item.kind,
-            DeviceInfoKind::LocalHost | DeviceInfoKind::LocalController
-        )
-    {
-        return crate::i18n::t("console.device_info.role_local");
-    }
-    match item.kind {
-        DeviceInfoKind::MobileController => {
-            crate::i18n::t("console.device_info.kind_mobile_controller")
-        }
-        DeviceInfoKind::BrowserController => {
-            crate::i18n::t("console.device_info.kind_browser_controller")
-        }
-        DeviceInfoKind::DesktopController => {
-            crate::i18n::t("console.device_info.kind_desktop_controller")
-        }
-        DeviceInfoKind::UnknownController => crate::i18n::t("console.device_info.kind_controller"),
-        DeviceInfoKind::LocalHost | DeviceInfoKind::LocalController => {
-            crate::i18n::t("console.device_info.role_local")
-        }
-    }
-}
-
-/// 返回在线状态的中文标签，区分在线、离线与未知三态。
-pub fn status_label(online: Option<bool>) -> &'static str {
-    match online {
-        Some(true) => crate::i18n::t("console.device_info.status_online"),
-        Some(false) => crate::i18n::t("console.device_info.status_offline"),
-        None => crate::i18n::t("console.device_info.status_unknown"),
-    }
-}
-
-/// 渲染与设备指挥卡一致的 `20px` 几何平台徽标，完整覆盖桌面端、移动端与未知平台。
-pub(crate) fn platform_badge(theme: ThemeTokens, platform: &str, online: Option<bool>) -> Div {
-    let canonical = normalize_platform(platform);
-    match canonical {
-        "windows" => os_badge(theme, DeviceOs::Windows, online == Some(true)),
-        "macos" => os_badge(theme, DeviceOs::MacOs, online == Some(true)),
-        "linux" => os_badge(theme, DeviceOs::Linux, online == Some(true)),
-        _ => {
-            let bg = if online != Some(true) {
-                theme.os_offline
-            } else {
-                match canonical {
-                    "android" => theme.os_linux,
-                    "ios" => theme.os_macos,
-                    _ => theme.muted,
-                }
-            };
-            let fg = theme.primary_foreground;
-            let glyph: AnyElement = match canonical {
-                "android" => Icon::new(IconName::Smartphone)
-                    .size(px(12.0))
-                    .text_color(fg)
-                    .into_any_element(),
-                "ios" => Icon::new(IconName::Apple)
-                    .size(px(12.5))
-                    .text_color(fg)
-                    .into_any_element(),
-                _ => Icon::new(IconName::Monitor)
-                    .size(px(11.5))
-                    .text_color(fg)
-                    .into_any_element(),
-            };
-            div()
-                .w(px(20.0))
-                .h(px(20.0))
-                .flex_shrink_0()
-                .rounded(px(5.0))
-                .bg(bg)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(glyph)
-        }
-    }
-}
-
-/// 渲染三态在线状态胶囊，避免仅靠颜色传达状态。
-fn status_pill(theme: ThemeTokens, online: Option<bool>) -> AnyElement {
-    let (bg, border, fg, dot) = match online {
-        Some(true) => (
-            theme
-                .success
-                .opacity(if theme.is_dark() { 0.16 } else { 0.10 }),
-            theme
-                .success
-                .opacity(if theme.is_dark() { 0.34 } else { 0.24 }),
-            theme.success,
-            theme.success_dot,
-        ),
-        Some(false) => (
-            theme.surface_subtle,
-            theme.border,
-            theme.muted,
-            theme.os_offline,
-        ),
-        None => (
-            theme.surface_subtle,
-            theme.border,
-            theme.subtle,
-            theme.subtle,
-        ),
+/// 构造统一对齐脊线的元数据行外壳：固定 `96px` 标签列 + `16px` 间距，不使用 `justify_between`。
+///
+/// 多行直连地址行采用顶部对齐并将标签微调 `7px`，使标签文字中心对齐首条带边框地址胶囊文本基线。
+fn meta_row_shell(theme: ThemeTokens, label: &'static str, first: bool, top_align: bool) -> Div {
+    let row = div()
+        .flex()
+        .gap(px(16.0))
+        .min_w_0()
+        .py(px(8.0))
+        .when(!first, |row| row.border_t_1().border_color(theme.border));
+    let row = if top_align {
+        row.items_start()
+    } else {
+        row.items_center()
     };
-    div()
-        .px(px(9.0))
-        .py(px(3.0))
-        .rounded_full()
-        .border_1()
-        .border_color(border)
-        .bg(bg)
-        .flex()
-        .items_center()
-        .gap(px(5.0))
-        .flex_shrink_0()
-        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot))
-        .child(
-            div()
-                .text_size(theme.text_xs)
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(fg)
-                .child(status_label(online)),
-        )
-        .into_any_element()
+    row.child(
+        div()
+            .w(px(96.0))
+            .flex_shrink_0()
+            .when(top_align, |el| el.pt(px(7.0)))
+            .text_size(theme.text_xs)
+            .text_color(theme.muted)
+            .child(label),
+    )
 }
 
-/// 渲染设备身份头卡：平台徽标、设备名、角色短标签与三态状态胶囊。
-fn render_header_card(item: &DeviceInfoItem, theme: ThemeTokens) -> AnyElement {
-    panel_card(theme)
-        .bg(theme.surface)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(14.0))
-                .min_w_0()
-                .child(platform_badge(theme, &item.platform, item.online))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(theme.text_title)
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(item.name.clone()),
-                                )
-                                .child(soft_tag(theme, role_label(item))),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme.text_xs)
-                                .text_color(theme.muted)
-                                .truncate()
-                                .child(format!(
-                                    "{} · {}",
-                                    platform_label(&item.platform),
-                                    kind_label(item.kind)
-                                )),
-                        ),
-                )
-                .child(status_pill(theme, item.online)),
-        )
-        .into_any_element()
+/// 渲染带可选稳定槽位 ID 的可划选文本行，供「基本信息」与单行网络标识共用。
+fn value_slot(
+    slot_id: Option<&'static str>,
+    text_id: String,
+    value: impl Into<SharedString>,
+    mono: bool,
+    theme: ThemeTokens,
+    order: u64,
+) -> AnyElement {
+    let text = selectable_text(text_id, value, theme, mono, order);
+    match slot_id {
+        Some(id) => div()
+            .id(id)
+            .test_support()
+            .flex_1()
+            .min_w_0()
+            .child(text)
+            .into_any_element(),
+        None => text.flex_1().into_any_element(),
+    }
 }
 
-/// 渲染安静的信息提示条，向用户明确该页的只读边界。
-fn render_readonly_notice(theme: ThemeTokens) -> AnyElement {
+/// 渲染单条可划选直连地址行：可选协议族标签、完整不截断等宽文本与行内复制图标按钮。
+///
+/// 复制反馈键按地址值本身（`direct:{addr}`）而非下标绑定，防止后台轮询重排时勾号错位到其他地址。
+fn render_direct_addr_row(
+    view: &MainConsoleView,
+    ep: &str,
+    index: usize,
+    addr: String,
+    theme: ThemeTokens,
+    next_order: &mut impl FnMut() -> u64,
+    cx: &mut Context<MainConsoleView>,
+) -> AnyElement {
+    let family_badge = match classify_direct_addr_family(&addr) {
+        DirectAddrFamily::Ipv4 => Some("IPv4"),
+        DirectAddrFamily::Ipv6 => Some("IPv6"),
+        DirectAddrFamily::Other => None,
+    };
+    let copy_key = format!("direct:{addr}");
+    let copied = view.device_info_ui.is_copied(&copy_key);
+    let tip = t("console.device_info.tooltip_copy_direct_addr");
+    let addr_for_copy = addr.clone();
+    let copy_btn = style_copy_button(
+        Button::new(format!("device-info-copy-direct-{index}")),
+        theme,
+        copied,
+        None,
+        Some(tip),
+        false,
+    )
+    .accessibility_label(tip)
+    .on_click(cx.listener(move |view, _, _, cx| {
+        view.copy_device_info_text(
+            copy_key.clone(),
+            &addr_for_copy,
+            t("console.device_info.copied_direct_addr"),
+            cx,
+        );
+    }));
+
     div()
-        .flex()
-        .items_center()
-        .gap(px(8.0))
+        .id(format!("device-info-direct-row-{index}"))
+        .test_support()
         .rounded(theme.radius_ctrl)
         .border_1()
         .border_color(theme.border)
-        .bg(theme.surface)
-        .px(px(12.0))
-        .py(px(9.0))
-        .text_size(theme.text_xs)
-        .text_color(theme.muted)
-        .child(
-            Icon::new(IconName::Info)
-                .size(px(14.0))
-                .text_color(theme.accent),
-        )
-        .child(crate::i18n::t("console.device_info.read_only_notice"))
-        .into_any_element()
-}
-
-/// 构造元数据行外壳：左侧固定标签列，可选顶部细分割线保持卡片节奏一致。
-fn meta_row_shell(theme: ThemeTokens, label: &'static str, first: bool) -> Div {
-    div()
+        .bg(theme.surface_subtle)
+        .hover(move |style| style.bg(theme.hover))
+        .px(px(10.0))
+        .py(px(5.0))
         .flex()
         .items_center()
-        .justify_between()
-        .gap(px(14.0))
+        .gap(px(8.0))
         .min_w_0()
-        .py(px(8.0))
-        .when(!first, |row| row.border_t_1().border_color(theme.border))
+        .when_some(family_badge, |row, tag| {
+            row.child(
+                div()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .flex_shrink_0()
+                    .rounded(theme.radius_sm)
+                    .bg(theme.background)
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.muted)
+                    .child(tag),
+            )
+        })
         .child(
-            div()
-                .w(px(92.0))
-                .flex_shrink_0()
-                .text_size(theme.text_xs)
-                .text_color(theme.muted)
-                .child(label),
+            selectable_text(
+                format!("device-info-{ep}-direct-{index}"),
+                addr,
+                theme,
+                true,
+                next_order(),
+            )
+            .flex_1(),
         )
-}
-
-/// 渲染单行只读元数据条目，值过长时安全截断而不撑破卡片宽度。
-fn meta_row(
-    theme: ThemeTokens,
-    label: &'static str,
-    value: String,
-    mono: bool,
-    first: bool,
-) -> AnyElement {
-    let value_el = div()
-        .min_w_0()
-        .flex_1()
-        .truncate()
-        .text_size(theme.text_sm)
-        .text_color(theme.foreground)
-        .child(value);
-    let value_el = if mono {
-        value_el
-            .font_family(ThemeTokens::mono_font_family())
-            .text_size(theme.text_xs)
-    } else {
-        value_el
-    };
-    meta_row_shell(theme, label, first)
-        .child(value_el)
+        .child(div().flex_shrink_0().child(copy_btn))
         .into_any_element()
 }
 
-/// 将 UTC 最近在线时间格式化为本地可读时间。
-fn format_last_seen(ts: DateTime<Utc>) -> String {
-    ts.with_timezone(&Local)
-        .format("%Y-%m-%d %H:%M")
-        .to_string()
-}
-
-/// 渲染结构化只读元数据卡片：平台、类型、状态、时间、模式、EndpointId、中继与直连地址。
-fn render_metadata_card(
+/// 渲染直连地址列表区：地址胶囊独占全部值列宽度，将「展开/收起 / 计数」与「复制全部」收敛到底部页脚栏，
+/// 避免右侧外置按钮挤压长 IPv6 地址宽度并消除双重并排复制控件的视觉噪音。
+fn render_direct_addrs_section(
+    view: &MainConsoleView,
     item: &DeviceInfoItem,
+    addrs: Vec<String>,
     theme: ThemeTokens,
+    next_order: &mut impl FnMut() -> u64,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
-    let mut specs: Vec<(&'static str, String, bool)> = vec![
-        (
-            crate::i18n::t("console.device_info.field_platform"),
-            platform_label(&item.platform).to_string(),
-            false,
-        ),
-        (
-            crate::i18n::t("console.device_info.field_type"),
-            kind_label(item.kind).to_string(),
-            false,
-        ),
-        (
-            crate::i18n::t("console.device_info.field_status"),
-            status_label(item.online).to_string(),
-            false,
-        ),
-    ];
-    if let Some(ts) = item.last_seen_at {
-        specs.push((
-            crate::i18n::t("console.device_info.field_last_seen"),
-            format_last_seen(ts),
-            false,
+    let ep = item.endpoint_id.as_str();
+    let total = addrs.len();
+    let expanded = view
+        .device_info_ui
+        .is_direct_addrs_expanded(&item.endpoint_id);
+    let visible_count = if expanded || total <= DIRECT_ADDRS_COLLAPSED_LIMIT {
+        total
+    } else {
+        DIRECT_ADDRS_COLLAPSED_LIMIT
+    };
+
+    let mut addr_list = div()
+        .id("device-info-val-direct-addrs")
+        .test_support()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(6.0));
+    for (index, addr) in addrs.iter().take(visible_count).cloned().enumerate() {
+        addr_list = addr_list.child(render_direct_addr_row(
+            view, ep, index, addr, theme, next_order, cx,
         ));
+    }
+
+    if total > 1 {
+        let left_slot: AnyElement = if total > DIRECT_ADDRS_COLLAPSED_LIMIT {
+            let toggle_ep = item.endpoint_id.clone();
+            let hidden = total - DIRECT_ADDRS_COLLAPSED_LIMIT;
+            let label = if expanded {
+                t("console.device_info.direct_addrs_collapse").to_string()
+            } else {
+                tf(
+                    "console.device_info.direct_addrs_expand",
+                    &[("count", &hidden.to_string())],
+                )
+            };
+            Button::new("device-info-toggle-direct-addrs")
+                .ghost()
+                .xsmall()
+                .label(label)
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.device_info_ui.toggle_direct_addrs_expanded(&toggle_ep);
+                    cx.notify();
+                }))
+                .into_any_element()
+        } else {
+            div()
+                .text_size(theme.text_xs)
+                .text_color(theme.subtle)
+                .child(tf(
+                    "console.device_info.direct_addrs_count",
+                    &[("count", &total.to_string())],
+                ))
+                .into_any_element()
+        };
+        let all_joined = addrs.join("\n");
+        let copy_all_btn = style_copy_button(
+            Button::new("device-info-copy-direct-all"),
+            theme,
+            view.device_info_ui.is_copied("direct_all"),
+            Some(t("console.device_info.copy_all")),
+            None,
+            false,
+        )
+        .on_click(cx.listener(move |view, _, _, cx| {
+            view.copy_device_info_text(
+                "direct_all".into(),
+                &all_joined,
+                t("console.device_info.copied_direct_addrs_all"),
+                cx,
+            );
+        }));
+        addr_list = addr_list.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .pt(px(2.0))
+                .child(left_slot)
+                .child(div().flex_shrink_0().child(copy_all_btn)),
+        );
+    }
+
+    meta_row_shell(
+        theme,
+        t("console.device_info.field_direct_addrs"),
+        false,
+        true,
+    )
+    .child(addr_list)
+    .into_any_element()
+}
+
+/// 渲染结构化详情卡片：上半「基本信息」，下半「网络与标识」，全部值支持原生划选与零截断换行。
+fn render_metadata_card(
+    view: &MainConsoleView,
+    item: &DeviceInfoItem,
+    theme: ThemeTokens,
+    next_order: &mut impl FnMut() -> u64,
+    cx: &mut Context<MainConsoleView>,
+) -> AnyElement {
+    let ep = item.endpoint_id.as_str();
+    let mut basic = div()
+        .flex()
+        .flex_col()
+        .child(section_heading(
+            theme,
+            t("console.device_info.section_basic"),
+        ))
+        .child(
+            meta_row_shell(theme, t("console.device_info.field_platform"), true, false).child(
+                value_slot(
+                    Some("device-info-val-platform"),
+                    format!("device-info-{ep}-val-platform"),
+                    platform_label(&item.platform),
+                    false,
+                    theme,
+                    next_order(),
+                ),
+            ),
+        )
+        .child(
+            meta_row_shell(theme, t("console.device_info.field_type"), false, false).child(
+                value_slot(
+                    Some("device-info-val-type"),
+                    format!("device-info-{ep}-val-type"),
+                    kind_label(item.kind),
+                    false,
+                    theme,
+                    next_order(),
+                ),
+            ),
+        )
+        .child(
+            meta_row_shell(theme, t("console.device_info.field_status"), false, false).child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(status_dot_color(theme, item.online)),
+                    )
+                    .child(
+                        selectable_text(
+                            format!("device-info-{ep}-val-status"),
+                            status_label(item.online),
+                            theme,
+                            false,
+                            next_order(),
+                        )
+                        .flex_1(),
+                    ),
+            ),
+        );
+    if let Some(ts) = item.last_seen_at {
+        basic = basic.child(
+            meta_row_shell(
+                theme,
+                t("console.device_info.field_last_seen"),
+                false,
+                false,
+            )
+            .child(value_slot(
+                None,
+                format!("device-info-{ep}-val-last-seen"),
+                format_last_seen(ts),
+                false,
+                theme,
+                next_order(),
+            )),
+        );
     }
     if let Some(mode) = item
         .service_mode_summary
         .as_deref()
         .map(str::trim)
-        .filter(|mode| !mode.is_empty())
+        .filter(|m| !m.is_empty())
     {
-        specs.push((
-            crate::i18n::t("console.device_info.field_mode"),
-            mode.to_string(),
-            false,
-        ));
-    }
-
-    let mut rows = div().flex().flex_col();
-    for (index, (label, value, mono)) in specs.into_iter().enumerate() {
-        rows = rows.child(meta_row(theme, label, value, mono, index == 0));
-    }
-
-    let endpoint_text = item.endpoint_id.as_str().to_string();
-    let copy_text = endpoint_text.clone();
-    rows = rows.child(
-        meta_row_shell(theme, "EndpointId", false).child(
-            div()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(6.0))
-                .min_w_0()
-                .flex_1()
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(ThemeTokens::mono_font_family())
-                        .text_size(theme.text_xs)
-                        .text_color(theme.foreground)
-                        .child(endpoint_text),
-                )
-                .child(
-                    Button::new("device-info-copy-endpoint")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Copy)
-                        .label(crate::i18n::t("console.device_info.copy"))
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.copy_text(
-                                &copy_text,
-                                crate::i18n::t("console.device_info.copied_endpoint"),
-                                cx,
-                            );
-                        })),
+        basic = basic.child(
+            meta_row_shell(theme, t("console.device_info.field_mode"), false, false).child(
+                value_slot(
+                    None,
+                    format!("device-info-{ep}-val-mode"),
+                    mode.to_string(),
+                    false,
+                    theme,
+                    next_order(),
                 ),
-        ),
-    );
+            ),
+        );
+    }
+
+    let endpoint_for_copy = ep.to_string();
+    let endpoint_btn = style_copy_button(
+        Button::new("device-info-copy-endpoint"),
+        theme,
+        view.device_info_ui.is_copied("endpoint"),
+        Some(t("console.device_info.copy")),
+        Some(t("console.device_info.tooltip_copy_endpoint")),
+        false,
+    )
+    .on_click(cx.listener(move |view, _, _, cx| {
+        view.copy_device_info_text(
+            "endpoint".into(),
+            &endpoint_for_copy,
+            t("console.device_info.copied_endpoint"),
+            cx,
+        );
+    }));
+    let mut network = div()
+        .flex()
+        .flex_col()
+        .pt(px(14.0))
+        .mt(px(6.0))
+        .border_t_1()
+        .border_color(theme.border)
+        .child(section_heading(
+            theme,
+            t("console.device_info.section_network"),
+        ))
+        .child(
+            meta_row_shell(theme, "EndpointId", true, false)
+                .child(value_slot(
+                    Some("device-info-val-endpoint"),
+                    format!("device-info-{ep}-val-endpoint"),
+                    ep.to_string(),
+                    true,
+                    theme,
+                    next_order(),
+                ))
+                .child(div().flex_shrink_0().child(endpoint_btn)),
+        );
 
     if let Some(relay) = item
         .relay_url
         .as_deref()
         .map(str::trim)
-        .filter(|relay| !relay.is_empty())
+        .filter(|r| !r.is_empty())
     {
-        rows = rows.child(meta_row(
+        let relay_for_copy = relay.to_string();
+        let relay_btn = style_copy_button(
+            Button::new("device-info-copy-relay"),
             theme,
-            crate::i18n::t("console.device_info.field_relay"),
-            relay.to_string(),
-            true,
+            view.device_info_ui.is_copied("relay"),
+            Some(t("console.device_info.copy")),
+            Some(t("console.device_info.tooltip_copy_relay")),
             false,
-        ));
+        )
+        .on_click(cx.listener(move |view, _, _, cx| {
+            view.copy_device_info_text(
+                "relay".into(),
+                &relay_for_copy,
+                t("console.device_info.copied_relay"),
+                cx,
+            );
+        }));
+        network = network.child(
+            meta_row_shell(theme, t("console.device_info.field_relay"), false, false)
+                .child(value_slot(
+                    Some("device-info-val-relay"),
+                    format!("device-info-{ep}-val-relay"),
+                    relay.to_string(),
+                    true,
+                    theme,
+                    next_order(),
+                ))
+                .child(div().flex_shrink_0().child(relay_btn)),
+        );
     }
-    if !item.direct_addrs.is_empty() {
-        let joined = item
-            .direct_addrs
-            .iter()
-            .map(|addr| addr.trim())
-            .filter(|addr| !addr.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ");
-        if !joined.is_empty() {
-            rows = rows.child(meta_row(
-                theme,
-                crate::i18n::t("console.device_info.field_direct_addrs"),
-                joined,
-                true,
-                false,
-            ));
-        }
+
+    let addrs = normalized_direct_addrs(&item.direct_addrs);
+    if !addrs.is_empty() {
+        network = network.child(render_direct_addrs_section(
+            view, item, addrs, theme, next_order, cx,
+        ));
     }
 
     panel_card(theme)
         .bg(theme.surface)
-        .child(rows)
+        .gap(px(0.0))
+        .child(basic)
+        .child(network)
         .into_any_element()
 }
 
@@ -463,6 +492,11 @@ pub fn render(
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
+    let mut order: u64 = 0;
+    let mut next_order = || {
+        order += 1;
+        order
+    };
     let content = match view
         .more_devices
         .iter()
@@ -472,16 +506,13 @@ pub fn render(
             .flex()
             .flex_col()
             .gap(px(16.0))
-            .child(render_header_card(item, theme))
-            .child(render_readonly_notice(theme))
-            .child(render_metadata_card(item, theme, cx)),
+            .child(render_header_card(view, item, theme, &mut next_order, cx))
+            .child(render_metadata_card(view, item, theme, &mut next_order, cx)),
         None => div().flex().flex_col().child(empty_state(
             theme,
             IconName::Info,
-            crate::i18n::t("console.device_info.empty_title"),
-            Some(SharedString::from(crate::i18n::t(
-                "console.device_info.empty_desc",
-            ))),
+            t("console.device_info.empty_title"),
+            Some(SharedString::from(t("console.device_info.empty_desc"))),
         )),
     };
 

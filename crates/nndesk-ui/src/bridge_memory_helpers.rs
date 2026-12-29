@@ -39,6 +39,7 @@ pub(crate) struct InMemoryBridgeState {
     pub(crate) port_forward_owners: HashMap<Uuid, DeviceId>,
     pub(crate) settings: AppSettings,
     pub(crate) last_copied: Option<String>,
+    pub(crate) fail_next_copy_to_clipboard: Option<String>,
     pub(crate) launched_sessions: Vec<SessionLaunchRequest>,
     pub(crate) active_sessions: HashMap<DeviceId, usize>,
     pub(crate) recent_assist_targets: Vec<String>,
@@ -93,6 +94,7 @@ impl InMemoryUiBridge {
                 port_forward_owners: HashMap::new(),
                 settings,
                 last_copied: None,
+                fail_next_copy_to_clipboard: None,
                 launched_sessions: Vec::new(),
                 active_sessions: HashMap::new(),
                 recent_assist_targets: Vec::new(),
@@ -258,6 +260,13 @@ impl InMemoryUiBridge {
     pub fn inject_settings_save_error(&self, message: Option<String>) {
         if let Ok(mut guard) = self.state.lock() {
             guard.fail_next_settings_save = message;
+        }
+    }
+
+    /// 注入下一次写入剪贴板的错误原因，验证复制失败时不会伪造「已复制」状态。
+    pub fn inject_copy_to_clipboard_error(&self, message: Option<String>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.fail_next_copy_to_clipboard = message;
         }
     }
 

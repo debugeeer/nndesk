@@ -5,8 +5,8 @@
 use std::sync::{Arc, OnceLock};
 
 use gpui_kit::{
-    AnyElement, Div, FontWeight, Hsla, Image, ImageFormat, ObjectFit, SharedString, Window,
-    assets::IconName, component::Icon, div, img, prelude::*, px,
+    AnyElement, Div, ElementId, FontWeight, Hsla, Image, ImageFormat, ObjectFit, SharedString,
+    Window, assets::IconName, base::SelectableText, component::Icon, div, img, prelude::*, px,
 };
 use nndesk_domain::DeviceOs;
 
@@ -241,6 +241,38 @@ pub fn status_pill(theme: ThemeTokens, online: bool, label: impl Into<SharedStri
         .font_weight(FontWeight::SEMIBOLD)
         .child(status_dot(theme, online))
         .child(label.into())
+}
+
+/// 构造支持拖拽划选与 `Ctrl+C` / `Cmd+C` 复制的只读文本容器，避免截断导致窄窗下字符不可见或不可复制。
+///
+/// `SelectableText` 仅实现 `Element`，因此外层以 `div()` 承载字号、等宽字体、前景与文本光标样式；
+/// 禁止在外层追加 `.truncate()`，确保长标识与地址在窄窗口自然换行。
+pub fn selectable_text(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    theme: ThemeTokens,
+    mono: bool,
+    document_order: u64,
+) -> Div {
+    let selection_color = theme
+        .accent
+        .opacity(if theme.is_dark() { 0.28 } else { 0.22 });
+    let container = div()
+        .min_w_0()
+        .cursor_text()
+        .text_color(theme.foreground)
+        .child(
+            SelectableText::new(id, text)
+                .document_order(document_order)
+                .selection_color(selection_color),
+        );
+    if mono {
+        container
+            .font_family(ThemeTokens::mono_font_family())
+            .text_size(theme.text_xs)
+    } else {
+        container.text_size(theme.text_sm)
+    }
 }
 
 /// 渲染结构化空态容器，用于无设备、无发现节点或无传输任务时清晰引导下一步。

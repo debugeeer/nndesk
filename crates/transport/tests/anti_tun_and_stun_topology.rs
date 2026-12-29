@@ -606,3 +606,63 @@ async fn four_server_stun_classifies_cone_symmetric_udp_blocked_without_rebindin
     assert_eq!(loopback_probe.local_port, port_before);
     assert_eq!(loopback_probe.topology, StunNatTopology::Unknown);
 }
+
+/// 验证 `sanitize_direct_socket_addrs` 在同一优先级桶内具备确定性全序（IP 升序、端口升序），
+/// 任意输入排列都产出完全一致的顺序，防止轮询顺序翻转击穿 UI 快照 diff 门控。
+#[test]
+fn sanitize_direct_socket_addrs_is_deterministic_across_permutations() {
+    let v6_a = SocketAddr::from_str("[2408:8207:1800::1]:7000").expect("v6_a");
+    let v6_b = SocketAddr::from_str("[2408:8207:1800::2]:7000").expect("v6_b");
+    let v6_b_high_port = SocketAddr::from_str("[2408:8207:1800::2]:9000").expect("v6_b_high_port");
+    let lan_a = SocketAddr::from_str("192.168.1.10:4433").expect("lan_a");
+    let lan_b = SocketAddr::from_str("192.168.1.20:4433").expect("lan_b");
+    let lan_b_high_port = SocketAddr::from_str("192.168.1.20:8443").expect("lan_b_high_port");
+    let wan_a = SocketAddr::from_str("198.20.1.1:5000").expect("wan_a");
+    let wan_b = SocketAddr::from_str("198.20.1.2:5000").expect("wan_b");
+
+    let expected = vec![
+        v6_a,
+        v6_b,
+        v6_b_high_port,
+        wan_a,
+        wan_b,
+        lan_a,
+        lan_b,
+        lan_b_high_port,
+    ];
+
+    let perm_1 = [
+        lan_b_high_port,
+        wan_b,
+        v6_b_high_port,
+        lan_a,
+        v6_b,
+        wan_a,
+        lan_b,
+        v6_a,
+    ];
+    let perm_2 = [
+        wan_a,
+        v6_a,
+        lan_b,
+        v6_b,
+        lan_b_high_port,
+        wan_b,
+        v6_b_high_port,
+        lan_a,
+    ];
+    let perm_3 = [
+        lan_b,
+        lan_a,
+        v6_b,
+        v6_a,
+        v6_b_high_port,
+        lan_b_high_port,
+        wan_b,
+        wan_a,
+    ];
+
+    assert_eq!(sanitize_direct_socket_addrs(perm_1), expected);
+    assert_eq!(sanitize_direct_socket_addrs(perm_2), expected);
+    assert_eq!(sanitize_direct_socket_addrs(perm_3), expected);
+}

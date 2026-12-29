@@ -19,12 +19,12 @@ use gpui_kit::{
 use nndesk_domain::DeviceOs;
 
 use crate::{
-    console::{MainConsoleView, NoticeKind, settings_update},
+    console::{MainConsoleView, settings_update},
     i18n::{t, tf},
     session::input_bridge::current_local_os,
     theme::{
         ThemeTokens,
-        ui_surface::{brand_mark, mono_meta_badge, panel_card},
+        ui_surface::{brand_mark, mono_meta_badge, panel_card, selectable_text},
     },
 };
 
@@ -100,32 +100,33 @@ pub(crate) fn render_about_tab(
                         .icon(IconName::Copy)
                         .label(t("settings.about.copy_version"))
                         .on_click(cx.listener(move |view, _, _, cx| {
-                            match view.bridge.copy_to_clipboard(&copy_payload) {
-                                Ok(()) => view.show_notice(
-                                    NoticeKind::Success,
-                                    tf(
-                                        "settings.about.copy_version_success",
-                                        &[("payload", copy_payload.as_str())],
-                                    ),
-                                    cx,
+                            view.copy_text(
+                                &copy_payload,
+                                tf(
+                                    "settings.about.copy_version_success",
+                                    &[("payload", copy_payload.as_str())],
                                 ),
-                                Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-                            }
+                                cx,
+                            );
                         })),
                 ),
         )
         .child(about_meta_row(
+            "settings-about-val-platform",
             t("settings.about.platform"),
             platform_label,
             false,
             true,
+            1,
             theme,
         ))
         .child(about_meta_row(
+            "settings-about-val-license",
             t("settings.about.license"),
             "GPL-3.0-or-later",
             true,
             false,
+            2,
             theme,
         ));
 
@@ -138,12 +139,14 @@ pub(crate) fn render_about_tab(
         .into_any_element()
 }
 
-/// 渲染「关于」产品信息卡片中的单条对齐键值行，保持标签与数值稳定列对齐。
+/// 渲染「关于」产品信息卡片中的单条对齐键值行，数值使用可划选文本以保持与设备信息页一致。
 fn about_meta_row(
+    id: &'static str,
     label: &'static str,
     value: impl Into<SharedString>,
     mono: bool,
     border_bottom: bool,
+    document_order: u64,
     theme: ThemeTokens,
 ) -> AnyElement {
     div()
@@ -157,16 +160,11 @@ fn about_meta_row(
         })
         .child(
             div()
+                .flex_shrink_0()
                 .text_size(theme.text_sm)
                 .text_color(theme.muted)
                 .child(label),
         )
-        .child(
-            div()
-                .text_size(if mono { theme.text_xs } else { theme.text_sm })
-                .text_color(theme.foreground)
-                .when(mono, |el| el.font_family(ThemeTokens::mono_font_family()))
-                .child(value.into()),
-        )
+        .child(selectable_text(id, value, theme, mono, document_order))
         .into_any_element()
 }

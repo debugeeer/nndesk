@@ -80,6 +80,9 @@ impl UiAppBridge for InMemoryUiBridge {
 
     fn copy_to_clipboard(&self, text: &str) -> Result<(), String> {
         self.with_mut(|guard| {
+            if let Some(err) = guard.fail_next_copy_to_clipboard.take() {
+                return Err(err);
+            }
             guard.last_copied = Some(text.to_owned());
             Ok(())
         })

@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use chrono::Utc;
-use gpui_kit::AppContext as _;
+use gpui_kit::{AppContext as _, MouseButton, point, px};
 use nndesk_application::ports::storage::AppSettings;
 use nndesk_domain::{Device, DeviceInfoItem, DeviceInfoKind, DeviceOs, EndpointIdentity};
 use nndesk_ui::{
@@ -17,8 +17,10 @@ use nndesk_ui::{
     console::{
         actions::{console_nav_target_exists, resolve_console_fallback_nav},
         device_info_view::{
-            DEVICE_INFO_EMPTY_TITLE, DEVICE_INFO_READ_ONLY_NOTICE, kind_label, normalize_platform,
-            platform_label, role_label, status_label,
+            DEVICE_INFO_EMPTY_TITLE, DEVICE_INFO_READ_ONLY_NOTICE, DIRECT_ADDRS_COLLAPSED_LIMIT,
+            DeviceInfoUiState, DirectAddrFamily, classify_direct_addr_family, display_device_name,
+            format_device_info_summary, format_last_seen, kind_label, normalize_platform,
+            normalized_direct_addrs, platform_label, role_label, status_label,
         },
         sidebar::{SIDEBAR_PRIMARY_NAV_LABELS, more_device_nav_target},
     },
@@ -175,17 +177,64 @@ fn device_info_nav_falls_back_when_item_disappears_after_account_logout() {
     );
 }
 
+/// 解析源码中所有 `Button::new(...)` 调用的参数前缀，支持字面量与 `format!("...")`。
+///
+/// 通过解析实际参数而非写死按钮数量，既允许合理增加只读复制/展开按钮，
+/// 又防止任何非只读动作按钮借道混入视图层。
+fn extract_button_new_id_prefixes(source: &str) -> Vec<String> {
+    let needle = "Button::new(";
+    let mut results = Vec::new();
+    let mut rest = source;
+    while let Some(pos) = rest.find(needle) {
+        let after = rest[pos + needle.len()..].trim_start();
+        let literal_rest = if let Some(inner) = after.strip_prefix("format!(") {
+            inner.trim_start()
+        } else {
+            after
+        };
+        let Some(quoted) = literal_rest.strip_prefix('"') else {
+            let preview: String = after.chars().take(48).collect();
+            panic!("Button::new( 参数必须是字符串字面量或 format!(\"...\")，实际看到：{preview}");
+        };
+        let end = quoted
+            .find('"')
+            .unwrap_or_else(|| panic!("Button::new( 字符串字面量未闭合：{quoted}"));
+        results.push(quoted[..end].to_string());
+        rest = &quoted[end + 1..];
+    }
+    results
+}
+
 #[test]
 fn device_info_view_source_contract_is_strictly_read_only() {
-    let source = include_str!("../src/console/device_info_view.rs");
-    assert!(source.contains("DEVICE_INFO_READ_ONLY_NOTICE"));
-    assert!(source.contains("device-info-copy-endpoint"));
-    assert!(source.contains("console.device_info.copy"));
+    let view_source = include_str!("../src/console/device_info_view.rs");
+    let header_source = include_str!("../src/console/device_info_header.rs");
+    let combined = format!("{view_source}\n{header_source}");
+    assert!(view_source.contains("DEVICE_INFO_READ_ONLY_NOTICE"));
+    assert!(view_source.contains("device-info-copy-endpoint"));
+    assert!(view_source.contains("console.device_info.copy"));
     assert_eq!(nndesk_ui::i18n::t("console.device_info.copy"), "复制");
-    assert_eq!(
-        source.matches("Button::new(").count(),
-        1,
-        "只读设备信息页只允许唯一的 EndpointId 复制按钮"
+
+    let button_ids = extract_button_new_id_prefixes(&combined);
+    assert!(
+        button_ids.len() >= 5,
+        "只读设备信息页应至少包含摘要/EndpointId/中继/直连地址复制与展开按钮，实际数量：{}",
+        button_ids.len()
+    );
+    for id in &button_ids {
+        assert!(
+            id.starts_with("device-info-copy-") || id.starts_with("device-info-toggle-"),
+            "只读设备信息页仅允许复制或展开/收起按钮，发现非法按钮 ID：{id}"
+        );
+    }
+
+    assert!(
+        !combined.contains(".truncate("),
+        "只读设备信息页禁止使用 .truncate( 截断标识或网络地址"
+    );
+    assert!(
+        !combined.contains(".justify_end("),
+        "只读设备信息页禁止使用 .justify_end( 破坏统一左对齐脊线"
     );
 
     for forbidden in [
@@ -203,10 +252,165 @@ fn device_info_view_source_contract_is_strictly_read_only() {
         "Button::new(\"device-connect",
     ] {
         assert!(
-            !source.contains(forbidden),
+            !combined.contains(forbidden),
             "只读设备信息页不得包含可操作/修改路径：{forbidden}"
         );
     }
+}
+
+#[test]
+fn device_info_model_display_name_and_direct_addr_helpers() {
+    let ep = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    let mut item = sample_info_item(ep, DeviceInfoKind::LocalHost, "windows", true);
+    item.name = "  主力工作站  ".to_string();
+    assert_eq!(display_device_name(&item), "主力工作站");
+
+    item.name = "   \t  ".to_string();
+    assert_eq!(display_device_name(&item), item.endpoint_id.short_label());
+
+    item.name = String::new();
+    assert_eq!(display_device_name(&item), item.endpoint_id.short_label());
+
+    let raw_addrs = vec![
+        "  [2001:db8::1]:51820  ".to_string(),
+        String::new(),
+        "   ".to_string(),
+        " 192.168.1.10:51820 ".to_string(),
+        "[2001:db8::1]:51820".to_string(),
+        "10.0.0.5:41641".to_string(),
+        "  192.168.1.10:51820".to_string(),
+    ];
+    assert_eq!(
+        normalized_direct_addrs(&raw_addrs),
+        vec![
+            "[2001:db8::1]:51820",
+            "192.168.1.10:51820",
+            "10.0.0.5:41641",
+        ]
+    );
+
+    assert_eq!(
+        classify_direct_addr_family("192.168.1.10:51820"),
+        DirectAddrFamily::Ipv4
+    );
+    assert_eq!(
+        classify_direct_addr_family("[2001:db8::1]:51820"),
+        DirectAddrFamily::Ipv6
+    );
+    assert_eq!(
+        classify_direct_addr_family("2001:db8::1"),
+        DirectAddrFamily::Ipv6
+    );
+    assert_eq!(
+        classify_direct_addr_family("10.0.0.1"),
+        DirectAddrFamily::Ipv4
+    );
+    assert_eq!(
+        classify_direct_addr_family("192.168.1.1:notaport"),
+        DirectAddrFamily::Ipv4
+    );
+    assert_eq!(
+        classify_direct_addr_family("not-an-addr"),
+        DirectAddrFamily::Other
+    );
+    assert_eq!(classify_direct_addr_family("   "), DirectAddrFamily::Other);
+}
+
+#[test]
+fn device_info_model_summary_includes_non_empty_and_omits_optional_empty_fields() {
+    let ep = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    let ts = Utc::now();
+    let full_item = DeviceInfoItem {
+        endpoint_id: EndpointIdentity::parse(ep).expect("valid endpoint"),
+        name: "  研发笔记本  ".to_string(),
+        kind: DeviceInfoKind::LocalHost,
+        platform: "macos".to_string(),
+        online: Some(true),
+        last_seen_at: Some(ts),
+        relay_url: Some("  https://relay.example.com  ".to_string()),
+        direct_addrs: vec![
+            " 192.168.1.10:51820 ".to_string(),
+            "".to_string(),
+            "[2001:db8::1]:51820".to_string(),
+            "192.168.1.10:51820".to_string(),
+        ],
+        is_local: true,
+        service_mode_summary: Some("  独立桌面进程  ".to_string()),
+    };
+
+    let summary = format_device_info_summary(&full_item);
+    assert!(summary.contains("研发笔记本"));
+    assert!(summary.contains("macOS"));
+    assert!(summary.contains(kind_label(DeviceInfoKind::LocalHost)));
+    assert!(summary.contains(status_label(Some(true))));
+    assert!(summary.contains(&format_last_seen(ts)));
+    assert!(summary.contains("独立桌面进程"));
+    assert!(summary.contains(&format!("EndpointId: {ep}")));
+    assert!(summary.contains("https://relay.example.com"));
+    assert!(summary.contains("192.168.1.10:51820, [2001:db8::1]:51820"));
+    assert_eq!(summary.matches("192.168.1.10:51820").count(), 1);
+
+    let minimal_item = DeviceInfoItem {
+        endpoint_id: EndpointIdentity::parse(ep).expect("valid endpoint"),
+        name: "  ".to_string(),
+        kind: DeviceInfoKind::BrowserController,
+        platform: "unknown".to_string(),
+        online: None,
+        last_seen_at: None,
+        relay_url: Some("   ".to_string()),
+        direct_addrs: vec!["   ".to_string(), String::new()],
+        is_local: false,
+        service_mode_summary: Some("".to_string()),
+    };
+    let min_summary = format_device_info_summary(&minimal_item);
+    let t = nndesk_ui::i18n::t;
+    assert!(min_summary.contains(&minimal_item.endpoint_id.short_label()));
+    assert!(min_summary.contains(&format!("EndpointId: {ep}")));
+    assert!(!min_summary.contains(t("console.device_info.field_last_seen")));
+    assert!(!min_summary.contains(t("console.device_info.field_mode")));
+    assert!(!min_summary.contains(t("console.device_info.field_relay")));
+    assert!(!min_summary.contains(t("console.device_info.field_direct_addrs")));
+}
+
+#[test]
+fn device_info_ui_state_copy_generation_expand_and_reset() {
+    let ep_a = EndpointIdentity::parse("nnd1state00001").expect("valid ep_a");
+    let ep_b = EndpointIdentity::parse("nnd1state00002").expect("valid ep_b");
+    let mut state = DeviceInfoUiState::default();
+
+    let gen1 = state.mark_copied("endpoint");
+    assert!(state.is_copied("endpoint"));
+    assert!(!state.is_copied("relay"));
+
+    // 较新复制操作推进代次后，旧定时器回调必须返回 false 且不得误清当前反馈态。
+    let gen2 = state.mark_copied("relay");
+    assert!(gen2 > gen1);
+    assert!(!state.is_copied("endpoint"));
+    assert!(state.is_copied("relay"));
+    assert!(!state.clear_copied_if(gen1));
+    assert!(state.is_copied("relay"));
+
+    assert!(state.clear_copied_if(gen2));
+    assert!(!state.is_copied("relay"));
+    assert!(!state.clear_copied_if(gen2));
+
+    assert!(!state.is_direct_addrs_expanded(&ep_a));
+    state.toggle_direct_addrs_expanded(&ep_a);
+    assert!(state.is_direct_addrs_expanded(&ep_a));
+    assert!(!state.is_direct_addrs_expanded(&ep_b));
+
+    state.toggle_direct_addrs_expanded(&ep_b);
+    assert!(!state.is_direct_addrs_expanded(&ep_a));
+    assert!(state.is_direct_addrs_expanded(&ep_b));
+
+    state.toggle_direct_addrs_expanded(&ep_b);
+    assert!(!state.is_direct_addrs_expanded(&ep_b));
+
+    state.mark_copied("summary");
+    state.toggle_direct_addrs_expanded(&ep_a);
+    state.reset();
+    assert!(!state.is_copied("summary"));
+    assert!(!state.is_direct_addrs_expanded(&ep_a));
 }
 
 #[test]
@@ -402,6 +606,350 @@ fn sidebar_more_group_defaults_collapsed_and_opens_readonly_device_info(
                 "只读详情页不得出现操作入口：{forbidden_id}"
             );
         }
+    })
+    .unwrap();
+}
+
+/// 构造带有长 64 位十六进制 EndpointId、中继 URL 与多条 IPv4/IPv6 直连地址的只读设备夹具。
+fn make_rich_device_info_item() -> (DeviceInfoItem, Vec<String>) {
+    let ep = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    let raw_addrs = vec![
+        "  [2001:db8:85a3::8a2e:370:7334]:51820  ".to_string(),
+        "192.168.1.10:51820".to_string(),
+        "10.24.0.8:41641".to_string(),
+        "[fe80::1ff:fe23:4567:890a]:51820".to_string(),
+        "172.16.12.34:51820".to_string(),
+        "   ".to_string(),
+        "192.168.1.10:51820".to_string(),
+        "203.0.113.42:51820".to_string(),
+    ];
+    let expected_addrs = normalized_direct_addrs(&raw_addrs);
+    assert_eq!(expected_addrs.len(), 6);
+    let item = DeviceInfoItem {
+        endpoint_id: EndpointIdentity::parse(ep).expect("valid 64-char hex endpoint"),
+        name: "核心研发主机".to_string(),
+        kind: DeviceInfoKind::LocalHost,
+        platform: "windows".to_string(),
+        online: Some(true),
+        last_seen_at: Some(Utc::now()),
+        relay_url: Some("https://relay.nndesk.example.com:8443".to_string()),
+        direct_addrs: raw_addrs,
+        is_local: true,
+        service_mode_summary: Some("独立桌面进程".to_string()),
+    };
+    (item, expected_addrs)
+}
+
+/// 在真实 GPUI 窗口中验证所有值槽位共享同一垂直对齐脊线（误差 <= 0.5px）。
+#[gpui_kit::test]
+fn device_info_value_slots_share_vertical_alignment_spine(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::test::TestWindowExt;
+
+    cx.update(gpui_kit::init);
+    let (item, _) = make_rich_device_info_item();
+    let local = item.endpoint_id.clone();
+    let bridge = Arc::new(InMemoryUiBridge::new(
+        local.clone(),
+        Vec::new(),
+        Vec::new(),
+        AppSettings::default(),
+    ));
+    bridge.set_more_devices(vec![item]);
+    let handle = cx.add_window({
+        let bridge = bridge.clone();
+        move |window, cx| MainConsoleView::new(bridge, window, cx)
+    });
+    let row_id = format!("sidebar-more-device-{}", local.as_str());
+
+    cx.update_window(handle.into(), move |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-group-more", cx);
+        window.click(row_id, cx);
+        window.render_frame(cx);
+
+        let platform_left = window.find("device-info-val-platform").bounds().left();
+        let type_left = window.find("device-info-val-type").bounds().left();
+        let endpoint_left = window.find("device-info-val-endpoint").bounds().left();
+        let relay_left = window.find("device-info-val-relay").bounds().left();
+        let addrs_left = window.find("device-info-val-direct-addrs").bounds().left();
+
+        for (label, left) in [
+            ("type", type_left),
+            ("endpoint", endpoint_left),
+            ("relay", relay_left),
+            ("direct-addrs", addrs_left),
+        ] {
+            let delta = (f32::from(left) - f32::from(platform_left)).abs();
+            assert!(
+                delta <= 0.5,
+                "{label} 左边界 {left:?} 与 platform 左边界 {platform_left:?} 偏差 {delta:.2}px，超过 0.5px 脊线阈值"
+            );
+        }
+    })
+    .unwrap();
+}
+
+/// 在真实 GPUI 窗口中验证多直连地址折叠/展开切换以及全部只读复制按钮的剪贴板闭环。
+#[gpui_kit::test]
+fn device_info_direct_addrs_toggle_and_copy_buttons_round_trip(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::test::TestWindowExt;
+
+    cx.update(gpui_kit::init);
+    let (item, expected_addrs) = make_rich_device_info_item();
+    let expected_summary = format_device_info_summary(&item);
+    let local = item.endpoint_id.clone();
+    let relay_url = item.relay_url.clone().expect("relay_url present");
+    let bridge = Arc::new(InMemoryUiBridge::new(
+        local.clone(),
+        Vec::new(),
+        Vec::new(),
+        AppSettings::default(),
+    ));
+    bridge.set_more_devices(vec![item.clone()]);
+    let handle = cx.add_window({
+        let bridge = bridge.clone();
+        move |window, cx| MainConsoleView::new(bridge, window, cx)
+    });
+    let row_id = format!("sidebar-more-device-{}", local.as_str());
+    let bridge_assert = bridge.clone();
+
+    cx.update_window(handle.into(), move |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-group-more", cx);
+        window.click(row_id, cx);
+        window.render_frame(cx);
+
+        for i in 0..DIRECT_ADDRS_COLLAPSED_LIMIT {
+            assert!(
+                window
+                    .try_find(format!("device-info-direct-row-{i}"))
+                    .is_some(),
+                "默认折叠态应展示前 4 条直连地址中的第 {i} 条"
+            );
+        }
+        for i in DIRECT_ADDRS_COLLAPSED_LIMIT..expected_addrs.len() {
+            assert!(
+                window
+                    .try_find(format!("device-info-direct-row-{i}"))
+                    .is_none(),
+                "默认折叠态不得展示第 {i} 条直连地址"
+            );
+        }
+        assert!(window.try_find("device-info-toggle-direct-addrs").is_some());
+
+        // 展开全部直连地址。
+        window.click("device-info-toggle-direct-addrs", cx);
+        window.render_frame(cx);
+        for i in 0..expected_addrs.len() {
+            assert!(
+                window
+                    .try_find(format!("device-info-direct-row-{i}"))
+                    .is_some(),
+                "展开后应展示全部 6 条直连地址中的第 {i} 条"
+            );
+        }
+
+        // 再次点击应折叠回前 4 条。
+        window.click("device-info-toggle-direct-addrs", cx);
+        window.render_frame(cx);
+        for i in DIRECT_ADDRS_COLLAPSED_LIMIT..expected_addrs.len() {
+            assert!(
+                window
+                    .try_find(format!("device-info-direct-row-{i}"))
+                    .is_none(),
+                "再次收起后第 {i} 条直连地址应重新隐藏"
+            );
+        }
+
+        // 重新展开并逐一校验所有复制按钮的真实剪贴板输出。
+        window.click("device-info-toggle-direct-addrs", cx);
+        window.render_frame(cx);
+
+        window.click("device-info-copy-endpoint", cx);
+        assert_eq!(
+            bridge_assert.last_copied().as_deref(),
+            Some(local.as_str()),
+            "复制 EndpointId 必须写入完整 64 位标识"
+        );
+
+        window.click("device-info-copy-relay", cx);
+        assert_eq!(
+            bridge_assert.last_copied().as_deref(),
+            Some(relay_url.as_str()),
+            "复制中继地址必须写入完整 URL"
+        );
+
+        window.click("device-info-copy-direct-5", cx);
+        assert_eq!(
+            bridge_assert.last_copied().as_deref(),
+            Some(expected_addrs[5].as_str()),
+            "展开后末尾第 6 条直连地址必须可独立复制"
+        );
+
+        window.click("device-info-copy-direct-all", cx);
+        let joined = expected_addrs.join("\n");
+        assert_eq!(
+            bridge_assert.last_copied().as_deref(),
+            Some(joined.as_str()),
+            "全部复制按钮必须写入换行分隔且去重保序的直连地址列表"
+        );
+
+        window.click("device-info-copy-summary", cx);
+        let copied_summary = bridge_assert.last_copied().expect("summary copied");
+        assert_eq!(copied_summary, expected_summary);
+        assert!(copied_summary.contains(&item.name));
+        assert!(copied_summary.contains(local.as_str()));
+        assert!(copied_summary.contains(&relay_url));
+        for addr in &expected_addrs {
+            assert!(
+                copied_summary.contains(addr),
+                "摘要复制文本遗漏直连地址：{addr}"
+            );
+        }
+    })
+    .unwrap();
+}
+
+/// 在挂载 `base::Root`（含 `TextSelectionLayer`）的真实 GPUI 窗口中验证鼠标拖拽划选与零溢出换行。
+#[gpui_kit::test]
+fn device_info_supports_real_mouse_drag_text_selection_without_overflow(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::test::{TestEventExt as _, TestWindowExt};
+
+    cx.update(gpui_kit::init);
+    let (item, _) = make_rich_device_info_item();
+    let local = item.endpoint_id.clone();
+    let full_endpoint = local.as_str().to_string();
+    let bridge = Arc::new(InMemoryUiBridge::new(
+        local.clone(),
+        Vec::new(),
+        Vec::new(),
+        AppSettings::default(),
+    ));
+    bridge.set_more_devices(vec![item]);
+    let handle = cx.add_window({
+        let bridge = bridge.clone();
+        move |window, cx| {
+            let console = cx.new(|cx| MainConsoleView::new(bridge, window, cx));
+            gpui_kit::base::Root::new(console, window, cx)
+        }
+    });
+    let row_id = format!("sidebar-more-device-{}", local.as_str());
+
+    cx.update_window(handle.into(), move |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-group-more", cx);
+        window.click(row_id, cx);
+        window.render_frame(cx);
+
+        let pane_bounds = window.find("console-pane-device-info").bounds();
+        let endpoint_bounds = window.find("device-info-val-endpoint").bounds();
+        let copy_endpoint_bounds = window.find("device-info-copy-endpoint").bounds();
+        let direct_list_bounds = window.find("device-info-val-direct-addrs").bounds();
+        let direct_row_bounds = window.find("device-info-direct-row-0").bounds();
+
+        assert!(
+            endpoint_bounds.right() <= pane_bounds.right() + px(0.5),
+            "EndpointId 值槽右缘 {:?} 超出内容区右缘 {:?}",
+            endpoint_bounds.right(),
+            pane_bounds.right()
+        );
+        assert!(
+            direct_row_bounds.right() <= pane_bounds.right() + px(0.5),
+            "直连地址行右缘 {:?} 超出内容区右缘 {:?}",
+            direct_row_bounds.right(),
+            pane_bounds.right()
+        );
+        let right_delta = (f32::from(direct_list_bounds.right())
+            - f32::from(copy_endpoint_bounds.right()))
+        .abs();
+        assert!(
+            right_delta <= 2.0,
+            "直连地址列表右缘 {:?} 应与 EndpointId 复制按钮右缘 {:?} 对齐（偏差 {right_delta:.2}px），避免外置「复制全部」挤压地址宽度",
+            direct_list_bounds.right(),
+            copy_endpoint_bounds.right()
+        );
+
+        let y = endpoint_bounds.top() + px(8.0);
+        let start = point(endpoint_bounds.left() + px(4.0), y);
+        let mid = point(endpoint_bounds.left() + endpoint_bounds.size.width * 0.5, y);
+        let end = point(endpoint_bounds.right() - px(4.0), y);
+
+        window.pointer_down(start, MouseButton::Left, cx);
+        window.pointer_move(mid, Some(MouseButton::Left), cx);
+        window.pointer_move(end, Some(MouseButton::Left), cx);
+        window.pointer_up(end, MouseButton::Left, cx);
+        window.render_frame(cx);
+
+        let selected = gpui_kit::base::TextSelection::selected_text(window, cx);
+        assert!(
+            !selected.is_empty(),
+            "鼠标拖过 EndpointId 后 TextSelection::selected_text 不得为空"
+        );
+        assert!(
+            full_endpoint.contains(&selected),
+            "划选文本 {:?} 必须是完整 EndpointId {:?} 的子串",
+            selected,
+            full_endpoint
+        );
+    })
+    .unwrap();
+}
+
+/// 在真实 GPUI 窗口中验证剪贴板写入失败时诚实报错且不伪造「已复制」状态，重试成功后恢复闭环。
+#[gpui_kit::test]
+fn device_info_failed_clipboard_copy_does_not_fake_copied_state(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::test::TestWindowExt;
+
+    cx.update(gpui_kit::init);
+    let (item, _) = make_rich_device_info_item();
+    let local = item.endpoint_id.clone();
+    let bridge = Arc::new(InMemoryUiBridge::new(
+        local.clone(),
+        Vec::new(),
+        Vec::new(),
+        AppSettings::default(),
+    ));
+    bridge.set_more_devices(vec![item]);
+    bridge.inject_copy_to_clipboard_error(Some("剪贴板被占用".to_string()));
+    let handle = cx.add_window({
+        let bridge = bridge.clone();
+        move |window, cx| MainConsoleView::new(bridge, window, cx)
+    });
+    let row_id = format!("sidebar-more-device-{}", local.as_str());
+    let bridge_assert = bridge.clone();
+
+    cx.update_window(handle.into(), move |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-group-more", cx);
+        window.click(row_id, cx);
+        window.render_frame(cx);
+
+        window.click("device-info-copy-endpoint", cx);
+        window.render_frame(cx);
+        assert!(
+            bridge_assert.last_copied().is_none(),
+            "剪贴板写入失败时不得写入伪造剪贴板内容"
+        );
+        assert_eq!(
+            window.find("device-info-copy-endpoint").label(),
+            Some("复制"),
+            "剪贴板写入失败时按钮文案不得切换为「已复制」"
+        );
+
+        // 错误消费后重试应真实成功并写入完整 EndpointId。
+        window.click("device-info-copy-endpoint", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            bridge_assert.last_copied().as_deref(),
+            Some(local.as_str()),
+            "重试成功后应写入完整 EndpointId"
+        );
+        assert_eq!(
+            window.find("device-info-copy-endpoint").label(),
+            Some("已复制")
+        );
     })
     .unwrap();
 }

@@ -28,6 +28,7 @@ impl Render for MainConsoleView {
             self.refresh_input_placeholders(window, cx);
             // 语言切换同步刷新驱动下拉选项、未受管密码占位符与本地化快照，避免首帧残余旧语言文案。
             self.node_status = self.bridge.local_node_status();
+            self.more_devices = self.bridge.more_devices();
             self.peripheral_drivers = self.bridge.peripheral_driver_snapshot();
             self.account_snapshot = self.bridge.account_snapshot();
             self.update_status = self.bridge.update_status();

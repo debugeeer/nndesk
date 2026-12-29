@@ -46,6 +46,7 @@ pub mod controlled_view;
 pub mod device_detail;
 pub mod device_grid;
 pub mod device_hero;
+pub mod device_info_model;
 pub mod device_info_view;
 pub mod file_drawer;
 mod modals;
@@ -159,6 +160,8 @@ pub struct MainConsoleView {
     pub(crate) devices: Vec<Device>,
     /// 侧栏「更多」只读设备信息快照（本机与未配对移动端/浏览器/桌面主控端）。
     pub(crate) more_devices: Vec<DeviceInfoItem>,
+    /// 只读设备信息页的窗口内瞬态复制反馈与直连地址展开态。
+    pub(crate) device_info_ui: device_info_model::DeviceInfoUiState,
     pub(crate) active_session_counts: HashMap<DeviceId, usize>,
     pub(crate) lan_peers: Vec<DiscoveredLanPeer>,
     pub(crate) incoming_controllers: Vec<IncomingControllerSession>,
@@ -590,6 +593,7 @@ impl MainConsoleView {
             temporary_pin,
             devices,
             more_devices,
+            device_info_ui: Default::default(),
             active_session_counts,
             lan_peers,
             incoming_controllers,

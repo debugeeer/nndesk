@@ -346,3 +346,65 @@ async fn wake_wol_validates_and_sends_explicit_config() {
         DeviceDirectoryService::new(Arc::new(MemoryDeviceRepository::default()), None, None);
     assert!(without_wol.wake_wol(&config).await.is_err());
 }
+
+/// 验证本机与远端主控条目的空白 `relay_url` 会折叠为 `None`，且 `direct_addrs` 会裁剪空白、剔除空项并保序去重。
+#[test]
+fn more_projection_normalizes_relay_url_and_direct_addrs_for_local_and_remote() {
+    let mut local = local_item();
+    local.relay_url = Some("   \t ".to_owned());
+    local.direct_addrs = vec![
+        " 192.168.1.10:4433 ".to_owned(),
+        "".to_owned(),
+        "   ".to_owned(),
+        "10.0.0.2:5000".to_owned(),
+        "192.168.1.10:4433".to_owned(),
+        "\t10.0.0.2:5000\n".to_owned(),
+    ];
+
+    let mut mobile = controller(
+        "mobile-norm-001",
+        "Phone",
+        "ios",
+        Some("mobile"),
+        None,
+        true,
+    );
+    mobile.relay_url = Some("  https://relay.example.com/  ".to_owned());
+    mobile.direct_addrs = vec![
+        " 203.0.113.10:4433 ".to_owned(),
+        " ".to_owned(),
+        "203.0.113.10:4433".to_owned(),
+        " [2001:db8::1]:4433 ".to_owned(),
+    ];
+
+    let mut web = controller("web-norm-001", "Browser", "web", Some("web"), None, false);
+    web.relay_url = Some("".to_owned());
+    web.direct_addrs = vec!["   ".to_owned(), "".to_owned()];
+
+    let items = build_more_device_info_items(local, &[], &[], &[mobile, web]);
+
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].endpoint_id, endpoint("local-node-0001"));
+    assert_eq!(items[0].relay_url, None);
+    assert_eq!(
+        items[0].direct_addrs,
+        vec!["192.168.1.10:4433".to_owned(), "10.0.0.2:5000".to_owned()]
+    );
+
+    assert_eq!(items[1].endpoint_id, endpoint("mobile-norm-001"));
+    assert_eq!(
+        items[1].relay_url.as_deref(),
+        Some("https://relay.example.com/")
+    );
+    assert_eq!(
+        items[1].direct_addrs,
+        vec![
+            "203.0.113.10:4433".to_owned(),
+            "[2001:db8::1]:4433".to_owned()
+        ]
+    );
+
+    assert_eq!(items[2].endpoint_id, endpoint("web-norm-001"));
+    assert_eq!(items[2].relay_url, None);
+    assert!(items[2].direct_addrs.is_empty());
+}

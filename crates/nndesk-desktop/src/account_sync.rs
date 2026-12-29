@@ -808,6 +808,9 @@ impl AccountSyncManager {
     }
 
     /// 构造不依赖账号快照的本机主机只读条目，保证离线与注销态也能展示当前有效主机。
+    ///
+    /// 委派模式下严格通过 `resolve_local_self_network_info` 读取系统服务 `H` 的网络信息并在
+    /// 离线时清空陈旧地址，避免误将桌面主控进程 `V` 的中继/直连地址投影成被控主机地址。
     pub(crate) fn local_self_device_info(&self) -> DeviceInfoItem {
         let endpoint_id = self.effective_host_endpoint_id();
         let name = self
@@ -815,6 +818,24 @@ impl AccountSyncManager {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
+        let service_online = self
+            .service_host
+            .as_ref()
+            .map(|service| service.is_online());
+        let service_addr = match (&self.service_host, service_online) {
+            (Some(service), Some(true)) => Some(service.peer_address()),
+            _ => None,
+        };
+        let local_addr = if service_online.is_none() {
+            self.endpoint.local_peer_address().ok()
+        } else {
+            None
+        };
+        let (relay_url, direct_addrs) = resolve_local_self_network_info(
+            service_online,
+            service_addr.as_ref(),
+            local_addr.as_ref(),
+        );
         DeviceInfoItem {
             endpoint_id,
             name,
@@ -823,19 +844,10 @@ impl AccountSyncManager {
                 crate::shared_peer::current_device_os(),
             )
             .to_owned(),
-            online: Some(
-                self.service_host
-                    .as_ref()
-                    .map(|service| service.is_online())
-                    .unwrap_or_else(|| !self.endpoint.is_closed()),
-            ),
+            online: Some(service_online.unwrap_or_else(|| !self.endpoint.is_closed())),
             last_seen_at: None,
-            relay_url: None,
-            direct_addrs: self
-                .endpoint
-                .local_peer_address()
-                .map(|address| address.direct_addrs)
-                .unwrap_or_default(),
+            relay_url,
+            direct_addrs,
             is_local: true,
             service_mode_summary: Some(if self.service_host.is_some() {
                 nndesk_ui::i18n::t("desktop.account.host_mode_service").to_owned()
@@ -891,4 +903,46 @@ impl AccountSyncManager {
             cancel.cancel();
         }
     }
+}
+
+/// 按运行模式解析本机主机条目应展示的 `(relay_url, direct_addrs)`。
+///
+/// 设计原因：委派模式下被控身份属于系统服务 `H` 而非桌面主控进程 `V`。
+/// - `service_online == Some(true)`：使用 `H` 的归一化网络地址；
+/// - `service_online == Some(false)`：返回空地址，防止服务离线时泄漏 `V` 的活跃地址或残留陈旧值；
+/// - `service_online == None`（独立模式）：使用桌面进程自身的归一化网络地址。
+pub fn resolve_local_self_network_info(
+    service_online: Option<bool>,
+    service_addr: Option<&PeerAddress>,
+    local_addr: Option<&PeerAddress>,
+) -> (Option<String>, Vec<String>) {
+    match service_online {
+        Some(true) => normalize_peer_address_network_info(service_addr),
+        Some(false) => (None, Vec::new()),
+        None => normalize_peer_address_network_info(local_addr),
+    }
+}
+
+/// 归一化 `PeerAddress` 中的中继与直连地址：裁剪空白、空串转 `None`、直连地址保序去重。
+fn normalize_peer_address_network_info(
+    addr: Option<&PeerAddress>,
+) -> (Option<String>, Vec<String>) {
+    let Some(addr) = addr else {
+        return (None, Vec::new());
+    };
+    let relay_url = addr
+        .relay_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_owned);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut direct_addrs = Vec::with_capacity(addr.direct_addrs.len());
+    for raw in &addr.direct_addrs {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed) {
+            direct_addrs.push(trimmed.to_owned());
+        }
+    }
+    (relay_url, direct_addrs)
 }
