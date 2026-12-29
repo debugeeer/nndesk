@@ -23,8 +23,9 @@ pub(crate) use elevation::{
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use nndesk_application::{
-    AppError, ControlMessage, SECURITY_RESOURCE_INPUT_LOCK, SECURITY_RESOURCE_PRIVACY_SCREEN,
-    SecurityCommandOutcome, SystemControlKind, compensate_privacy_mode_to_prior_mode,
+    AppError, ControlMessage, DEFAULT_CONTROLLED_TOPOLOGY_RESET_WINDOW,
+    SECURITY_RESOURCE_INPUT_LOCK, SECURITY_RESOURCE_PRIVACY_SCREEN, SecurityCommandOutcome,
+    SystemControlKind, compensate_privacy_mode_to_prior_mode,
     host::host_orchestrator::PendingDisplayAttach, register_security_command,
     run_security_command_with_cancel,
 };
@@ -71,15 +72,20 @@ pub(crate) fn spawn_bounded_system_ack_op<F, M>(
     spawn_system_ack_op_inner(ctx, kind, None, op_label, op, on_success);
 }
 
-/// 安全命令元数据：合并目标、请求序号、标签与 owner，统一凭证生命周期入口。
+/// 安全命令元数据：合并目标、请求序号、标签、owner 与受控拓扑围栏标志，统一凭证生命周期入口。
 struct SecurityControlOpMeta {
     kind: SystemControlKind,
     request_seq: Option<u64>,
     op_label: &'static str,
     owner: String,
+    track_topology_transition: bool,
 }
 
 /// 隐私屏/物理输入锁专用安全命令执行器：凭证约束、超时撤销、迟到副作用立即补偿。
+///
+/// 设计原因：Windows 息屏防窥（`MonitorPowerOff`）会触发显示器上下电与身份重排，
+/// 启用 `track_topology_transition` 时在命令执行及撤销补偿期间持有受控拓扑围栏，
+/// 并在生效或撤销后登记待重置时间窗。
 fn spawn_security_control_op<F, M, C>(
     ctx: Arc<ControlRxContext>,
     meta: SecurityControlOpMeta,
@@ -99,6 +105,7 @@ fn spawn_security_control_op<F, M, C>(
         request_seq,
         op_label,
         owner,
+        track_topology_transition,
     } = meta;
     let canonical_target = match kind {
         SystemControlKind::PrivacyScreen => SECURITY_RESOURCE_PRIVACY_SCREEN,
@@ -107,6 +114,8 @@ fn spawn_security_control_op<F, M, C>(
     };
     let credential = register_security_command(&owner, canonical_target, OS_CONTROL_OP_TIMEOUT);
     let cancel_ctrl = ctx.cancel_ctrl.clone();
+    let transition_guard =
+        track_topology_transition.then(|| ctx.orchestrator.begin_controlled_topology_transition());
     tokio::spawn(async move {
         let outcome = run_security_command_with_cancel(
             credential,
@@ -119,6 +128,11 @@ fn spawn_security_control_op<F, M, C>(
         let (accepted, detail) = match outcome {
             SecurityCommandOutcome::Applied => {
                 on_success(&ctx.power_guard);
+                if track_topology_transition {
+                    ctx.orchestrator.mark_controlled_topology_reset_pending(
+                        DEFAULT_CONTROLLED_TOPOLOGY_RESET_WINDOW,
+                    );
+                }
                 (true, None)
             }
             SecurityCommandOutcome::Failed(reason) => {
@@ -136,6 +150,11 @@ fn spawn_security_control_op<F, M, C>(
                 if ctx.cancel_ctrl.is_cancelled() {
                     restore_power_guard_bounded(ctx.power_guard.clone(), true).await;
                 }
+                if track_topology_transition {
+                    ctx.orchestrator.mark_controlled_topology_reset_pending(
+                        DEFAULT_CONTROLLED_TOPOLOGY_RESET_WINDOW,
+                    );
+                }
                 warn!(
                     session_id = %ctx.session_id,
                     action = ?kind,
@@ -151,6 +170,12 @@ fn spawn_security_control_op<F, M, C>(
                 (false, Some(detail))
             }
             SecurityCommandOutcome::TimedOut => {
+                if track_topology_transition {
+                    // 超时后台监听任务仍可能在阻塞调用结束后触发迟到生效与补偿，登记待重置窗以允许后续身份变化自愈。
+                    ctx.orchestrator.mark_controlled_topology_reset_pending(
+                        DEFAULT_CONTROLLED_TOPOLOGY_RESET_WINDOW,
+                    );
+                }
                 warn!(session_id = %ctx.session_id, action = ?kind, "{op_label}执行超时，已撤销命令凭证");
                 (
                     false,
@@ -160,6 +185,7 @@ fn spawn_security_control_op<F, M, C>(
                 )
             }
         };
+        drop(transition_guard);
         match request_seq {
             Some(seq) => {
                 send_system_control_ack_tracked(
@@ -279,6 +305,8 @@ pub(crate) fn spawn_privacy_screen_op(ctx: Arc<ControlRxContext>, enabled: bool)
             request_seq: None,
             op_label: "开关远端防窥黑屏",
             owner,
+            track_topology_transition: cfg!(windows)
+                && prior_mode == PrivacyScreenMode::MonitorPowerOff,
         },
         move |ticket| sys.set_privacy_screen_with_ticket(enabled, ticket),
         move |guard| guard.mark_privacy_screen(enabled),
@@ -302,6 +330,9 @@ pub(crate) fn spawn_privacy_mode_op(ctx: Arc<ControlRxContext>, mode: PrivacyScr
             request_seq: None,
             op_label: "切换远端防窥模式",
             owner,
+            track_topology_transition: cfg!(windows)
+                && (prior_mode == PrivacyScreenMode::MonitorPowerOff
+                    || mode == PrivacyScreenMode::MonitorPowerOff),
         },
         move |ticket| sys.set_privacy_mode_with_ticket(mode, ticket),
         move |guard| guard.mark_privacy_screen(active),
@@ -329,6 +360,9 @@ pub(crate) fn spawn_tracked_privacy_mode_op(
             request_seq: Some(request_seq),
             op_label: "切换远端防窥模式",
             owner,
+            track_topology_transition: cfg!(windows)
+                && (prior_mode == PrivacyScreenMode::MonitorPowerOff
+                    || mode == PrivacyScreenMode::MonitorPowerOff),
         },
         move |ticket| sys.set_privacy_mode_with_ticket(mode, ticket),
         move |guard| guard.mark_privacy_screen(active),
@@ -352,6 +386,7 @@ pub(crate) fn spawn_lock_remote_input_op(ctx: Arc<ControlRxContext>, locked: boo
             request_seq: None,
             op_label: "切换远端物理键鼠锁定状态",
             owner,
+            track_topology_transition: false,
         },
         move |ticket| sys.set_input_locked_for_owner_with_ticket(locked, &owner_for_op, ticket),
         move |guard| guard.mark_input_locked(locked),
@@ -379,6 +414,7 @@ pub(crate) fn spawn_tracked_lock_remote_input_op(
             request_seq: Some(request_seq),
             op_label: "切换远端物理键鼠锁定状态",
             owner,
+            track_topology_transition: false,
         },
         move |ticket| sys.set_input_locked_for_owner_with_ticket(locked, &owner_for_op, ticket),
         move |guard| guard.mark_input_locked(locked),
@@ -465,6 +501,8 @@ async fn attach_virtual_display_locked(
         .map(|d| d.name)
         .collect();
     // 本次尝试的确认状态：提交成功后即使后续缺屏/送达失败也不再允许回滚。
+    // 全生命周期持有受控显示拓扑围栏，防止并发漂移提交污染代际与注入器设备身份表。
+    let _transition_guard = ctx.orchestrator.begin_controlled_topology_transition();
     let mut attempt = PendingDisplayAttach::begin(&ctx.orchestrator, ctx.session_id);
 
     let orch = Arc::clone(&ctx.orchestrator);
@@ -478,6 +516,8 @@ async fn attach_virtual_display_locked(
     attempt.observe_attached(&ctx.orchestrator, ctx.session_id);
 
     if ctx.cancel_ctrl.is_cancelled() {
+        ctx.orchestrator
+            .mark_controlled_topology_reset_pending(DEFAULT_CONTROLLED_TOPOLOGY_RESET_WINDOW);
         return Ok(());
     }
 
@@ -493,7 +533,12 @@ async fn attach_virtual_display_locked(
     attempt.observe_attachment(base_gen, handle.clone());
     for _ in 0..2 {
         let observed = tokio::select! {
-            _ = ctx.cancel_ctrl.cancelled() => return Ok(()),
+            _ = ctx.cancel_ctrl.cancelled() => {
+                ctx.orchestrator.mark_controlled_topology_reset_pending(
+                    DEFAULT_CONTROLLED_TOPOLOGY_RESET_WINDOW,
+                );
+                return Ok(());
+            }
             observed = poll_dxgi_virtual_display(&ctx.orchestrator, &prev_names, handle.device_name(), expected_mode) => observed,
         };
 
@@ -518,6 +563,8 @@ async fn attach_virtual_display_locked(
             }
         }
         if ctx.cancel_ctrl.is_cancelled() || !ctx.orchestrator.is_session_active(sid) {
+            ctx.orchestrator
+                .mark_controlled_topology_reset_pending(DEFAULT_CONTROLLED_TOPOLOGY_RESET_WINDOW);
             return Ok(());
         }
         let Some((generation, current)) = ctx.orchestrator.active_display_attachment(sid) else {
@@ -583,6 +630,7 @@ fn run_virtual_display_attach_task(ctx: Arc<ControlRxContext>, req_msg: ControlM
 pub(crate) fn spawn_detach_virtual_display_op(ctx: Arc<ControlRxContext>, display_id: u16) {
     tokio::spawn(async move {
         let _display_guard = ctx.display_op_lock.lock().await;
+        let _transition_guard = ctx.orchestrator.begin_controlled_topology_transition();
         ctx.subordinate_runners
             .unsubscribe_display(display_id)
             .await;
@@ -628,6 +676,7 @@ pub(crate) fn spawn_detach_virtual_display_op(ctx: Arc<ControlRxContext>, displa
 pub(crate) fn spawn_restore_displays_op(ctx: Arc<ControlRxContext>) {
     tokio::spawn(async move {
         let _display_guard = ctx.display_op_lock.lock().await;
+        let _transition_guard = ctx.orchestrator.begin_controlled_topology_transition();
         ctx.subordinate_runners
             .shutdown_all(nndesk_application::ShutdownDeadline::from_timeout(
                 Duration::from_secs(2),

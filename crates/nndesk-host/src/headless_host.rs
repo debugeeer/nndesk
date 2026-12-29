@@ -56,7 +56,8 @@ use tracing::{info, warn};
 use crate::{
     cloud_sync::HostCloudSyncManager,
     host_file_security::{
-        create_headless_power_and_viewport_control, detect_is_system_service_process,
+        create_headless_power_and_viewport_control, detect_has_elevated_input_privilege,
+        detect_is_system_service_process,
     },
     host_prefs::{HostRuntimePrefs, map_dto_auth_mode},
     session_pumps::{CapturerFactoryFn, InjectorFactoryFn, RunningHostSession, SessionPumpDeps},
@@ -511,9 +512,13 @@ impl HeadlessHostRuntime {
                 custom_cap_for_provider.load(std::sync::atomic::Ordering::Acquire),
             )
         });
+        let has_elevated_input_privilege = config
+            .input_elevation_privilege_override
+            .unwrap_or_else(detect_has_elevated_input_privilege);
         let pump_deps = SessionPumpDeps {
             config_root: Some(config.layout.root().to_path_buf()),
             is_system_service,
+            has_elevated_input_privilege,
             viewport_fit,
             orchestrator: Arc::clone(&orchestrator),
             file_transfer,

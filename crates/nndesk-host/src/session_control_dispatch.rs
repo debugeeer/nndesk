@@ -43,6 +43,34 @@ pub(crate) struct ExplicitSwitchArgs<'a> {
     pub(crate) peer: &'a Arc<nndesk_transport::IrohPeerTransport>,
 }
 
+/// 评估无头被控端 `RequestInputElevation` 请求的真实受理结果与面向用户的中文说明。
+///
+/// 设计原因：仅当会话为 `FullControl`、当前平台为 Windows 且进程实际具备 `SYSTEM` 或 `uiAccess=true`
+/// 权限时才返回 `accepted = true`；其余场景必须如实拒绝并给出可执行的恢复指引，
+/// 杜绝无头用户态进程虚报高权限后误清 UIPI 阻断跟踪器。
+pub fn evaluate_headless_input_elevation_request(
+    granted_mode: AccessMode,
+    is_windows: bool,
+    has_elevated_input_privilege: bool,
+) -> (bool, &'static str) {
+    if granted_mode != AccessMode::FullControl {
+        return (false, "观看模式会话禁止请求启用被控端高权限系统服务");
+    }
+    if !is_windows {
+        return (
+            false,
+            "被控端当前非 Windows 平台，暂不支持启用 Windows 高权限系统服务",
+        );
+    }
+    if has_elevated_input_privilege {
+        return (true, "被控端已运行于系统服务高权限模式");
+    }
+    (
+        false,
+        "当前无头被控端未运行于高权限系统服务模式（缺少 SYSTEM / uiAccess 权限），请以管理员身份安装并启动 NNDeskHostService 系统服务后重连",
+    )
+}
+
 /// 在持有 `runner_op_lock` 下执行显式主屏切屏：先按 `(display_id, expected_revision)` 复核编排器逻辑目标，
 /// 防止排队等待锁期间已被新目标（含 `1 → 2 → 1` 同 ID 回切）取代的旧请求发起多余物理切屏、
 /// 误清更新请求的 pending 围栏或回滚新目标；随后消费真实确认的 `actual_display_id` 原子提交并推送权威 `NegotiateStream`。
@@ -503,24 +531,21 @@ pub(super) fn dispatch_authorized_control_side_effects(
             );
         }
         ControlMessage::RequestInputElevation => {
-            if ctx.granted_mode == AccessMode::FullControl {
+            let (accepted, detail) = evaluate_headless_input_elevation_request(
+                ctx.granted_mode,
+                cfg!(windows),
+                ctx.deps.has_elevated_input_privilege,
+            );
+            if accepted {
                 ctx.input_uipi_blocked.force_clear();
-                enqueue_system_control_ack(
-                    &ctx.peer,
-                    &ctx.webrtc_slot,
-                    SystemControlKind::EnableHostService,
-                    true,
-                    Some("被控端已运行于系统服务高权限模式".to_owned()),
-                );
-            } else {
-                enqueue_system_control_ack(
-                    &ctx.peer,
-                    &ctx.webrtc_slot,
-                    SystemControlKind::EnableHostService,
-                    false,
-                    Some("观看模式会话禁止请求启用被控端高权限系统服务".to_owned()),
-                );
             }
+            enqueue_system_control_ack(
+                &ctx.peer,
+                &ctx.webrtc_slot,
+                SystemControlKind::EnableHostService,
+                accepted,
+                Some(detail.to_owned()),
+            );
         }
         _ => {}
     }

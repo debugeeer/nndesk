@@ -801,3 +801,125 @@ async fn topology_confirmation_reconciles_renumbered_capture_id() {
         ]
     );
 }
+
+/// 回归测试（Issue #75）：独占虚拟屏挂载期间并发到达的后台漂移探测必须被受控变更围栏延后，
+/// 显式提交以 `reset_display_topology` 成功落盘后 `DisplayInputTopologyCache` 保持可用且绝不中毒。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exclusive_virtual_display_fence_blocks_concurrent_drift_and_keeps_input_cache_healthy() {
+    let harness = build_harness().await;
+    let sid = harness.ctx.session_id;
+    let bounds = VirtualDesktopBounds {
+        left: 0,
+        top: 0,
+        width: 1920,
+        height: 1080,
+    };
+
+    // 先将初始物理屏发布进输入拓扑缓存。
+    harness
+        .topology
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .update_displays(vec![physical_display_info()]);
+    assert!(
+        harness
+            .topology
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .resolve_input_target(0, bounds)
+            .is_some()
+    );
+
+    // 模拟独占虚拟屏挂载并持有受控显示拓扑变更围栏。
+    let transition_guard = harness
+        .ctx
+        .orchestrator
+        .begin_controlled_topology_transition();
+    {
+        let mut inj = harness
+            .ctx
+            .injector_for_ctrl
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        harness
+            .ctx
+            .orchestrator
+            .handle_control_message(
+                sid,
+                &ControlMessage::AttachVirtualDisplay {
+                    slot: 0,
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                    mode: VirtualDisplayMode::SuperScreenExclusive,
+                },
+                &mut **inj,
+            )
+            .expect("attach exclusive virtual display");
+    }
+    let (base_gen, raw_handle) = harness
+        .ctx
+        .orchestrator
+        .active_display_attachment(sid)
+        .expect("active attachment");
+    let virt_name = raw_handle
+        .device_name()
+        .expect("handle device name")
+        .to_owned();
+    let virt_info = virtual_display_info(&virt_name, 1920, 1080);
+
+    // 并发到达的后台漂移探测必须被围栏拦截，不得提前推进代际或污染输入拓扑缓存。
+    assert!(
+        harness
+            .ctx
+            .orchestrator
+            .try_commit_drifted_displays(sid, base_gen, vec![virt_info.to_descriptor()])
+            .is_none(),
+        "受控变更围栏持有期间后台漂移探测必须返回 None"
+    );
+    assert_eq!(
+        harness.ctx.orchestrator.displays_with_generation().0,
+        base_gen
+    );
+
+    // 显式拓扑提交仍成功并以 reset_display_topology 更新输入注入器缓存。
+    *harness
+        .enumerated_displays
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = vec![virt_info.clone()];
+    let outcome = apply_runner_and_broadcast_topology(
+        &harness.ctx,
+        base_gen,
+        SystemControlKind::VirtualDisplay,
+        vec![virt_info],
+        Some((&raw_handle, 0)),
+    )
+    .await;
+    drop(transition_guard);
+
+    assert!(outcome.topology_visible);
+    assert!(outcome.capture_bound);
+    assert!(outcome.delivered);
+    assert!(
+        harness
+            .events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&"reset_display_topology".to_owned()),
+        "显式独占虚拟屏切换必须触发 reset_display_topology"
+    );
+    assert_eq!(
+        harness
+            .topology
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .resolve_input_target(0, bounds),
+        Some(DesktopRect {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        }),
+        "独占虚拟屏接管 display_id=0 后输入拓扑缓存不得被污染"
+    );
+}
