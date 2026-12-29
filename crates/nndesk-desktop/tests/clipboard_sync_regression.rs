@@ -630,6 +630,7 @@ impl ClipboardBackend for FaultInjectingFilesBackend {
 /// 避免测试自身把防回环锁打中毒，同时严格验证发送泵遇到 `JoinError` 时跳过本轮且不落入文本分支。
 struct LockFreePanicSysBackend {
     seq: Arc<AtomicU64>,
+    initial_poll_seen: AtomicBool,
     armed: AtomicBool,
     awaiting_first_seq_on_tick: AtomicBool,
     panicked_once: AtomicBool,
@@ -641,6 +642,7 @@ impl LockFreePanicSysBackend {
     fn new(seq: Arc<AtomicU64>) -> Self {
         Self {
             seq,
+            initial_poll_seen: AtomicBool::new(false),
             armed: AtomicBool::new(false),
             awaiting_first_seq_on_tick: AtomicBool::new(false),
             panicked_once: AtomicBool::new(false),
@@ -698,7 +700,12 @@ struct ObservedTextBackend {
 }
 
 impl ClipboardBackend for ObservedTextBackend {
+    /// 记录 `seq == 1` 已进入文本读取，证明首拍已完成 `spawn_blocking` 检查并退出文件轮询分支，
+    /// 避免在首拍在途时武装 panic 触发竞态。
     fn read_raw(&self) -> Result<Option<ClipboardPayload>, InfraError> {
+        if self.seq.load(Ordering::SeqCst) == 1 {
+            self.sys.initial_poll_seen.store(true, Ordering::SeqCst);
+        }
         if self.sys.panicked_once.load(Ordering::SeqCst)
             && !self.sys.recovered_after_panic.load(Ordering::SeqCst)
         {
@@ -924,8 +931,36 @@ async fn viewer_pump_skips_spawn_blocking_join_error_and_recovers_next_tick() ->
     )
     .await?;
 
-    // 等待建链首拍稳定后在锁外注入单次 panic，避免污染防回环锁并覆盖真实 JoinError 分支。
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    // 确定性等待对端扩展能力握手到位且首拍 seq == 1 已完整退出轮询分支，再在锁外注入单次 panic，
+    // 消除固定 sleep 在慢速 CI 上的首拍竞态，确保下一拍必然进入文件供给 spawn_blocking 并触发 JoinError。
+    let caps_deadline = Instant::now() + Duration::from_secs(3);
+    let mut caps_ready = false;
+    while Instant::now() < caps_deadline {
+        if harness
+            .viewer
+            .remote_capabilities_ext()
+            .is_some_and(|ext| ext.supports(nndesk_protocol::FEAT_BIDIR_VIRTUAL_FILE_TREE))
+        {
+            caps_ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        caps_ready,
+        "等待对端 remote_capabilities_ext(FEAT_BIDIR_VIRTUAL_FILE_TREE) 超时"
+    );
+    let initial_poll_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < initial_poll_deadline {
+        if sys_backend.initial_poll_seen.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        sys_backend.initial_poll_seen.load(Ordering::SeqCst),
+        "等待主控端剪贴板泵完成首拍 seq == 1 轮询超时"
+    );
     let expected = ClipboardPayload::Text("after-join-error-recovery".to_owned());
     *text_backend
         .text_slot
