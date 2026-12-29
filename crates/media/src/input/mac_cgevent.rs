@@ -1013,9 +1013,12 @@ mod platform {
                 return;
             }
             let mut connect = 0u32;
+            // 复用 libc 既有 Apple 绑定，避免仅为 mach_task_self 引入 mach2 依赖
+            #[allow(deprecated)]
+            let task_port = libc::mach_task_self();
             let open_rc = io_service_open(
                 service,
-                libc::mach_task_self(),
+                task_port,
                 K_IO_HID_PARAM_CONNECT_TYPE,
                 &mut connect,
             );
