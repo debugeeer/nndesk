@@ -21,8 +21,7 @@ mod macos {
         rc::Rc,
     };
 
-    use gpui_pre as gpui;
-    use gpui_pre::{App, KeyBinding, Menu, MenuItem, OsAction, SystemMenuType};
+    use gpui::{App, KeyBinding, Menu, MenuItem, OsAction, SystemMenuType};
     use nndesk_ui::i18n::t;
 
     use super::WindowRegistry;

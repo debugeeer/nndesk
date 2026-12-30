@@ -1,8 +1,8 @@
 //! 跨平台滚轮系统倍率归一化与按轴余量累积纯逻辑（零 OS/I/O 依赖）。
 //!
-//! 设计原因：锁定版 `gpui-pre-windows` 对 `ScrollDelta::Lines` 乘以系统
-//! `SPI_GETWHEELSCROLLLINES/CHARS`（含 `0` 与 `WHEEL_PAGESCROLL = u32::MAX` 原值），
-//! `gpui-pre-linux` 固定乘以 `3.0`，`gpui-pre-macos` 保持原始倍率 `1.0`。
+//! 设计原因：官方 `gpui_platform_windows 0.3.0` 对 `ScrollDelta::Lines` 乘以系统
+//! `SPI_GETWHEELSCROLLLINES/CHARS`（含 `0` 与 `WHEEL_PAGESCROLL = u32::MAX` 原值，并在 `WM_SETTINGCHANGE` 实时更新），
+//! `gpui_platform_linux` 固定乘以 `3.0`，`gpui_platform_macos` 保持原始倍率 `1.0`。
 //! 将反归一化与按轴余量累积集中在本模块，确保桌面远控画布与独立应用画布共用同一契约：
 //! 整格保留离散语义（`high_resolution = false`），分数格与 `Pixels` 统一进入 `1/120` 高精度微步。
 //!
@@ -99,7 +99,7 @@ impl WheelSystemScrollScale {
         }
     }
 
-    /// Linux 锁定版 `gpui-pre-linux` 的默认倍率 `(3.0, 3.0)`（对应 `SCROLL_LINES = 3.0`）。
+    /// Linux 官方 `gpui_platform_linux` 的默认倍率 `(3.0, 3.0)`（对应 `SCROLL_LINES = 3.0`）。
     pub const fn linux_default() -> Self {
         Self {
             horizontal: WheelAxisScale::Scale(DEFAULT_SYSTEM_SCROLL_LINES),

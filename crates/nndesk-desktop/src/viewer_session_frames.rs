@@ -331,7 +331,7 @@ impl LiveViewerSession {
     }
 
     /// 记录主画布最近一次渲染的 `Arc<RenderImage>` 句柄（按需截屏零拷贝读取）。
-    pub fn record_rendered_image(&self, image: Arc<gpui_pre::RenderImage>) {
+    pub fn record_rendered_image(&self, image: Arc<gpui::RenderImage>) {
         *self
             .last_rendered_image
             .lock()
@@ -342,7 +342,7 @@ impl LiveViewerSession {
     pub fn record_rendered_image_for_display(
         &self,
         display_id: u16,
-        image: Arc<gpui_pre::RenderImage>,
+        image: Arc<gpui::RenderImage>,
     ) {
         self.per_display_rendered_images
             .lock()
@@ -805,7 +805,7 @@ impl LiveViewerSession {
 }
 
 /// 从 GPUI `RenderImage` 按需导出 `DecodedFrame` 像素快照。
-fn decode_render_image_to_frame(image: &gpui_pre::RenderImage) -> Option<DecodedFrame> {
+fn decode_render_image_to_frame(image: &gpui::RenderImage) -> Option<DecodedFrame> {
     let bytes = image.as_bytes(0)?;
     let sz = image.size(0);
     let width = u32::try_from(sz.width.0).unwrap_or(0);

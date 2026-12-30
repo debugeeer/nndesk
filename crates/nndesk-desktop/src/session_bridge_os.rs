@@ -246,7 +246,7 @@ pub fn sync_system_cursor_visibility() -> bool {
 /// 原子递减进程级光标隐藏持有者计数并返回递减前数值。
 pub(super) fn decrement_hidden_cursor_owners() -> usize {
     HIDDEN_CURSOR_OWNERS
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
             Some(current.saturating_sub(1))
         })
         .unwrap_or(0)
@@ -667,9 +667,9 @@ impl DesktopSessionBridge {
 
 /// 读取本机平台用于反归一化 GPUI `ScrollDelta::Lines` 的系统滚轮倍率。
 ///
-/// 设计原因：锁定版 `gpui-pre-windows` 会将滚轮格数乘以 `SPI_GETWHEELSCROLLLINES/CHARS`
-/// （含 `0` 与 `WHEEL_PAGESCROLL = u32::MAX` 原值），`gpui-pre-linux` 固定乘以 `3.0`，
-/// `gpui-pre-macos` 保持 `1.0`。放在桌面层按需读取可即时响应系统设置变更且避免 `nndesk-ui` 引入 OS 依赖。
+/// 设计原因：官方 `gpui_platform_windows 0.3.0` 会将滚轮格数乘以 `SPI_GETWHEELSCROLLLINES/CHARS`
+/// （含 `0` 与 `WHEEL_PAGESCROLL = u32::MAX` 原值，并在 `WM_SETTINGCHANGE` 实时更新），
+/// `gpui_platform_linux` 固定乘以 `3.0`，`gpui_platform_macos` 保持 `1.0`。放在桌面层按需读取可即时响应系统设置变更且避免 `nndesk-ui` 引入 OS 依赖。
 pub fn query_local_wheel_system_scroll_scale() -> nndesk_ui::WheelSystemScrollScale {
     #[cfg(windows)]
     {

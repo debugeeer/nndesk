@@ -5,8 +5,8 @@
 //!
 //! @author kongweiguang
 
+pub use gpui;
 pub use gpui_kit;
-pub use gpui_pre;
 
 pub mod app_window;
 pub mod bridge;

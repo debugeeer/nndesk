@@ -74,7 +74,7 @@ impl RemoteSessionView {
         &mut self,
         frame: DecodedFrame,
         cx: &mut Context<Self>,
-    ) -> Option<Arc<gpui_pre::RenderImage>> {
+    ) -> Option<Arc<gpui::RenderImage>> {
         match self.frame_store.push_decoded_frame_owned(frame) {
             Ok(image) => {
                 // 首帧到达立即取消 8s 延迟引导定时器并重置刷新在途态，避免首帧后残留任务或遮罩。

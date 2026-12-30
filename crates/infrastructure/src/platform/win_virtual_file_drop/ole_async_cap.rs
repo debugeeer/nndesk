@@ -307,7 +307,7 @@ impl IEnumFORMATETC_Impl for VirtualFileFormatEnumeratorBox {
         let mut to_copy = 0usize;
         let _ = self
             .cursor
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 let available = self.formats.len().saturating_sub(cur);
                 let step = available.min(celt as usize);
                 start = cur;
@@ -341,7 +341,7 @@ impl IEnumFORMATETC_Impl for VirtualFileFormatEnumeratorBox {
         let mut overflow = false;
         let _ = self
             .cursor
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 let target = cur.saturating_add(celt as usize);
                 if target > self.formats.len() {
                     overflow = true;

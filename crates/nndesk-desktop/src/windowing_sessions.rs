@@ -64,6 +64,13 @@ pub(super) fn open_or_focus_file_transfer_window(
             .file_transfer_windows
             .remove(&device_id);
     }
+    if !registry
+        .borrow_mut()
+        .opening_file_transfers
+        .insert(device_id)
+    {
+        return;
+    }
 
     let device_name = desktop_runtime.resolve_device_display_name(device_id);
     let settings = desktop_runtime.cached_settings();
@@ -97,7 +104,7 @@ pub(super) fn open_or_focus_file_transfer_window(
     let reg_for_release = Rc::clone(registry);
     desktop_runtime.mark_transfer_window_open(device_id);
 
-    match gpui_kit::open_window(window_options, cx, move |window, cx| {
+    let open_task = gpui_kit::open_window(window_options, cx, move |window, cx| {
         let target_handle = window.window_handle();
         nndesk_ui::register_window_should_close(window, cx, move |_window, _cx| {
             let matched = {
@@ -142,18 +149,30 @@ pub(super) fn open_or_focus_file_transfer_window(
         })
         .detach();
         entity
-    }) {
-        Ok((any_handle, entity)) => {
-            registry
-                .borrow_mut()
-                .file_transfer_windows
-                .insert(device_id, (any_handle, entity.downgrade()));
-        }
-        Err(err) => {
-            desktop_runtime.mark_transfer_window_closed(device_id);
-            warn!(%device_id, "打开独立双栏文件传输窗口失败：{err}");
-        }
-    }
+    });
+
+    let reg_async = Rc::clone(registry);
+    let rt_async = Arc::clone(&desktop_runtime);
+    cx.spawn(async move |app| {
+        let opened = open_task.await;
+        app.update(|_| {
+            let mut guard = reg_async.borrow_mut();
+            guard.opening_file_transfers.remove(&device_id);
+            match opened {
+                Ok((any_handle, entity)) => {
+                    guard
+                        .file_transfer_windows
+                        .insert(device_id, (any_handle, entity.downgrade()));
+                }
+                Err(err) => {
+                    drop(guard);
+                    rt_async.mark_transfer_window_closed(device_id);
+                    warn!(%device_id, "打开独立双栏文件传输窗口失败：{err}");
+                }
+            }
+        });
+    })
+    .detach();
 }
 
 /// 按当前全局界面语言格式化独立文件传输窗口标题。
@@ -339,6 +358,16 @@ pub(super) fn open_remote_session_window(
             .secondary_sessions
             .remove(&(session_id, did));
     }
+    let inserted_opening = match secondary_display_id {
+        Some(did) => registry
+            .borrow_mut()
+            .opening_secondary_sessions
+            .insert((session_id, did)),
+        None => registry.borrow_mut().opening_sessions.insert(session_id),
+    };
+    if !inserted_opening {
+        return;
+    }
 
     let mut initial_snapshot = session.snapshot();
     if let Some(did) = secondary_display_id {
@@ -425,7 +454,7 @@ pub(super) fn open_remote_session_window(
     let session_for_err = Arc::clone(&session);
     let reg_for_cleanup = Rc::clone(registry);
 
-    match gpui_kit::open_window(window_options, cx, move |window, cx| {
+    let open_task = gpui_kit::open_window(window_options, cx, move |window, cx| {
         let win_target =
             SessionWindowTarget::from_gpui_window(session_id, secondary_display_id, window);
         bridge.attach_window_on_gui_thread(win_target);
@@ -715,40 +744,64 @@ pub(super) fn open_remote_session_window(
         .detach();
 
         entity
-    }) {
-        Ok((any_handle, entity)) => match secondary_display_id {
-            Some(did) => {
-                registry
+    });
+
+    let reg_async = Rc::clone(registry);
+    let rt_async = Arc::clone(&desktop_runtime);
+    cx.spawn(async move |app| {
+        let opened = open_task.await;
+        app.update(|cx| {
+            let still_wanted = match secondary_display_id {
+                Some(did) => reg_async
                     .borrow_mut()
-                    .secondary_sessions
-                    .insert((session_id, did), (any_handle, entity.downgrade()));
+                    .opening_secondary_sessions
+                    .remove(&(session_id, did)),
+                None => reg_async.borrow_mut().opening_sessions.remove(&session_id),
+            };
+            match opened {
+                Ok((any_handle, entity)) => {
+                    if !still_wanted {
+                        // 在途开窗尚未完成时已收到关闭命令，立即销毁刚创建的窗口避免残留孤儿窗。
+                        let _ = any_handle.update(cx, |_, window, _| window.remove_window());
+                        return;
+                    }
+                    match secondary_display_id {
+                        Some(did) => {
+                            reg_async
+                                .borrow_mut()
+                                .secondary_sessions
+                                .insert((session_id, did), (any_handle, entity.downgrade()));
+                        }
+                        None => {
+                            reg_async
+                                .borrow_mut()
+                                .sessions
+                                .insert(session_id, (any_handle, entity.downgrade()));
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!("打开远程桌面会话窗口失败：{err}");
+                    if let Some(did) = secondary_display_id {
+                        let rt_handle = session_for_err.runtime.clone();
+                        rt_handle.spawn(async move {
+                            let _ = session_for_err.unsubscribe_detached_display(did).await;
+                        });
+                    } else {
+                        rt_async.remove_viewer_session(session_for_err.session_id());
+                        let rt_handle = session_for_err.runtime.clone();
+                        rt_handle.spawn(async move {
+                            let _ = session_for_err
+                                .disconnect_and_stop(
+                                    "session window open failed",
+                                    ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+                                )
+                                .await;
+                        });
+                    }
+                }
             }
-            None => {
-                registry
-                    .borrow_mut()
-                    .sessions
-                    .insert(session_id, (any_handle, entity.downgrade()));
-            }
-        },
-        Err(err) => {
-            warn!("打开远程桌面会话窗口失败：{err}");
-            if let Some(did) = secondary_display_id {
-                let rt_handle = session_for_err.runtime.clone();
-                rt_handle.spawn(async move {
-                    let _ = session_for_err.unsubscribe_detached_display(did).await;
-                });
-            } else {
-                desktop_runtime.remove_viewer_session(session_for_err.session_id());
-                let rt_handle = session_for_err.runtime.clone();
-                rt_handle.spawn(async move {
-                    let _ = session_for_err
-                        .disconnect_and_stop(
-                            "session window open failed",
-                            ShutdownDeadline::from_timeout(Duration::from_secs(3)),
-                        )
-                        .await;
-                });
-            }
-        }
-    }
+        });
+    })
+    .detach();
 }

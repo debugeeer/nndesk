@@ -330,7 +330,7 @@ impl NativeCursorRestoreRuntime for SuccessfulCursorRuntime {
     /// 原子归还测试持有者计数，饱和到零以匹配生产约束。
     fn decrement_owners(&self) -> usize {
         self.owners
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 Some(current.saturating_sub(1))
             })
             .unwrap_or(0)

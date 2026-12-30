@@ -139,7 +139,7 @@ pub const fn renders_native_window_controls(platform: DeviceOs, decorations: Dec
 /// 判断窗口控制按钮是否需要客户端显式点击动作：
 /// - Linux X11/Wayland 忽略 `on_hit_test_window_control`，始终需要客户端显式派发动作；
 /// - Windows 非全屏继续走原生 `WM_NCHITTEST` 命中与系统命令，避免重复触发；
-/// - Windows 全屏时 gpui-pre-windows 直接短路命中测试，必须改挂显式动作才能恢复点击；
+/// - Windows 全屏时 `gpui_platform_windows` 直接短路命中测试，必须改挂显式动作才能恢复点击；
 /// - 未知平台沿用 Windows 回退策略，macOS 无自绘三键。
 pub const fn uses_explicit_window_controls(platform: DeviceOs, is_fullscreen: bool) -> bool {
     match platform {

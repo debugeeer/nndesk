@@ -1,8 +1,8 @@
 //! NNDesk 桌面端构建脚本：在 Windows 下将多分辨率 `resources/icons/nndesk.ico` 与 `VS_VERSION_INFO`
-//! 编译链接至 `nndesk-desktop.exe`，协同 `gpui-pre` 内嵌的 `PerMonitorV2` 应用清单与 8 MiB 主线程栈预算。
+//! 编译链接至 `nndesk-desktop.exe`，协同官方 `gpui` 内嵌的 `PerMonitorV2` 应用清单与 8 MiB 主线程栈预算。
 //!
 //! 设计原因与 MSVC 链接器约束（`CVT1100` 根因防护）：
-//! - `nndesk-desktop` 锁定的 `gpui-pre = "=0.3.14"` 默认启用 `windows-manifest` 特性，其 `build.rs` 已通过
+//! - `nndesk-desktop` 锁定的 `gpui = "=0.3.0"` 默认启用 `windows-manifest` 特性，其 `build.rs` 已通过
 //!   `embed-resource` 将包含 `asInvoker`、`<dpiAware>true/pm</dpiAware>` 与 `<dpiAwareness>PerMonitorV2</dpiAwareness>`
 //!   的 `RT_MANIFEST`（Type 24, ID 1, Lang 0x0409）编译进 `gpui.lib` 并链接至本二进制；
 //! - 因此本脚本在 `OUT_DIR` 产出规范 `app.manifest` 备查，同时在 MSVC 下显式传入 `/MANIFEST:NO` 抑制外部旁路清单，
@@ -45,7 +45,7 @@ fn main() {
 }
 
 /// 在 `OUT_DIR` 生成包含应用图标（ID 1）与 `VS_VERSION_INFO` 的 `.rc` 脚本并编译链接至 `nndesk-desktop`
-/// （`RT_MANIFEST` 由 `gpui-pre` 的 `gpui.manifest.xml` 唯一嵌入，避免与自定义清单冲突触发 `CVT1100`）。
+/// （`RT_MANIFEST` 由 `gpui` 的 `gpui.manifest.xml` 唯一嵌入，避免与自定义清单冲突触发 `CVT1100`）。
 fn embed_windows_icon_and_version_resource(target_env: &str) -> Result<(), String> {
     let manifest_dir = PathBuf::from(
         env::var("CARGO_MANIFEST_DIR").map_err(|err| format!("缺少 CARGO_MANIFEST_DIR：{err}"))?,

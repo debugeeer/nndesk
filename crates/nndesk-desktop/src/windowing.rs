@@ -68,18 +68,31 @@ pub(crate) const TERMINAL_HEIGHT: f32 = 620.0;
 pub(crate) const TERMINAL_MIN_WIDTH: f32 = 680.0;
 pub(crate) const TERMINAL_MIN_HEIGHT: f32 = 420.0;
 
+/// 主控制台异步打开期间排队的视图动作回调类型。
+pub(crate) type PendingConsoleAction =
+    Box<dyn FnOnce(&mut MainConsoleView, &mut gpui_kit::Context<MainConsoleView>)>;
+
 /// GPUI 主线程窗口句柄注册表（支持主会话窗、单连接拆出的副屏窗、文件传输窗与持久化远程终端窗）。
+///
+/// GPUI 0.3.0 / `gpui-kit 1.2.0` 的 `open_window` 为异步任务，因此额外追踪各类在途打开态与
+/// 待主控制台就绪后执行的动作队列，避免并发命令重复创建窗口或静默丢失动作。
 #[derive(Default)]
 pub(crate) struct WindowRegistry {
     pub(crate) console: Option<(AnyWindowHandle, WeakEntity<MainConsoleView>)>,
+    pub(crate) console_opening: bool,
+    pub(crate) pending_console_actions: Vec<PendingConsoleAction>,
     pub(crate) sessions: HashMap<SessionId, (AnyWindowHandle, WeakEntity<RemoteSessionView>)>,
+    pub(crate) opening_sessions: HashSet<SessionId>,
     pub(crate) secondary_sessions:
         HashMap<(SessionId, u16), (AnyWindowHandle, WeakEntity<RemoteSessionView>)>,
+    pub(crate) opening_secondary_sessions: HashSet<(SessionId, u16)>,
     pub(crate) file_transfer_windows:
         HashMap<DeviceId, (AnyWindowHandle, WeakEntity<FileTransferView>)>,
+    pub(crate) opening_file_transfers: HashSet<DeviceId>,
     pub(crate) terminal_windows: HashMap<DeviceId, (AnyWindowHandle, WeakEntity<TerminalView>)>,
     pub(crate) opening_terminals: HashSet<DeviceId>,
     pub(crate) standalone_windows: HashMap<SessionId, standalone::StandaloneWindow>,
+    pub(crate) opening_standalone_windows: HashMap<SessionId, standalone::PendingStandalone>,
     pub(crate) was_controlled: Rc<Cell<bool>>,
 }
 
@@ -163,17 +176,15 @@ pub fn run_native_windows_with_mode(
         let start_silent = launch_mode == LaunchMode::MinimizedToTray
             && tray.as_ref().is_some_and(|t| t.supports_silent_startup())
             && enable_tray;
-        if !start_silent
-            && !open_console_window(
+        if !start_silent {
+            open_console_window(
                 Arc::clone(&desktop_runtime),
                 &registry,
                 &quitting,
                 tray_active,
+                true,
                 cx,
-            )
-        {
-            cx.quit();
-            return;
+            );
         }
         let transitioned_to_controlled = sync_incoming_host_state(
             &desktop_runtime,
@@ -340,14 +351,23 @@ pub fn run_native_windows_with_mode(
     }
 }
 
-/// 打开主控制台窗口（周期性设备与入站会话刷新已提升至应用级单轮询循环，避免重复派生定时器）。
+/// 异步打开主控制台窗口，并在打开完成后冲刷期间排队的视图动作；在途打开期间重复调用安全去重。
 fn open_console_window(
     desktop_runtime: Arc<DesktopRuntime>,
     registry: &Rc<RefCell<WindowRegistry>>,
     quitting: &Rc<Cell<bool>>,
     tray_active: bool,
+    quit_on_failure: bool,
     cx: &mut App,
-) -> bool {
+) {
+    {
+        let mut guard = registry.borrow_mut();
+        if guard.console.is_some() || guard.console_opening {
+            return;
+        }
+        guard.console_opening = true;
+    }
+
     let bridge = desktop_runtime.ui_bridge();
     let window_options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -364,7 +384,7 @@ fn open_console_window(
     };
 
     let quit_flag = Rc::clone(quitting);
-    match gpui_kit::open_window(window_options, cx, move |window, cx| {
+    let open_task = gpui_kit::open_window(window_options, cx, move |window, cx| {
         nndesk_ui::register_window_should_close(window, cx, move |window, _cx| {
             if quit_flag.get() || !tray_active {
                 true
@@ -377,16 +397,43 @@ fn open_console_window(
         });
 
         cx.new(|cx| MainConsoleView::new(bridge, window, cx))
-    }) {
-        Ok((any_handle, entity)) => {
-            registry.borrow_mut().console = Some((any_handle, entity.downgrade()));
-            true
-        }
-        Err(err) => {
-            warn!("打开 nnDesk 主控制台窗口失败：{err}");
-            false
-        }
-    }
+    });
+
+    let reg_async = Rc::clone(registry);
+    cx.spawn(async move |app| {
+        let opened = open_task.await;
+        app.update(|cx| match opened {
+            Ok((any_handle, entity)) => {
+                let pending_actions = {
+                    let mut guard = reg_async.borrow_mut();
+                    guard.console_opening = false;
+                    guard.console = Some((any_handle, entity.downgrade()));
+                    std::mem::take(&mut guard.pending_console_actions)
+                };
+                if !pending_actions.is_empty() {
+                    let _ = any_handle.update(cx, |_, _, cx| {
+                        entity.update(cx, |view, cx| {
+                            for action in pending_actions {
+                                action(view, cx);
+                            }
+                        });
+                    });
+                }
+            }
+            Err(err) => {
+                {
+                    let mut guard = reg_async.borrow_mut();
+                    guard.console_opening = false;
+                    guard.pending_console_actions.clear();
+                }
+                warn!("打开 nnDesk 主控制台窗口失败：{err}");
+                if quit_on_failure {
+                    cx.quit();
+                }
+            }
+        });
+    })
+    .detach();
 }
 
 /// 同步控制台与托盘的入站控制器快照；克隆注册项后再更新 GPUI，避免持有注册表借用重入。
@@ -446,14 +493,15 @@ fn open_controlled_view_after_no_tray_transition(
     }
 }
 
-/// 激活并前置已有主控制台窗口，恢复隐藏态；窗口已销毁时重新打开控制台。
+/// 激活并前置已有主控制台窗口，恢复隐藏态；窗口已销毁时异步重新打开控制台。
+/// 返回 `true` 表示主控制台已存在且可立即交互，`false` 表示正在异步打开中。
 fn focus_or_reopen_console_window(
     desktop_runtime: Arc<DesktopRuntime>,
     registry: &Rc<RefCell<WindowRegistry>>,
     quitting: &Rc<Cell<bool>>,
     tray_active: bool,
     cx: &mut App,
-) {
+) -> bool {
     let entry = registry.borrow().console.clone();
     if let Some((handle, weak_console)) = entry {
         let restored = handle.update(cx, |_, window, cx| {
@@ -477,11 +525,12 @@ fn focus_or_reopen_console_window(
                 })
                 .detach();
             }
-            return;
+            return true;
         }
         registry.borrow_mut().console = None;
     }
-    let _ = open_console_window(desktop_runtime, registry, quitting, tray_active, cx);
+    open_console_window(desktop_runtime, registry, quitting, tray_active, false, cx);
+    false
 }
 
 /// 在 GPUI 主线程处理窗口请求，并将被控状态命令同步到控制台与系统托盘。
@@ -512,10 +561,13 @@ fn handle_window_command(
             session_id,
             display_id,
         } => {
-            let entry = registry
-                .borrow_mut()
-                .secondary_sessions
-                .remove(&(session_id, display_id));
+            let entry = {
+                let mut guard = registry.borrow_mut();
+                guard
+                    .opening_secondary_sessions
+                    .remove(&(session_id, display_id));
+                guard.secondary_sessions.remove(&(session_id, display_id))
+            };
             if let Some((handle, _)) = entry {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             }
@@ -534,6 +586,10 @@ fn handle_window_command(
             let mut to_close = Vec::new();
             {
                 let mut guard = registry.borrow_mut();
+                guard.opening_sessions.remove(&session_id);
+                guard
+                    .opening_secondary_sessions
+                    .retain(|(sid, _)| *sid != session_id);
                 if let Some((h, _)) = guard.sessions.remove(&session_id) {
                     to_close.push(h);
                 }
@@ -817,21 +873,28 @@ fn dispatch_session_local_shortcut(
     });
 }
 
-/// 激活并前置主控制台窗口后在视图上下文中执行一次命令回调。
+/// 激活并前置主控制台窗口后在视图上下文中执行一次命令回调；
+/// 若主控制台正处于异步打开中，将回调入队至窗口创建完成后按序执行，杜绝命令静默丢失。
 fn activate_console_and_run(
     desktop_runtime: Arc<DesktopRuntime>,
     registry: &Rc<RefCell<WindowRegistry>>,
     quitting: &Rc<Cell<bool>>,
     tray_active: bool,
     cx: &mut App,
-    action: impl FnOnce(&mut MainConsoleView, &mut gpui_kit::Context<MainConsoleView>),
+    action: impl FnOnce(&mut MainConsoleView, &mut gpui_kit::Context<MainConsoleView>) + 'static,
 ) {
     cx.activate(true);
-    focus_or_reopen_console_window(desktop_runtime, registry, quitting, tray_active, cx);
-    let entry = registry.borrow().console.clone();
-    if let Some((handle, weak_console)) = entry {
-        let _ = handle.update(cx, |_, _, cx| {
-            let _ = weak_console.update(cx, action);
-        });
+    if focus_or_reopen_console_window(desktop_runtime, registry, quitting, tray_active, cx) {
+        let entry = registry.borrow().console.clone();
+        if let Some((handle, weak_console)) = entry {
+            let _ = handle.update(cx, |_, _, cx| {
+                let _ = weak_console.update(cx, action);
+            });
+            return;
+        }
     }
+    registry
+        .borrow_mut()
+        .pending_console_actions
+        .push(Box::new(action));
 }

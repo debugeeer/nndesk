@@ -396,10 +396,7 @@ pub fn should_fallback_windows_dxgi_to_gdi(err: &AppError) -> bool {
         || lower.contains("session_disconnected")
         || raw.contains("拒绝访问")
         || raw.contains("安全桌面");
-    if is_transient_desktop_access {
-        return false;
-    }
-    true
+    !is_transient_desktop_access
 }
 
 /// 配对构造的被控端屏幕采集器与键鼠输入注入器组合（在 Linux Wayland 下自动共享同一 Portal 会话）。

@@ -59,28 +59,27 @@ pub(super) fn open_or_focus_terminal_window(
     let rt_async = Arc::clone(&desktop_runtime);
     cx.spawn(async move |app| {
         let connect_res = rx.await;
-        app.update(|cx| {
-            reg_async.borrow_mut().opening_terminals.remove(&device_id);
-            match connect_res {
-                Ok(Ok(bridge)) => {
-                    mount_terminal_window(rt_async, device_id, bridge, &reg_async, cx);
+        app.update(|cx| match connect_res {
+            Ok(Ok(bridge)) => {
+                // 保持 `opening_terminals` 占位直至 `gpui_kit::open_window` 异步完成，防止重入重复开窗。
+                mount_terminal_window(rt_async, device_id, bridge, &reg_async, cx);
+            }
+            Ok(Err(err)) => {
+                reg_async.borrow_mut().opening_terminals.remove(&device_id);
+                rt_async.mark_terminal_window_closed(device_id);
+                warn!(%device_id, "打开持久化远程终端失败：{err}");
+                if let Some(session) = rt_async.find_viewer_session_for_effective_device(device_id)
+                {
+                    session.push_system_control_ack(SystemControlAck {
+                        action: SystemControlKind::LaunchApp,
+                        accepted: false,
+                        detail: Some(tf("desktop.terminal.open_failed", &[("error", &err)])),
+                    });
                 }
-                Ok(Err(err)) => {
-                    rt_async.mark_terminal_window_closed(device_id);
-                    warn!(%device_id, "打开持久化远程终端失败：{err}");
-                    if let Some(session) =
-                        rt_async.find_viewer_session_for_effective_device(device_id)
-                    {
-                        session.push_system_control_ack(SystemControlAck {
-                            action: SystemControlKind::LaunchApp,
-                            accepted: false,
-                            detail: Some(tf("desktop.terminal.open_failed", &[("error", &err)])),
-                        });
-                    }
-                }
-                Err(_) => {
-                    rt_async.mark_terminal_window_closed(device_id);
-                }
+            }
+            Err(_) => {
+                reg_async.borrow_mut().opening_terminals.remove(&device_id);
+                rt_async.mark_terminal_window_closed(device_id);
             }
         });
     })
@@ -121,7 +120,7 @@ fn mount_terminal_window(
     let reg_for_close = Rc::clone(registry);
     let reg_for_release = Rc::clone(registry);
 
-    match gpui_kit::open_window(window_options, cx, move |window, cx| {
+    let open_task = gpui_kit::open_window(window_options, cx, move |window, cx| {
         let target_handle = window.window_handle();
         let appearance = window.appearance();
         nndesk_ui::register_window_should_close(window, cx, move |_window, _cx| {
@@ -171,18 +170,30 @@ fn mount_terminal_window(
         })
         .detach();
         entity
-    }) {
-        Ok((any_handle, entity)) => {
-            registry
-                .borrow_mut()
-                .terminal_windows
-                .insert(device_id, (any_handle, entity.downgrade()));
-        }
-        Err(err) => {
-            desktop_runtime.mark_terminal_window_closed(device_id);
-            warn!(%device_id, "挂载持久化远程终端窗口失败：{err}");
-        }
-    }
+    });
+
+    let reg_async = Rc::clone(registry);
+    let rt_async = Arc::clone(&desktop_runtime);
+    cx.spawn(async move |app| {
+        let opened = open_task.await;
+        app.update(|_| {
+            let mut guard = reg_async.borrow_mut();
+            guard.opening_terminals.remove(&device_id);
+            match opened {
+                Ok((any_handle, entity)) => {
+                    guard
+                        .terminal_windows
+                        .insert(device_id, (any_handle, entity.downgrade()));
+                }
+                Err(err) => {
+                    drop(guard);
+                    rt_async.mark_terminal_window_closed(device_id);
+                    warn!(%device_id, "挂载持久化远程终端窗口失败：{err}");
+                }
+            }
+        });
+    })
+    .detach();
 }
 
 /// 按当前全局界面语言格式化独立远程终端窗口标题。

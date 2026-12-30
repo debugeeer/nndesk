@@ -72,7 +72,7 @@ impl ProcessDescriptorPool {
         let mut granted = 0usize;
         let _ = self
             .in_use_total
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 let avail = self.budget.saturating_sub(current);
                 let take = desired.min(avail);
                 granted = take;

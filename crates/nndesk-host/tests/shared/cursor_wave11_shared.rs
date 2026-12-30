@@ -55,7 +55,7 @@ impl CursorModeController for RecoveryMode {
         self.commands.lock().unwrap().push(mode);
         let failed = self
             .failures
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                 if remaining > 0 {
                     Some(remaining - 1)
                 } else {

@@ -8,15 +8,15 @@ use nndesk_ui::{
     InputBridge, KeyDispatchOutcome, LOCAL_CAPTURE_KEY_CONTEXT, REMOTE_APP_CAPTURED_KEY_CONTEXT,
     REMOTE_APP_KEY_CONTEXT, REMOTE_CANVAS_CAPTURED_KEY_CONTEXT, REMOTE_CANVAS_KEY_CONTEXT,
     REMOTE_TERMINAL_KEY_CONTEXT, encode_terminal_keystroke,
+    gpui::{KeyBinding, KeyContext, Keymap},
     gpui_kit::{Keystroke, Modifiers},
-    gpui_pre::{KeyBinding, KeyContext, Keymap},
     remote_passthrough_key_bindings,
 };
 
 /// 通过 GPUI 实际的上下文匹配验证：仅远程输入层应屏蔽 Root 的导航与复制动作。
 #[test]
 fn remote_contexts_suppress_root_navigation_and_copy() {
-    nndesk_ui::gpui_pre::actions!(test_root_keys, [RootTab, RootTabPrev, RootCopy]);
+    nndesk_ui::gpui::actions!(test_root_keys, [RootTab, RootTabPrev, RootCopy]);
     let copy_key = if cfg!(target_os = "macos") {
         "cmd-c"
     } else {

@@ -148,10 +148,7 @@ pub fn is_placeholder_device_name(name: &str) -> bool {
         return true;
     }
     // 识别裸 36 位标准 UUID（xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx）或 >=32 位纯十六进制节点 ID。
-    if is_raw_uuid_or_hex_id(trimmed) {
-        return true;
-    }
-    false
+    is_raw_uuid_or_hex_id(trimmed)
 }
 
 /// 判断文本是否为裸 UUID 或长十六进制公钥/节点 ID，防止技术标识误作可读设备名称。

@@ -75,7 +75,7 @@ mod win_impl {
     ///
     /// 设计原因：虽然 Win32 文档描述 `WH_GETMESSAGE` 的 `wParam` 仅为 `PM_REMOVE`/`PM_NOREMOVE`，
     /// 但 Windows 11 内核实测会原样透传 `PeekMessageW` 的完整 `wRemoveMsg`（含 `PM_NOYIELD`、`PM_QS_*`
-    /// 等高位标志），且锁定版 `gpui-pre-windows 0.3.14` 的 `run_foreground_task` 正是使用
+    /// 等高位标志），且官方 `gpui_platform_windows 0.3.0` 的 `run_foreground_task` 正是使用
     /// `PeekMessageW(..., PM_REMOVE | PM_QS_INPUT)` 取出输入消息；严格相等判断会静默漏采，
     /// 故按位检测 `PM_REMOVE`，并额外校验 `lparam != 0` 以防御异常宿主回调传空指针。
     unsafe extern "system" fn get_message_proc(

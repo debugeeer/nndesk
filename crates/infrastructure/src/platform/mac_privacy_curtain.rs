@@ -695,7 +695,7 @@ pub(crate) fn commit_mac_privacy_layout(layout_epoch: u64) -> Result<(), InfraEr
 /// 在模拟布局状态中执行与 Objective-C 覆盖守卫等价的回滚决策。
 fn rollback_simulated_mac_privacy_layout(layout_epoch: u64) -> LayoutRollbackOutcome {
     let advanced = MAC_LAYOUT_EPOCH
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
             (layout_epoch != 0 && layout_epoch == cur).then_some(cur.saturating_add(1))
         })
         .is_ok();

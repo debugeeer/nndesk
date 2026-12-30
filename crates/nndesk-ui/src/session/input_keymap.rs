@@ -27,8 +27,8 @@ pub const REMOTE_APP_CAPTURED_KEY_CONTEXT: &str = "NndeskRemoteAppCanvas NndeskR
 pub const REMOTE_TERMINAL_KEY_CONTEXT: &str = "NndeskRemoteTerminal";
 
 /// 两种远程输入上下文共用同一组 NoAction，使按键绕过 Root 动作并到达 on_key_down。
-pub fn remote_passthrough_key_bindings() -> Vec<gpui_pre::KeyBinding> {
-    use gpui_pre::{KeyBinding, NoAction};
+pub fn remote_passthrough_key_bindings() -> Vec<gpui::KeyBinding> {
+    use gpui::{KeyBinding, NoAction};
     #[cfg(target_os = "macos")]
     let copy_key = "cmd-c";
     #[cfg(not(target_os = "macos"))]
@@ -46,7 +46,7 @@ pub fn remote_passthrough_key_bindings() -> Vec<gpui_pre::KeyBinding> {
 }
 
 /// 在 gpui-kit 初始化后注册，使远程上下文能覆盖已安装的 Root 默认绑定。
-pub fn bind_remote_passthrough_keys(cx: &mut gpui_pre::App) {
+pub fn bind_remote_passthrough_keys(cx: &mut gpui::App) {
     cx.bind_keys(remote_passthrough_key_bindings());
 }
 

@@ -58,6 +58,18 @@ struct PresentedStream {
     frames: Option<FrameSlot>,
 }
 
+/// 独立应用窗口异步创建期间的在途命令合批状态，防止 `open_window` 尚未落地时丢失更新、聚焦或关闭请求。
+#[derive(Default)]
+pub(crate) struct PendingStandalone {
+    latest_upsert: Option<(
+        StandaloneAppWindowSnapshot,
+        Arc<dyn StandaloneAppWindowBridge>,
+        Option<FrameSlot>,
+    )>,
+    focus_requested: bool,
+    close_requested: bool,
+}
+
 pub(crate) struct StandaloneWindow {
     handle: AnyWindowHandle,
     view: WeakEntity<StandaloneAppWindowView>,
@@ -134,6 +146,15 @@ pub(super) fn handle(
                 registry.borrow_mut().standalone_windows.remove(&shell_id);
                 return;
             }
+            if let Some(pending) = registry
+                .borrow_mut()
+                .opening_standalone_windows
+                .get_mut(&shell_id)
+            {
+                pending.latest_upsert = Some((snapshot, bridge, frames));
+                pending.close_requested = false;
+                return;
+            }
             open(shell_id, snapshot, bridge, frames, registry, cx);
         }
         StandaloneCommand::Focus { shell_id } => {
@@ -146,10 +167,24 @@ pub(super) fn handle(
                 let _ = handle.update(cx, |_, window, _| {
                     crate::win_window_ops::focus_session(window)
                 });
+            } else if let Some(pending) = registry
+                .borrow_mut()
+                .opening_standalone_windows
+                .get_mut(&shell_id)
+            {
+                pending.focus_requested = true;
             }
         }
         StandaloneCommand::Close { shell_id } => {
-            let entry = registry.borrow_mut().standalone_windows.remove(&shell_id);
+            let entry = {
+                let mut guard = registry.borrow_mut();
+                if let Some(pending) = guard.opening_standalone_windows.get_mut(&shell_id) {
+                    pending.latest_upsert = None;
+                    pending.focus_requested = false;
+                    pending.close_requested = true;
+                }
+                guard.standalone_windows.remove(&shell_id)
+            };
             if let Some(mut entry) = entry {
                 crate::win_taskbar_identity::clear_session_window_taskbar_identity(&entry.target);
                 entry.icon.take();
@@ -195,7 +230,11 @@ fn open(
     let target_generation = Arc::new(AtomicU64::new(binding.2));
     let shared_bridge_for_window = Arc::clone(&shared_bridge);
     let generation_for_window = Arc::clone(&target_generation);
-    let opened = gpui_kit::open_window(options, cx, move |window, cx| {
+    registry
+        .borrow_mut()
+        .opening_standalone_windows
+        .insert(shell_id, PendingStandalone::default());
+    let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
         let target = SessionWindowTarget::from_gpui_window(shell_id, None, window);
         if let Err(error) = crate::win_taskbar_identity::assign_standalone_app_taskbar_identity(
             &target, shell_id, 0,
@@ -348,10 +387,56 @@ fn open(
         );
         entity
     });
-    if let Err(error) = opened {
-        warn!(%error, "创建应用窗口失败");
-        bridge_on_failure.detach_and_close();
-    }
+    let registry_after_open = Rc::clone(registry);
+    cx.spawn(async move |app| {
+        let opened = open_task.await;
+        app.update(|cx| {
+            let pending = registry_after_open
+                .borrow_mut()
+                .opening_standalone_windows
+                .remove(&shell_id);
+            if let Err(error) = opened {
+                warn!(%error, "创建应用窗口失败");
+                bridge_on_failure.detach_and_close();
+                if let Some(pending) = pending
+                    && let Some((_, pending_bridge, _)) = pending.latest_upsert
+                {
+                    pending_bridge.detach_and_close();
+                }
+                return;
+            }
+            if let Some(pending) = pending {
+                if pending.close_requested {
+                    handle(
+                        StandaloneCommand::Close { shell_id },
+                        &registry_after_open,
+                        cx,
+                    );
+                } else {
+                    if let Some((snapshot, bridge, frames)) = pending.latest_upsert {
+                        handle(
+                            StandaloneCommand::Upsert {
+                                shell_id,
+                                snapshot: Box::new(snapshot),
+                                bridge,
+                                frames,
+                            },
+                            &registry_after_open,
+                            cx,
+                        );
+                    }
+                    if pending.focus_requested {
+                        handle(
+                            StandaloneCommand::Focus { shell_id },
+                            &registry_after_open,
+                            cx,
+                        );
+                    }
+                }
+            }
+        });
+    })
+    .detach();
 }
 
 /// 已打开的应用窗必须随全局主题设置刷新，而无需重建会话或帧槽。

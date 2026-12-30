@@ -4,8 +4,8 @@
 
 ## 1. 核心基线与工具链
 - **许可协议**：`GPL-3.0-or-later`（详见根目录 `LICENSE`）。
-- **工具链锁定**：Rust Edition `2024`、`rust-version = "1.98"`、`rust-toolchain.toml` 锁定 `1.98.1`。
-- **UI 版本锁**：`gpui-kit = "=0.11.0"` 与 `gpui-pre = "=0.3.14"`，禁止小版本漂移或混入第二套 GPUI 快照。
+- **工具链锁定**：Rust Edition `2024`、`rust-version = "1.100"`、`rust-toolchain.toml` 锁定 `1.100.0`。
+- **UI 版本锁**：`gpui-kit = "=1.2.0"`、`gpui = "=0.3.0"` 与 `gpui_platform = "=0.3.0"`，禁止小版本漂移或混入旧版 `gpui-pre` 快照。
 - **注释与署名**：人工维护文件顶部保留 `@author kongweiguang`；新增或修改函数必须使用中文函数级注释说明设计意图、约束与取舍。
 
 ## 2. DDD 单向依赖红线（由 `cargo xtask architecture` 强制校验）

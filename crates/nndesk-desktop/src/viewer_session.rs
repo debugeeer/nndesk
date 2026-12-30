@@ -232,7 +232,7 @@ pub struct LiveViewerSession {
     pub(crate) force_ui_refresh: AtomicBool,
     pub(crate) per_display_slots: Mutex<HashMap<u16, Arc<AtomicLatestFrameSlot<DecodedFrame>>>>,
     pub(crate) per_display_wakeups: Mutex<HashMap<u16, Arc<Notify>>>,
-    pub(crate) per_display_rendered_images: Mutex<HashMap<u16, Arc<gpui_pre::RenderImage>>>,
+    pub(crate) per_display_rendered_images: Mutex<HashMap<u16, Arc<gpui::RenderImage>>>,
     /// 各显示器光标状态单调脏版本号：每次接受光标消息/帧门限提交/能力更新时递增，
     /// 供窗口泵在静态桌面下零延迟感知光标变化并立即重绘，无需等待 240ms 快照轮询。
     ///
@@ -245,7 +245,7 @@ pub struct LiveViewerSession {
     /// 同时避免旧显示器/旧绑定的数字 epoch 误拒绝新绑定回滚（连接重置时清空）。
     pub(crate) cursor_mode_reconciliation: Mutex<CursorModeReconciliationState>,
     pub(crate) detached_displays: Mutex<BTreeSet<u16>>,
-    pub(crate) last_rendered_image: Mutex<Option<Arc<gpui_pre::RenderImage>>>,
+    pub(crate) last_rendered_image: Mutex<Option<Arc<gpui::RenderImage>>>,
     pub(crate) last_rendered_frame: Mutex<Option<DecodedFrame>>,
     pub(crate) connect_cancel: Mutex<CancellationToken>,
     /// 用户是否已显式关闭/销毁该会话：为 `true` 后彻底禁止后台服务切换自动重连再次建链（杜绝关窗后僵尸连接）。

@@ -143,8 +143,8 @@ pub fn validate_packages(packages: &BTreeMap<String, Value>) -> Vec<String> {
         if package.get("edition").and_then(Value::as_str) != Some("2024") {
             violations.push(format!("{name} must use Rust edition 2024"));
         }
-        if package.get("rust_version").and_then(Value::as_str) != Some("1.98") {
-            violations.push(format!("{name} must declare rust-version = 1.98"));
+        if package.get("rust_version").and_then(Value::as_str) != Some("1.100") {
+            violations.push(format!("{name} must declare rust-version = 1.100"));
         }
         if package.get("license").and_then(Value::as_str) != Some("GPL-3.0-or-later") {
             violations.push(format!("{name} must declare license = GPL-3.0-or-later"));
@@ -243,7 +243,10 @@ fn validate_layer_edges(name: &str, deps: &BTreeSet<String>, violations: &mut Ve
             "audiopus",
             "audiopus_sys",
             "cpal",
+            "gpui",
             "gpui-kit",
+            "gpui-macros",
+            "gpui_platform",
             "gpui-pre",
             "gpui-pre-platform",
             "iroh",
@@ -271,7 +274,10 @@ fn validate_layer_edges(name: &str, deps: &BTreeSet<String>, violations: &mut Ve
             "nndesk-desktop",
             "audiopus",
             "audiopus_sys",
+            "gpui",
             "gpui-kit",
+            "gpui-macros",
+            "gpui_platform",
             "gpui-pre",
             "gpui-pre-platform",
             "keyring",
@@ -293,7 +299,10 @@ fn validate_layer_edges(name: &str, deps: &BTreeSet<String>, violations: &mut Ve
             "nndesk-ui",
             "nndesk-host",
             "nndesk-desktop",
+            "gpui",
             "gpui-kit",
+            "gpui-macros",
+            "gpui_platform",
             "gpui-pre",
             "gpui-pre-platform",
             "iroh",
@@ -311,7 +320,10 @@ fn validate_layer_edges(name: &str, deps: &BTreeSet<String>, violations: &mut Ve
             "nndesk-desktop",
             "audiopus",
             "audiopus_sys",
+            "gpui",
             "gpui-kit",
+            "gpui-macros",
+            "gpui_platform",
             "gpui-pre",
             "gpui-pre-platform",
             "iroh",
@@ -330,7 +342,10 @@ fn validate_layer_edges(name: &str, deps: &BTreeSet<String>, violations: &mut Ve
         "nndesk-host" => &[
             "nndesk-ui",
             "nndesk-desktop",
+            "gpui",
             "gpui-kit",
+            "gpui-macros",
+            "gpui_platform",
             "gpui-pre",
             "gpui-pre-platform",
         ],
@@ -356,11 +371,14 @@ fn validate_layer_edges(name: &str, deps: &BTreeSet<String>, violations: &mut Ve
     }
 }
 
-/// 校验 `nndesk-ui` 与 `nndesk-desktop` 对 `gpui-kit` 和 `gpui-pre` 的精确锁版本要求。
+/// 校验 `nndesk-ui` 与 `nndesk-desktop` 对官方 `gpui` / `gpui_platform` 和 `gpui-kit` 的精确锁版本要求。
 fn validate_gpui_pins(name: &str, package: &Value, violations: &mut Vec<String>) {
     if name == "nndesk-ui" || name == "nndesk-desktop" {
-        check_requirement(package, "gpui-kit", "=0.11.0", name, violations);
-        check_requirement(package, "gpui-pre", "=0.3.14", name, violations);
+        check_requirement(package, "gpui-kit", "=1.2.0", name, violations);
+        check_requirement(package, "gpui", "=0.3.0", name, violations);
+    }
+    if name == "nndesk-desktop" {
+        check_requirement(package, "gpui_platform", "=0.3.0", name, violations);
     }
 }
 
@@ -425,21 +443,37 @@ fn validate_lock_graph(root: &Path, violations: &mut Vec<String>) {
         if is_forbidden_webview {
             violations.push(format!("Cargo.lock resolves forbidden package {name}"));
         }
-        if name.starts_with("gpui-pre-") && name != "gpui-pre-reqwest" {
+        // 禁止旧版 `gpui-pre` 核心/平台快照回流；`gpui-kit 1.2.0` 仅通过 `gpui-pre-macros 0.3.16`
+        // 提供面向 facade 的 derive 宏展开，单独锁定其精确版本。
+        if name == "gpui-pre" || (name.starts_with("gpui-pre-") && name != "gpui-pre-macros") {
+            violations.push(format!("Cargo.lock resolves legacy GPUI package {name}"));
+        }
+        if name == "gpui-pre-macros" {
             let version = package.get("version").and_then(toml::Value::as_str);
-            if version != Some("0.3.14") {
+            if version != Some("0.3.16") {
                 violations.push(format!(
-                    "Cargo.lock resolves {name} to {version:?}, expected GPUI snapshot 0.3.14"
+                    "Cargo.lock resolves {name} to {version:?}, expected gpui-kit 1.2.0 macro dep 0.3.16"
+                ));
+            }
+        }
+        if name.starts_with("gpui_") {
+            let version = package.get("version").and_then(toml::Value::as_str);
+            if version != Some("0.3.0") {
+                violations.push(format!(
+                    "Cargo.lock resolves {name} to {version:?}, expected official GPUI 0.3.0"
                 ));
             }
         }
     }
 
     for (name, expected) in [
-        ("gpui-kit", "0.11.0"),
-        ("gpui-pre", "0.3.14"),
-        ("gpui-pre-platform", "0.3.14"),
-        ("gpui-pre-macros", "0.3.14"),
+        ("gpui-kit", "1.2.0"),
+        ("gpui-base", "1.2.0"),
+        ("gpui-component", "1.2.0"),
+        ("gpui-kit-assets", "1.2.0"),
+        ("gpui", "0.3.0"),
+        ("gpui_platform", "0.3.0"),
+        ("gpui-macros", "0.3.0"),
     ] {
         validate_locked_version(packages, name, expected, violations);
     }

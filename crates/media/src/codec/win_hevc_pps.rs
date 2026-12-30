@@ -31,9 +31,9 @@ impl HevcScalingList {
             lists: [[[16; 64]; 6]; 4],
             dc_coefs: [[16; 6]; 2],
         };
-        for size in 1..4 {
-            for m in 0..6 {
-                s.lists[size][m] = [DEFAULT_INTRA_64, DEFAULT_INTER_64][usize::from(m >= 3)];
+        for size_lists in &mut s.lists[1..4] {
+            for (m, matrix) in size_lists.iter_mut().enumerate() {
+                *matrix = [DEFAULT_INTRA_64, DEFAULT_INTER_64][usize::from(m >= 3)];
             }
         }
         s
@@ -67,9 +67,9 @@ impl HevcScalingList {
                     } else {
                         8
                     };
-                    for i in 0..coefs {
+                    for coef in &mut s.lists[size][m][..coefs] {
                         next = (next + r.se_range(-128, 127)? + 256).rem_euclid(256);
-                        s.lists[size][m][i] = next as u8;
+                        *coef = next as u8;
                     }
                 }
                 m += step;

@@ -23,7 +23,7 @@ fn make_pkg(name: &str, deps: &[(&str, &str)]) -> Value {
     json!({
         "name": name,
         "edition": "2024",
-        "rust_version": "1.98",
+        "rust_version": "1.100",
         "license": "GPL-3.0-or-later",
         "dependencies": dependencies
     })
@@ -85,8 +85,8 @@ fn valid_workspace() -> BTreeMap<String, Value> {
             &[
                 ("nndesk-domain", "^0.1"),
                 ("nndesk-application", "^0.1"),
-                ("gpui-kit", "=0.11.0"),
-                ("gpui-pre", "=0.3.14"),
+                ("gpui-kit", "=1.2.0"),
+                ("gpui", "=0.3.0"),
             ],
         ),
     );
@@ -114,8 +114,9 @@ fn valid_workspace() -> BTreeMap<String, Value> {
                 ("nndesk-media", "^0.1"),
                 ("nndesk-infrastructure", "^0.1"),
                 ("nndesk-ui", "^0.1"),
-                ("gpui-kit", "=0.11.0"),
-                ("gpui-pre", "=0.3.14"),
+                ("gpui-kit", "=1.2.0"),
+                ("gpui", "=0.3.0"),
+                ("gpui_platform", "=0.3.0"),
             ],
         ),
     );
@@ -154,8 +155,8 @@ fn catches_cross_layer_and_forbidden_runtime_dependencies() {
             &[
                 ("nndesk-domain", "^0.1"),
                 ("tokio", "^1"),
-                ("gpui-kit", "^0.11.0"),
-                ("gpui-pre", "=0.3.14"),
+                ("gpui-kit", "^1.2.0"),
+                ("gpui", "=0.3.0"),
             ],
         ),
     );
@@ -190,7 +191,7 @@ fn catches_cross_layer_and_forbidden_runtime_dependencies() {
     assert!(
         violations
             .iter()
-            .any(|v| v.contains("nndesk-ui must pin gpui-kit to =0.11.0"))
+            .any(|v| v.contains("nndesk-ui must pin gpui-kit to =1.2.0"))
     );
 }
 
@@ -229,8 +230,8 @@ fn rejects_pty_and_opus_leaks_into_pure_or_ui_layers() {
             &[
                 ("nndesk-domain", "^0.1"),
                 ("nndesk-application", "^0.1"),
-                ("gpui-kit", "=0.11.0"),
-                ("gpui-pre", "=0.3.14"),
+                ("gpui-kit", "=1.2.0"),
+                ("gpui", "=0.3.0"),
                 ("portable-pty", "^0.9"),
                 ("opus1", "^0.3"),
                 ("sonora-aec3", "^0.3"),

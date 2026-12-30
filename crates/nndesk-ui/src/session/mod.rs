@@ -11,9 +11,10 @@ use std::{
 
 use gpui_kit::{
     AnyWindowHandle, Bounds, Context, Entity, FocusHandle, Pixels, Subscription, Task, Window,
+    base::ValueMapping,
     component::{
         input::{InputEvent, InputState},
-        slider::{SliderEvent, SliderScale, SliderState},
+        slider::{SliderEvent, SliderState},
     },
     prelude::*,
 };
@@ -358,7 +359,7 @@ impl RemoteSessionView {
                 .min(1.0)
                 .max(500.0)
                 .step(1.0)
-                .scale(SliderScale::Linear)
+                .mapping(ValueMapping::Linear)
                 .default_value(30.0)
         });
         let volume_slider = cx.new(|_| {
@@ -366,7 +367,7 @@ impl RemoteSessionView {
                 .min(0.0)
                 .max(100.0)
                 .step(1.0)
-                .scale(SliderScale::Linear)
+                .mapping(ValueMapping::Linear)
                 .default_value((initial_volume * 100.0).round())
         });
 
