@@ -353,6 +353,7 @@ impl ViewerSessionOrchestrator {
                 return Ok(self.snapshot_locked(&guard));
             }
             if phase == SessionPhase::Idle {
+                guard.last_takeover_conflict = None;
                 guard.session.mark_closed(Utc::now())?;
                 return Ok(self.snapshot_locked(&guard));
             }
@@ -364,6 +365,7 @@ impl ViewerSessionOrchestrator {
             guard.negotiated = None;
             guard.subscribed_displays.clear();
             guard.force_relay = false;
+            guard.last_takeover_conflict = None;
             (guard.transport.take(), can_input, already_closing)
         };
 

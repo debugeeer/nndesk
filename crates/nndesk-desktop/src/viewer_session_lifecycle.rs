@@ -8,7 +8,8 @@ use std::{
 };
 
 use nndesk_application::{
-    AppError, ControlMessage, PeerCapabilitiesExtInfo, ShutdownDeadline, ViewerSessionSnapshot,
+    AppError, ControlMessage, PeerCapabilitiesExtInfo, ShutdownDeadline, ViewerConnectOptions,
+    ViewerSessionSnapshot,
 };
 use nndesk_domain::{ChromaSubsampling, ColorDepth, VideoCodecKind};
 use tokio_util::sync::CancellationToken;
@@ -105,7 +106,12 @@ impl LiveViewerSession {
                 let _ = self.orchestrator.disconnect("用户取消连接", ShutdownDeadline::from_timeout(Duration::from_millis(500))).await;
                 return Err(AppError::Transport("用户取消连接".to_owned()));
             }
-            res = self.connect_or_reconnect_with_fallback(false, "", deadline) => res?,
+            res = self.connect_or_reconnect_with_fallback(
+                false,
+                "",
+                ViewerConnectOptions::default(),
+                deadline,
+            ) => res?,
         };
         // 新连接代次在启动接收泵前由会话唯一重置安全状态机与光标协调器，
         // 防止各窗口重置竞态、旧回执串代及旧代次光标形状缓存污染新连接。
@@ -137,6 +143,33 @@ impl LiveViewerSession {
         reason: &str,
         deadline: ShutdownDeadline,
     ) -> Result<ViewerSessionSnapshot, AppError> {
+        self.reconnect_and_restart_with_options(reason, ViewerConnectOptions::default(), deadline)
+            .await
+    }
+
+    /// 经用户显式确认后以 `force_takeover = true` 发起同账号接管重连；绝不由自动重连或普通重试路径隐式调用。
+    pub async fn reconnect_and_takeover(
+        self: &Arc<Self>,
+        reason: &str,
+        deadline: ShutdownDeadline,
+    ) -> Result<ViewerSessionSnapshot, AppError> {
+        self.reconnect_and_restart_with_options(
+            reason,
+            ViewerConnectOptions {
+                force_takeover: true,
+            },
+            deadline,
+        )
+        .await
+    }
+
+    /// 统一执行重连或显式接管重连：确保单次建链前后管线清理、安全状态机重置与副屏重订完全一致。
+    async fn reconnect_and_restart_with_options(
+        self: &Arc<Self>,
+        reason: &str,
+        options: ViewerConnectOptions,
+        deadline: ShutdownDeadline,
+    ) -> Result<ViewerSessionSnapshot, AppError> {
         let (connect_token, _lifecycle_guard) = self.prepare_cancellable_connect(true).await?;
         self.service_takeover_reconnecting
             .store(false, Ordering::Release);
@@ -151,7 +184,7 @@ impl LiveViewerSession {
                 let _ = self.orchestrator.disconnect("用户取消重连", ShutdownDeadline::from_timeout(Duration::from_millis(500))).await;
                 return Err(AppError::Transport("用户取消重连".to_owned()));
             }
-            res = self.connect_or_reconnect_with_fallback(true, reason, deadline) => res?,
+            res = self.connect_or_reconnect_with_fallback(true, reason, options, deadline) => res?,
         };
         self.reset_security_control_session();
         self.reset_cursor_coordinator_for_connection(snapshot.generation);
@@ -393,6 +426,7 @@ impl LiveViewerSession {
         &self,
         is_reconnect: bool,
         reason: &str,
+        options: ViewerConnectOptions,
         deadline: ShutdownDeadline,
     ) -> Result<ViewerSessionSnapshot, AppError> {
         let mut req = self
@@ -440,10 +474,12 @@ impl LiveViewerSession {
 
         let first = if is_reconnect && !self.orchestrator.snapshot().phase.is_terminal() {
             self.orchestrator
-                .reconnect(reason, req.clone(), deadline)
+                .reconnect_with_options(reason, req.clone(), options, deadline)
                 .await
         } else {
-            self.orchestrator.connect(req.clone(), deadline).await
+            self.orchestrator
+                .connect_with_options(req.clone(), options, deadline)
+                .await
         };
 
         let snapshot = match first {

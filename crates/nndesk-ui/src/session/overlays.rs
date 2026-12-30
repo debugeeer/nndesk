@@ -29,7 +29,7 @@ mod waiting;
 
 pub use failed::{
     FailedCardPresentation, build_failed_card_copy_text, build_failed_card_presentation,
-    classify_failed_card_guidance,
+    build_takeover_conflict_presentation, classify_failed_card_guidance,
 };
 pub use offered_files::{format_offered_files_bar_title, render_offered_files_bar};
 pub use power::render_power_confirm_overlay;

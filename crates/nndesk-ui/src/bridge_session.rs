@@ -8,7 +8,7 @@
 use nndesk_application::{
     CursorBitmap, DisplayModeDescriptor, IdrReason, LinkDiagReport, MacKeyMapping,
     ModifierMappingPolicy, PeerNetEnvSnapshot, ReliableInputEvent, RemotePowerAction,
-    ports::media::VirtualDisplaySpec,
+    SessionTakeoverConflict, ports::media::VirtualDisplaySpec,
 };
 use std::sync::{Arc, Mutex};
 
@@ -294,6 +294,16 @@ pub trait SessionCommandBridge: Send + Sync {
 
     /// 触发一次有界重连流程。
     fn reconnect(&self) -> Result<(), String>;
+
+    /// 返回最近一次因交互槽位占用被被控端拒绝时下发的结构化冲突详情（用于决定是否展示「确认接管」操作）。
+    fn last_takeover_conflict(&self) -> Option<SessionTakeoverConflict> {
+        None
+    }
+
+    /// 经用户显式确认后发起带 `force_takeover = true` 的同账号接管重连；仅限冲突覆盖层「确认接管」按钮触发。
+    fn reconnect_with_takeover(&self) -> Result<(), String> {
+        self.reconnect()
+    }
 
     /// 触发有界优雅断开，回收所有远端与本地资源。
     fn disconnect(&self, reason: &str) -> Result<(), String>;

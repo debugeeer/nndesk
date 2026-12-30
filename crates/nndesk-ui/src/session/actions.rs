@@ -175,6 +175,16 @@ impl RemoteSessionView {
 
     /// 从失败/中断覆盖层触发单次防重入重连请求，并挂载带尝试序号与代次守卫的有界 UI 保险丝。
     pub(crate) fn trigger_reconnect_from_overlay(&mut self, cx: &mut Context<Self>) {
+        self.trigger_overlay_reconnect_inner(false, cx);
+    }
+
+    /// 经用户在冲突覆盖层显式点击「确认接管」后发起带 `force_takeover = true` 的单次防重入接管重连。
+    pub(crate) fn trigger_takeover_from_overlay(&mut self, cx: &mut Context<Self>) {
+        self.trigger_overlay_reconnect_inner(true, cx);
+    }
+
+    /// 统一驱动覆盖层重连或显式接管重连，复用防重入、代次守卫与 25s UI 保险丝。
+    fn trigger_overlay_reconnect_inner(&mut self, force_takeover: bool, cx: &mut Context<Self>) {
         if self.reconnect_in_flight {
             return;
         }
@@ -183,7 +193,12 @@ impl RemoteSessionView {
         let attempt_id = self.reconnect_attempt_id;
         self.reconnect_guard_timer = None;
         cx.notify();
-        if let Err(err) = self.bridge.reconnect() {
+        let dispatch_res = if force_takeover {
+            self.bridge.reconnect_with_takeover()
+        } else {
+            self.bridge.reconnect()
+        };
+        if let Err(err) = dispatch_res {
             self.reconnect_in_flight = false;
             self.show_error_banner(err, cx);
             return;

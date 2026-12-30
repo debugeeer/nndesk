@@ -2,8 +2,10 @@
 //!
 //! @author kongweiguang
 
+use nndesk_application::SessionTakeoverConflict;
 use nndesk_ui::session::{
-    build_failed_card_copy_text, build_failed_card_presentation, classify_failed_card_guidance,
+    build_failed_card_copy_text, build_failed_card_presentation,
+    build_takeover_conflict_presentation, classify_failed_card_guidance,
 };
 
 /// 回归测试：针对 Issue #2 旧版被控端透传的裸 `D3D11CreateDevice (0x887A0004)` 双重前缀报错，
@@ -135,4 +137,77 @@ fn failed_card_copy_text_is_structured_and_clean() {
     assert!(copied.contains("目标主机：OFFICE-PC"));
     assert!(copied.contains("详情：D3D11CreateDevice 失败 (0x887A0004)"));
     assert!(!copied.contains("媒体管线错误："));
+}
+
+/// 回归测试（Issue #74 二期）：结构化接管冲突在允许与禁止接管时均生成准确分层文案与引导。
+#[test]
+fn takeover_conflict_presentation_distinguishes_allowed_and_denied_states() {
+    let allowed = build_takeover_conflict_presentation(&SessionTakeoverConflict {
+        holder_name: "Office-PC".to_owned(),
+        takeover_allowed: true,
+        reason: "SessionConflict { active_kind: Desktop }".to_owned(),
+    });
+    assert!(allowed.summary.contains("Office-PC"));
+    assert!(allowed.summary.contains("接管"));
+    assert!(
+        allowed
+            .guidance
+            .is_some_and(|g| g.contains("优雅断开原设备") && g.contains("独占虚拟屏"))
+    );
+    assert!(allowed.technical_detail.is_none());
+
+    let allowed_unknown = build_takeover_conflict_presentation(&SessionTakeoverConflict {
+        holder_name: "   ".to_owned(),
+        takeover_allowed: true,
+        reason: "SessionConflict { active_kind: Desktop }".to_owned(),
+    });
+    assert!(allowed_unknown.summary.contains("另一台同账号设备"));
+    assert!(allowed_unknown.guidance.is_some());
+
+    let denied_named = build_takeover_conflict_presentation(&SessionTakeoverConflict {
+        holder_name: "Guest-Laptop".to_owned(),
+        takeover_allowed: false,
+        reason: "当前占用交互桌面的会话不属于同账号受信任设备，禁止抢占".to_owned(),
+    });
+    assert!(denied_named.summary.contains("Guest-Laptop"));
+    assert!(denied_named.summary.contains("不允许接管"));
+    assert!(
+        denied_named
+            .summary
+            .contains("不属于同账号受信任设备，禁止抢占"),
+        "禁止接管时应保留被控端返回的可读策略原因：{denied_named:?}"
+    );
+    assert!(denied_named.guidance.is_none());
+
+    let denied_raw_conflict = build_takeover_conflict_presentation(&SessionTakeoverConflict {
+        holder_name: "Other-PC".to_owned(),
+        takeover_allowed: false,
+        reason: "SessionConflict { active_kind: Desktop }".to_owned(),
+    });
+    assert!(denied_raw_conflict.summary.contains("Other-PC"));
+    assert!(!denied_raw_conflict.summary.contains("SessionConflict"));
+
+    let denied_unnamed = build_takeover_conflict_presentation(&SessionTakeoverConflict {
+        holder_name: String::new(),
+        takeover_allowed: false,
+        reason: "被控端未开启同账号接管或当前设备非同账号受信任设备，禁止接管".to_owned(),
+    });
+    assert!(denied_unnamed.summary.contains("禁止接管"));
+    assert!(
+        classify_failed_card_guidance("当前会话不允许同账号接管").is_none(),
+        "普通禁止接管策略提示不得误命中被顶替旧端的停止自动重连引导"
+    );
+}
+
+/// 回归测试（Issue #74 二期）：被同账号另一台设备接管断开后，失败覆盖层给出“已停止自动重连”引导。
+#[test]
+fn taken_over_disconnect_reason_surfaces_auto_reconnect_suppressed_guidance() {
+    let model = build_failed_card_presentation("会话已被您的另一台设备（My-Phone）接管");
+    assert!(model.summary.contains("My-Phone"));
+    assert!(
+        model
+            .guidance
+            .is_some_and(|g| g.contains("已停止自动重连") && g.contains("重试连接")),
+        "被接管提示必须说明已停止自动重连并告知可手动取回控制权：{model:?}"
+    );
 }

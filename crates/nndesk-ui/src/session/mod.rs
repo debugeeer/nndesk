@@ -124,10 +124,10 @@ pub use overlays::{
     WAITING_REQUEST_ELEVATION_PENDING_LABEL, WAITING_REQUEST_FRAME_LABEL,
     WAITING_REQUEST_FRAME_PENDING_LABEL, WaitingFrameOverlayModel, WaitingFrameRecoveryAction,
     WaitingFrameStage, WaitingOverlayKeyAction, build_failed_card_copy_text,
-    build_failed_card_presentation, classify_failed_card_guidance,
-    dispatch_waiting_frame_recovery_action, format_offered_files_bar_title,
-    resolve_waiting_overlay_key_action, should_reset_waiting_refresh_cooldown,
-    should_show_waiting_frame_elevation_button,
+    build_failed_card_presentation, build_takeover_conflict_presentation,
+    classify_failed_card_guidance, dispatch_waiting_frame_recovery_action,
+    format_offered_files_bar_title, resolve_waiting_overlay_key_action,
+    should_reset_waiting_refresh_cooldown, should_show_waiting_frame_elevation_button,
 };
 pub use render::resolve_escape_disconnect_reason;
 pub use security_popover::{SecurityStatusLevel, SecurityStatusSummary, resolve_security_status};
