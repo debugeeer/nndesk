@@ -179,9 +179,9 @@ impl StandaloneAppWindowBridge for Bridge {
         crate::win_key_message::current_physical_key_hid()
     }
 
-    /// 按需实时读取本机系统滚轮倍率，与官方 `gpui_platform_windows 0.3.0` 的 `WM_SETTINGCHANGE` 动态更新对齐。
+    /// 读取本机系统滚轮倍率（Windows 经 250ms 线程级 TTL 缓存，兼顾 `WM_SETTINGCHANGE` 同步与热路径零系统调用）。
     fn wheel_system_scroll_scale(&self) -> nndesk_ui::WheelSystemScrollScale {
-        crate::session_bridge::query_local_wheel_system_scroll_scale()
+        crate::session_bridge::cached_local_wheel_system_scroll_scale()
     }
 }
 

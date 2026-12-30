@@ -102,12 +102,17 @@ pub(super) fn open_or_focus_file_transfer_window(
     let reg_for_close = Rc::clone(registry);
     let rt_for_release = Arc::clone(&desktop_runtime);
     let reg_for_release = Rc::clone(registry);
+    // 幂等关闭守卫：确保无论在 `open_task.await` 落地前早退关闭、常规关闭、实体释放还是开窗失败，
+    // `mark_transfer_window_closed` 均精确执行一次，绝不泄漏打开计数或插入已销毁句柄。
+    let closed_once = Rc::new(Cell::new(false));
+    let closed_for_close = Rc::clone(&closed_once);
+    let closed_for_release = Rc::clone(&closed_once);
     desktop_runtime.mark_transfer_window_open(device_id);
 
     let open_task = gpui_kit::open_window(window_options, cx, move |window, cx| {
         let target_handle = window.window_handle();
         nndesk_ui::register_window_should_close(window, cx, move |_window, _cx| {
-            let matched = {
+            {
                 let mut guard = reg_for_close.borrow_mut();
                 if guard
                     .file_transfer_windows
@@ -115,12 +120,9 @@ pub(super) fn open_or_focus_file_transfer_window(
                     .is_some_and(|(handle, _)| *handle == target_handle)
                 {
                     guard.file_transfer_windows.remove(&device_id);
-                    true
-                } else {
-                    false
                 }
-            };
-            if matched {
+            }
+            if !closed_for_close.replace(true) {
                 rt_for_close.mark_transfer_window_closed(device_id);
             }
             true
@@ -130,7 +132,7 @@ pub(super) fn open_or_focus_file_transfer_window(
             FileTransferView::new(device_id, device_name, bridge, theme_prefs, window, cx)
         });
         cx.observe_release(&entity, move |_view, _cx| {
-            let matched = {
+            {
                 let mut guard = reg_for_release.borrow_mut();
                 if guard
                     .file_transfer_windows
@@ -138,12 +140,9 @@ pub(super) fn open_or_focus_file_transfer_window(
                     .is_some_and(|(handle, _)| *handle == target_handle)
                 {
                     guard.file_transfer_windows.remove(&device_id);
-                    true
-                } else {
-                    false
                 }
-            };
-            if matched {
+            }
+            if !closed_for_release.replace(true) {
                 rt_for_release.mark_transfer_window_closed(device_id);
             }
         })
@@ -160,13 +159,17 @@ pub(super) fn open_or_focus_file_transfer_window(
             guard.opening_file_transfers.remove(&device_id);
             match opened {
                 Ok((any_handle, entity)) => {
-                    guard
-                        .file_transfer_windows
-                        .insert(device_id, (any_handle, entity.downgrade()));
+                    if !closed_once.get() {
+                        guard
+                            .file_transfer_windows
+                            .insert(device_id, (any_handle, entity.downgrade()));
+                    }
                 }
                 Err(err) => {
                     drop(guard);
-                    rt_async.mark_transfer_window_closed(device_id);
+                    if !closed_once.replace(true) {
+                        rt_async.mark_transfer_window_closed(device_id);
+                    }
                     warn!(%device_id, "打开独立双栏文件传输窗口失败：{err}");
                 }
             }
@@ -340,34 +343,51 @@ pub(super) fn open_remote_session_window(
     cx: &mut App,
 ) {
     let session_id = session.session_id();
-    if let Some(did) = secondary_display_id
-        && let Some((existing_handle, _)) = registry
-            .borrow()
-            .secondary_sessions
-            .get(&(session_id, did))
-            .cloned()
-    {
-        if existing_handle
-            .update(cx, |_, window, _| window.activate_window())
-            .is_ok()
-        {
-            return;
+    match secondary_display_id {
+        Some(did) => {
+            if let Some((existing_handle, _)) = registry
+                .borrow()
+                .secondary_sessions
+                .get(&(session_id, did))
+                .cloned()
+            {
+                if existing_handle
+                    .update(cx, |_, window, _| {
+                        crate::win_window_ops::focus_session(window)
+                    })
+                    .is_ok()
+                {
+                    return;
+                }
+                registry
+                    .borrow_mut()
+                    .secondary_sessions
+                    .remove(&(session_id, did));
+            }
         }
-        registry
-            .borrow_mut()
-            .secondary_sessions
-            .remove(&(session_id, did));
+        None => {
+            if let Some((existing_handle, _)) = registry.borrow().sessions.get(&session_id).cloned()
+            {
+                if existing_handle
+                    .update(cx, |_, window, _| {
+                        crate::win_window_ops::focus_session(window)
+                    })
+                    .is_ok()
+                {
+                    return;
+                }
+                registry.borrow_mut().sessions.remove(&session_id);
+            }
+        }
     }
-    let inserted_opening = match secondary_display_id {
+    let Some(open_token) = (match secondary_display_id {
         Some(did) => registry
             .borrow_mut()
-            .opening_secondary_sessions
-            .insert((session_id, did)),
-        None => registry.borrow_mut().opening_sessions.insert(session_id),
-    };
-    if !inserted_opening {
+            .begin_secondary_session_open(session_id, did),
+        None => registry.borrow_mut().begin_session_open(session_id),
+    }) else {
         return;
-    }
+    };
 
     let mut initial_snapshot = session.snapshot();
     if let Some(did) = secondary_display_id {
@@ -453,6 +473,9 @@ pub(super) fn open_remote_session_window(
     let rt_handle_for_bounds = desktop_runtime.runtime_handle.clone();
     let session_for_err = Arc::clone(&session);
     let reg_for_cleanup = Rc::clone(registry);
+    let closed_early = Rc::new(Cell::new(false));
+    let closed_for_should_close = Rc::clone(&closed_early);
+    let closed_for_pump = Rc::clone(&closed_early);
 
     let open_task = gpui_kit::open_window(window_options, cx, move |window, cx| {
         let win_target =
@@ -468,6 +491,7 @@ pub(super) fn open_remote_session_window(
         let prefs_for_close = Arc::clone(&prefs_for_bounds);
         let rt_handle_for_close = rt_handle_for_bounds.clone();
         nndesk_ui::register_window_should_close(window, cx, move |window, _cx| {
+            closed_for_should_close.set(true);
             // 必须在窗口销毁与小窗矩形清理前采样最终边界，防止丢失最后一次缩放或误存迷你窗尺寸。
             persist_session_window_bounds_once(
                 &once_for_close,
@@ -679,6 +703,7 @@ pub(super) fn open_remote_session_window(
                     })
                     .is_ok();
                 if !alive {
+                    closed_for_pump.set(true);
                     if let Some(did) = secondary_display_id {
                         reg_for_cleanup
                             .borrow_mut()
@@ -693,6 +718,8 @@ pub(super) fn open_remote_session_window(
                         let orphan_secondaries: Vec<AnyWindowHandle> = {
                             let mut guard = reg_for_cleanup.borrow_mut();
                             guard.sessions.remove(&session_id);
+                            // 主窗销毁时同步撤销全部在途副屏开窗令牌，防止异步副屏窗落地后变成孤儿窗。
+                            guard.cancel_secondary_opens_for_session(session_id);
                             let keys: Vec<(SessionId, u16)> = guard
                                 .secondary_sessions
                                 .keys()
@@ -754,15 +781,19 @@ pub(super) fn open_remote_session_window(
             let still_wanted = match secondary_display_id {
                 Some(did) => reg_async
                     .borrow_mut()
-                    .opening_secondary_sessions
-                    .remove(&(session_id, did)),
-                None => reg_async.borrow_mut().opening_sessions.remove(&session_id),
+                    .finish_secondary_session_open(session_id, did, open_token),
+                None => reg_async
+                    .borrow_mut()
+                    .finish_session_open(session_id, open_token),
             };
             match opened {
                 Ok((any_handle, entity)) => {
                     if !still_wanted {
                         // 在途开窗尚未完成时已收到关闭命令，立即销毁刚创建的窗口避免残留孤儿窗。
                         let _ = any_handle.update(cx, |_, window, _| window.remove_window());
+                        return;
+                    }
+                    if closed_early.get() {
                         return;
                     }
                     match secondary_display_id {

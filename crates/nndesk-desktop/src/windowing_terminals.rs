@@ -5,7 +5,11 @@
 //!
 //! @author kongweiguang
 
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, TitlebarOptions, WeakEntity, WindowBounds,
@@ -115,17 +119,22 @@ fn mount_terminal_window(
 
     let bridge_for_close = Arc::clone(&bridge);
     let bridge_for_release = Arc::clone(&bridge);
+    let bridge_for_err = Arc::clone(&bridge);
     let rt_for_close = Arc::clone(&desktop_runtime);
     let rt_for_release = Arc::clone(&desktop_runtime);
     let reg_for_close = Rc::clone(registry);
     let reg_for_release = Rc::clone(registry);
+    // 幂等关闭守卫：保证早退关闭、常规关闭、实体释放与开窗失败均精确回收一次打开态与底层终端桥接。
+    let closed_once = Rc::new(Cell::new(false));
+    let closed_for_close = Rc::clone(&closed_once);
+    let closed_for_release = Rc::clone(&closed_once);
 
     let open_task = gpui_kit::open_window(window_options, cx, move |window, cx| {
         let target_handle = window.window_handle();
         let appearance = window.appearance();
         nndesk_ui::register_window_should_close(window, cx, move |_window, _cx| {
             bridge_for_close.shutdown();
-            let matched = {
+            {
                 let mut guard = reg_for_close.borrow_mut();
                 if guard
                     .terminal_windows
@@ -133,12 +142,9 @@ fn mount_terminal_window(
                     .is_some_and(|(h, _)| *h == target_handle)
                 {
                     guard.terminal_windows.remove(&device_id);
-                    true
-                } else {
-                    false
                 }
-            };
-            if matched {
+            }
+            if !closed_for_close.replace(true) {
                 rt_for_close.mark_terminal_window_closed(device_id);
             }
             true
@@ -151,7 +157,7 @@ fn mount_terminal_window(
         });
         cx.observe_release(&entity, move |_view, _cx| {
             bridge_for_release.shutdown();
-            let matched = {
+            {
                 let mut guard = reg_for_release.borrow_mut();
                 if guard
                     .terminal_windows
@@ -159,12 +165,9 @@ fn mount_terminal_window(
                     .is_some_and(|(h, _)| *h == target_handle)
                 {
                     guard.terminal_windows.remove(&device_id);
-                    true
-                } else {
-                    false
                 }
-            };
-            if matched {
+            }
+            if !closed_for_release.replace(true) {
                 rt_for_release.mark_terminal_window_closed(device_id);
             }
         })
@@ -181,13 +184,19 @@ fn mount_terminal_window(
             guard.opening_terminals.remove(&device_id);
             match opened {
                 Ok((any_handle, entity)) => {
-                    guard
-                        .terminal_windows
-                        .insert(device_id, (any_handle, entity.downgrade()));
+                    if !closed_once.get() {
+                        guard
+                            .terminal_windows
+                            .insert(device_id, (any_handle, entity.downgrade()));
+                    }
                 }
                 Err(err) => {
                     drop(guard);
-                    rt_async.mark_terminal_window_closed(device_id);
+                    // 开窗失败时 `build` 回调未运行，必须主动关闭已连接的 Plane 3 终端桥接防止后台任务泄漏。
+                    bridge_for_err.shutdown();
+                    if !closed_once.replace(true) {
+                        rt_async.mark_terminal_window_closed(device_id);
+                    }
                     warn!(%device_id, "挂载持久化远程终端窗口失败：{err}");
                 }
             }

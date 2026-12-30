@@ -2,7 +2,7 @@
 //! @author kongweiguang
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::Rc,
     sync::{
         Arc, Mutex,
@@ -224,12 +224,17 @@ fn open(
     let stream = Rc::new(RefCell::new(PresentedStream { binding, frames }));
     let stream_for_pump = Rc::clone(&stream);
     let registry_for_close = Rc::clone(registry);
-    let registry_for_open = Rc::clone(registry);
     let bridge_on_failure = Arc::clone(&bridge);
     let shared_bridge = Arc::new(Mutex::new(bridge));
     let target_generation = Arc::new(AtomicU64::new(binding.2));
     let shared_bridge_for_window = Arc::clone(&shared_bridge);
     let generation_for_window = Arc::clone(&target_generation);
+    // 窗口实体暂存槽与早退关闭标记：确保 `opening_standalone_windows` 与 `standalone_windows`
+    // 严格互斥，在 `open_task.await` 同一临界区完成状态迁移，消除在途命令乱序回放竞态。
+    let built_window: Rc<RefCell<Option<StandaloneWindow>>> = Rc::new(RefCell::new(None));
+    let built_window_for_build = Rc::clone(&built_window);
+    let closed_before_ready = Rc::new(Cell::new(false));
+    let closed_for_hook = Rc::clone(&closed_before_ready);
     registry
         .borrow_mut()
         .opening_standalone_windows
@@ -311,6 +316,7 @@ fn open(
             });
             let registry_for_cleanup = Rc::clone(&registry_for_close);
             view.set_close_hook(move || {
+                closed_for_hook.set(true);
                 crate::win_taskbar_identity::clear_session_window_taskbar_identity(&target);
                 registry_for_cleanup
                     .borrow_mut()
@@ -371,30 +377,40 @@ fn open(
             }
         })
         .detach();
-        registry_for_open.borrow_mut().standalone_windows.insert(
-            shell_id,
-            StandaloneWindow {
-                handle: window.window_handle(),
-                view: weak,
-                target,
-                icon,
-                icon_png,
-                stream,
-                _hook: hook,
-                bridge: shared_bridge_for_window,
-                target_generation,
-            },
-        );
+        *built_window_for_build.borrow_mut() = Some(StandaloneWindow {
+            handle: window.window_handle(),
+            view: weak,
+            target,
+            icon,
+            icon_png,
+            stream,
+            _hook: hook,
+            bridge: shared_bridge_for_window,
+            target_generation,
+        });
         entity
     });
     let registry_after_open = Rc::clone(registry);
     cx.spawn(async move |app| {
         let opened = open_task.await;
         app.update(|cx| {
-            let pending = registry_after_open
-                .borrow_mut()
-                .opening_standalone_windows
-                .remove(&shell_id);
+            let built = built_window.borrow_mut().take();
+            let pending = {
+                let mut guard = registry_after_open.borrow_mut();
+                let pending = guard.opening_standalone_windows.remove(&shell_id);
+                if opened.is_ok()
+                    && !closed_before_ready.get()
+                    && let Some(window_entry) = built
+                {
+                    guard.standalone_windows.insert(shell_id, window_entry);
+                } else if let Some(mut discarded) = built {
+                    crate::win_taskbar_identity::clear_session_window_taskbar_identity(
+                        &discarded.target,
+                    );
+                    discarded.icon.take();
+                }
+                pending
+            };
             if let Err(error) = opened {
                 warn!(%error, "创建应用窗口失败");
                 bridge_on_failure.detach_and_close();
@@ -403,6 +419,9 @@ fn open(
                 {
                     pending_bridge.detach_and_close();
                 }
+                return;
+            }
+            if closed_before_ready.get() {
                 return;
             }
             if let Some(pending) = pending {

@@ -425,12 +425,12 @@ impl SessionCommandBridge for DesktopSessionBridge {
         crate::win_key_message::current_physical_key_hid()
     }
 
-    /// 按需实时读取本机系统滚轮倍率，与官方 `gpui_platform_windows 0.3.0` 的运行期动态同步对齐。
+    /// 读取本机系统滚轮倍率（Windows 经 250ms 线程级 TTL 缓存，兼顾 `WM_SETTINGCHANGE` 同步与热路径零系统调用）。
     ///
     /// 设计原因：`gpui_platform_windows 0.3.0` 已在 `WM_SETTINGCHANGE` 响应 `SPI_SETWHEELSCROLLLINES/CHARS`
-    /// 动态更新窗口滚轮倍率；反归一化端必须同步实时查询，否则运行期修改系统滚动行数（含 `WHEEL_PAGESCROLL`）会导致倍率失配。
+    /// 动态更新窗口滚轮倍率；短时 TTL 缓存在新手势起手立即对齐最新系统设置，同时避免高频滚动逐事件触发 Win32 syscall。
     fn wheel_system_scroll_scale(&self) -> nndesk_ui::WheelSystemScrollScale {
-        super::query_local_wheel_system_scroll_scale()
+        super::cached_local_wheel_system_scroll_scale()
     }
 
     /// 返回当前平台是否支持可靠隐藏本地系统光标（Linux 仅 X11 支持，Wayland 诚实返回 false）。
