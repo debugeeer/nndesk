@@ -900,9 +900,9 @@ async fn build_snapshot_and_hardware_codec_publishing_never_deadlocks_under_conc
         }
     };
 
-    // 完整保留 240 次交错操作；负载较高的 CI/WSL 可能超过旧的 10s 壁钟预算，
-    // 因此使用有界的 30s 超时检测死锁，不减少并发量、不断言，也不忽略用例。
-    tokio::time::timeout(Duration::from_secs(30), run)
+    // 完整保留 240 次交错操作；Windows CI 高负载并发跑测时 240 次落盘配置写受 NTFS/Defender
+    // 实时扫描影响可能超过旧的 30s 壁钟预算，因此放宽至有界 90s 超时检测死锁，不减少并发量、不断言，也不忽略用例。
+    tokio::time::timeout(Duration::from_secs(90), run)
         .await
         .expect("并发 build_snapshot 与硬编发布不得发生 ABBA 死锁");
 

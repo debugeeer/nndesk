@@ -1171,8 +1171,14 @@ async fn desktop_prepaste_skips_offered_file_seq_and_syncs_new_text_seq() -> Tes
 }
 
 /// 一次性同步门闩，用于在阻塞剪贴板后端线程内精确编排 T1–T6 抢同步/文件供给竞态。
+///
+/// 支持注册可选 `on_enter` 回调：在进入屏障的同一线程瞬间同步触发下游门闩释放，
+/// 避免测试主任务经 `spawn_blocking` 往返唤醒后再释放导致的额外线程调度抖动。
 struct OneShotBarrier {
     armed: AtomicBool,
+    entered_flag: AtomicBool,
+    entered_at: Mutex<Option<Instant>>,
+    on_enter: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     entered: Mutex<bool>,
     entered_cv: std::sync::Condvar,
     released: Mutex<bool>,
@@ -1180,9 +1186,13 @@ struct OneShotBarrier {
 }
 
 impl OneShotBarrier {
+    /// 创建处于未武装状态的一次性屏障。
     fn disarmed() -> Self {
         Self {
             armed: AtomicBool::new(false),
+            entered_flag: AtomicBool::new(false),
+            entered_at: Mutex::new(None),
+            on_enter: Mutex::new(None),
             entered: Mutex::new(false),
             entered_cv: std::sync::Condvar::new(),
             released: Mutex::new(false),
@@ -1190,7 +1200,21 @@ impl OneShotBarrier {
         }
     }
 
+    /// 武装下一次阻塞拦截（不附带进入回调）。
     fn arm(&self) {
+        self.arm_internal(None);
+    }
+
+    /// 武装下一次阻塞拦截，并在命中屏障的瞬间于当前线程立即执行 `callback`。
+    fn arm_with_on_enter(&self, callback: impl FnOnce() + Send + 'static) {
+        self.arm_internal(Some(Box::new(callback)));
+    }
+
+    /// 重置全部同步槽位后按 `Release` 语义激活一次性拦截，防止旧一轮状态污染。
+    fn arm_internal(&self, callback: Option<Box<dyn FnOnce() + Send>>) {
+        self.entered_flag.store(false, Ordering::Release);
+        *self.entered_at.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self.on_enter.lock().unwrap_or_else(|p| p.into_inner()) = callback;
         *self.entered.lock().unwrap_or_else(|p| p.into_inner()) = false;
         *self.released.lock().unwrap_or_else(|p| p.into_inner()) = false;
         self.armed.store(true, Ordering::Release);
@@ -1200,10 +1224,34 @@ impl OneShotBarrier {
         self.armed.load(Ordering::Acquire)
     }
 
+    /// 无锁查询是否已进入屏障，便于异步测试任务以 `yield_now()` 紧凑观察而无需跨线程等待。
+    fn is_entered(&self) -> bool {
+        self.entered_flag.load(Ordering::Acquire)
+    }
+
+    /// 返回进入屏障瞬间记录的单调时钟，用于精确核对 `PRE_PASTE_SYNC_BUDGET` 阻塞耗时。
+    fn entered_at(&self) -> Instant {
+        self.entered_at
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .expect("entered_at must be recorded before barrier is observed as entered")
+    }
+
     fn pause_once(&self) {
         if !self.armed.swap(false, Ordering::AcqRel) {
             return;
         }
+        *self.entered_at.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+        // 先取走回调并立即释放 `on_enter` 互斥锁，再在锁外执行回调，避免嵌套回调触发锁序死锁。
+        let callback = self
+            .on_enter
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(callback) = callback {
+            callback();
+        }
+        self.entered_flag.store(true, Ordering::Release);
         *self.entered.lock().unwrap_or_else(|p| p.into_inner()) = true;
         self.entered_cv.notify_all();
         let mut released = self.released.lock().unwrap_or_else(|p| p.into_inner());
@@ -1359,9 +1407,12 @@ async fn desktop_prepaste_arbiter_blocks_stale_text_after_concurrent_file_offer(
     }
 
     // T1: 装载 seq 10 混合剪贴板并拦住轮询的文件读取，保证此时 last_offered_file_seq == 0。
+    // 同时通过 `on_enter` 回调把 `prepaste_barrier` 进入瞬间与 `file_barrier.release()` 直接衔接，
+    // 消除 `spawn_blocking` 线程切回与 `sleep(1ms)` 定时器粒度在 CI 高负载下对 80ms 预算造成的噪声。
     let mixed_text = ClipboardPayload::Text(shared_file.to_string_lossy().into_owned());
     file_barrier.arm();
-    prepaste_barrier.arm();
+    let fb_on_prepaste = Arc::clone(&file_barrier);
+    prepaste_barrier.arm_with_on_enter(move || fb_on_prepaste.release());
     *viewer_backend
         .text_slot
         .lock()
@@ -1376,7 +1427,8 @@ async fn desktop_prepaste_arbiter_blocks_stale_text_after_concurrent_file_offer(
     tokio::task::spawn_blocking(move || fb.wait_entered()).await?;
     assert_eq!(harness.viewer.last_offered_file_seq(), 0);
 
-    // T2: 经真实可靠按键消费 pending_pre_paste，让 paste_sync_now 通过前置判断并停在读取屏障。
+    // T2–T4: 经真实可靠按键消费 pending_pre_paste，让 paste_sync_now 通过前置判断并停在读取屏障；
+    // 读取屏障命中瞬间同步放行 file_barrier，使用紧凑 `yield_now()` 等待 seq 10 下发完成，避免定时器颗粒度拖慢。
     harness.bridge.pre_paste_clipboard_sync();
     harness
         .bridge
@@ -1386,23 +1438,19 @@ async fn desktop_prepaste_arbiter_blocks_stale_text_after_concurrent_file_offer(
             state: KeyState::Pressed,
             modifiers: ModifierFlags(ModifierFlags::CTRL),
         })?;
-    let pb = Arc::clone(&prepaste_barrier);
-    tokio::task::spawn_blocking(move || pb.wait_entered()).await?;
-    let prepaste_blocked_at = Instant::now();
-
-    // T3–T4: 放行文件轮询赢得仲裁锁并完成 seq 10 下发。
-    file_barrier.release();
     let offer_deadline = Instant::now() + Duration::from_secs(2);
-    while harness.viewer.last_offered_file_seq() != 10 {
+    while !(prepaste_barrier.is_entered() && harness.viewer.last_offered_file_seq() == 10) {
         assert!(
             Instant::now() < offer_deadline,
-            "桌面文件供给未完成 seq 10 下发"
+            "桌面抢同步进入屏障或文件供给 seq 10 下发超时（entered={}, seq={}）",
+            prepaste_barrier.is_entered(),
+            harness.viewer.last_offered_file_seq()
         );
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
     }
 
     // T5: 在 80ms 抢同步预算内放行读取屏障，确保 paste_sync_now 确实取得载荷并走仲裁锁复核。
-    let blocked_elapsed = prepaste_blocked_at.elapsed();
+    let blocked_elapsed = prepaste_barrier.entered_at().elapsed();
     prepaste_barrier.release();
     assert!(
         blocked_elapsed < PRE_PASTE_SYNC_BUDGET,
