@@ -1,4 +1,6 @@
 //! 同账号受信任设备显式接管状态机、前向兼容与安全信任边界回归测试（Issue #74）。
+//!
+//! @author kongweiguang
 
 #[allow(dead_code)]
 #[path = "support/reconnect_harness.rs"]
@@ -245,6 +247,20 @@ async fn same_account_takeover_evicts_exclusive_holder_restores_vdd_and_notifies
         .expect("viewer must receive structured SessionTakeoverConflict");
     assert_eq!(conflict.holder_name, "Office-PC");
     assert!(conflict.takeover_allowed);
+    assert_eq!(
+        viewer_b_probe.snapshot().phase,
+        nndesk_domain::SessionPhase::Failed
+    );
+    viewer_b_probe
+        .disconnect(
+            "closed after takeover conflict",
+            ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+        )
+        .await?;
+    assert!(
+        viewer_b_probe.last_takeover_conflict().is_none(),
+        "Failed 终态显式 disconnect 后必须清零残留的 last_takeover_conflict"
+    );
     assert_eq!(host.active_sessions().len(), 1);
     assert_eq!(vdd.active_specs().len(), 1);
 

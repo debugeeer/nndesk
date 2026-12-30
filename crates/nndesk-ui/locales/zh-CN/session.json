@@ -543,6 +543,7 @@
   "session.overlays.takeover_conflict_allowed_summary": "设备「{holder}」正在控制此电脑，是否接管当前远控会话？",
   "session.overlays.takeover_conflict_allowed_summary_unknown": "当前有另一台同账号设备正在控制此电脑，是否接管当前远控会话？",
   "session.overlays.takeover_conflict_denied_summary": "设备「{holder}」正在占用此电脑的交互桌面，当前策略不允许接管。",
+  "session.overlays.takeover_conflict_denied_summary_unknown": "当前会话已被其他设备占用，策略不允许接管。",
   "session.overlays.takeover_conflict_guidance": "接管后将优雅断开原设备的控制，并自动释放其占用的独占虚拟屏。",
   "session.overlays.takeover_conflict_title": "会话已被其他设备占用",
   "session.overlays.takeover_pending": "正在接管…",

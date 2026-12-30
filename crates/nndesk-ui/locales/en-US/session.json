@@ -543,6 +543,7 @@
   "session.overlays.takeover_conflict_allowed_summary": "Device \"{holder}\" is currently controlling this host. Take over the session?",
   "session.overlays.takeover_conflict_allowed_summary_unknown": "Another device on your account is currently controlling this host. Take over the session?",
   "session.overlays.takeover_conflict_denied_summary": "Device \"{holder}\" is currently using the interactive desktop; takeover is not allowed.",
+  "session.overlays.takeover_conflict_denied_summary_unknown": "This session is already in use by another device; takeover is not allowed.",
   "session.overlays.takeover_conflict_guidance": "Taking over will gracefully disconnect the current controller and release any exclusive virtual display.",
   "session.overlays.takeover_conflict_title": "Session in use by another device",
   "session.overlays.takeover_pending": "Taking over…",

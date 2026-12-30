@@ -4,7 +4,7 @@
 
 use nndesk_application::SessionTakeoverConflict;
 use nndesk_ui::session::{
-    build_failed_card_copy_text, build_failed_card_presentation,
+    build_failed_card_copy_text, build_failed_card_presentation, build_takeover_conflict_copy_text,
     build_takeover_conflict_presentation, classify_failed_card_guidance,
 };
 
@@ -193,10 +193,120 @@ fn takeover_conflict_presentation_distinguishes_allowed_and_denied_states() {
         reason: "被控端未开启同账号接管或当前设备非同账号受信任设备，禁止接管".to_owned(),
     });
     assert!(denied_unnamed.summary.contains("禁止接管"));
+
+    let denied_unnamed_raw_conflict =
+        build_takeover_conflict_presentation(&SessionTakeoverConflict {
+            holder_name: String::new(),
+            takeover_allowed: false,
+            reason: "SessionConflict { active_kind: Desktop }".to_owned(),
+        });
+    assert_eq!(
+        denied_unnamed_raw_conflict.summary,
+        "当前会话已被其他设备占用，策略不允许接管。"
+    );
+    assert!(
+        !denied_unnamed_raw_conflict
+            .summary
+            .contains("SessionConflict")
+    );
+
+    let denied_unnamed_empty = build_takeover_conflict_presentation(&SessionTakeoverConflict {
+        holder_name: "  ".to_owned(),
+        takeover_allowed: false,
+        reason: "   ".to_owned(),
+    });
+    assert_eq!(
+        denied_unnamed_empty.summary,
+        "当前会话已被其他设备占用，策略不允许接管。"
+    );
     assert!(
         classify_failed_card_guidance("当前会话不允许同账号接管").is_none(),
         "普通禁止接管策略提示不得误命中被顶替旧端的停止自动重连引导"
     );
+}
+
+/// 回归测试（Issue #74 收尾）：接管冲突卡片的复制详情在允许与禁止接管下均包含占用设备名与可读主文，
+/// 绝不向用户泄漏裸 `SessionConflict` 变体，且仅在 `raw_reason` 提供额外不重复可读诊断时追加。
+#[test]
+fn takeover_conflict_copy_text_contains_holder_and_readable_summary() {
+    let allowed_copy = build_takeover_conflict_copy_text(
+        "会话已被其他设备占用",
+        "HOME-PC",
+        &SessionTakeoverConflict {
+            holder_name: "Office-PC".to_owned(),
+            takeover_allowed: true,
+            reason: "SessionConflict { active_kind: Desktop }".to_owned(),
+        },
+        "操作冲突：SessionConflict { active_kind: Desktop }",
+    );
+    assert!(allowed_copy.contains("状态：会话已被其他设备占用"));
+    assert!(allowed_copy.contains("目标主机：HOME-PC"));
+    assert!(allowed_copy.contains("Office-PC"));
+    assert!(allowed_copy.contains("是否接管当前远控会话"));
+    assert!(!allowed_copy.contains("SessionConflict"));
+
+    let denied_copy = build_takeover_conflict_copy_text(
+        "会话已被其他设备占用",
+        "HOME-PC",
+        &SessionTakeoverConflict {
+            holder_name: "Guest-Laptop".to_owned(),
+            takeover_allowed: false,
+            reason: "被控端已关闭同账号会话接管".to_owned(),
+        },
+        "权限不足：仅同账号受信任设备可接管",
+    );
+    assert!(denied_copy.contains("状态：会话已被其他设备占用"));
+    assert!(denied_copy.contains("目标主机：HOME-PC"));
+    assert!(denied_copy.contains("Guest-Laptop"));
+    assert!(denied_copy.contains("不允许接管"));
+    assert!(denied_copy.contains("被控端已关闭同账号会话接管"));
+    assert!(denied_copy.contains("权限不足：仅同账号受信任设备可接管"));
+    assert!(!denied_copy.contains("SessionConflict"));
+
+    let denied_duplicate_copy = build_takeover_conflict_copy_text(
+        "会话已被其他设备占用",
+        "HOME-PC",
+        &SessionTakeoverConflict {
+            holder_name: "Guest-Laptop".to_owned(),
+            takeover_allowed: false,
+            reason: "被控端已关闭同账号会话接管".to_owned(),
+        },
+        "权限受限：被控端已关闭同账号会话接管",
+    );
+    assert_eq!(
+        denied_duplicate_copy
+            .matches("被控端已关闭同账号会话接管")
+            .count(),
+        1,
+        "应用层封装前缀后的重复原因不得再次拼接：{denied_duplicate_copy}"
+    );
+    assert!(!denied_duplicate_copy.contains("权限受限："));
+
+    let denied_empty_raw_copy = build_takeover_conflict_copy_text(
+        "会话已被其他设备占用",
+        "HOME-PC",
+        &SessionTakeoverConflict {
+            holder_name: "Guest-Laptop".to_owned(),
+            takeover_allowed: false,
+            reason: "被控端已关闭同账号会话接管".to_owned(),
+        },
+        "   ",
+    );
+    assert!(denied_empty_raw_copy.contains("Guest-Laptop"));
+    assert!(!denied_empty_raw_copy.ends_with('\n'));
+
+    let denied_raw_copy = build_takeover_conflict_copy_text(
+        "会话已被其他设备占用",
+        "HOME-PC",
+        &SessionTakeoverConflict {
+            holder_name: String::new(),
+            takeover_allowed: false,
+            reason: "SessionConflict { active_kind: Desktop }".to_owned(),
+        },
+        "资源冲突：SessionConflict { active_kind: Desktop }",
+    );
+    assert!(denied_raw_copy.contains("当前会话已被其他设备占用，策略不允许接管。"));
+    assert!(!denied_raw_copy.contains("SessionConflict"));
 }
 
 /// 回归测试（Issue #74 二期）：被同账号另一台设备接管断开后，失败覆盖层给出“已停止自动重连”引导。

@@ -340,7 +340,8 @@ impl ViewerSessionOrchestrator {
         Ok(())
     }
 
-    /// 有界优雅断开（对 `Disconnecting`/终态幂等）：递增代次、尽力释放修饰键并在共享截止时间内关闭传输。
+    /// 有界优雅断开（对 `Disconnecting`/终态幂等）：递增代次、尽力释放修饰键并在共享截止时间内关闭传输；
+    /// 即使处于 `Failed`/`Closed` 终态早退也同步清零 `last_takeover_conflict`，避免显式关闭失败会话后残留旧冲突上下文。
     pub async fn disconnect(
         &self,
         reason: &str,
@@ -350,6 +351,7 @@ impl ViewerSessionOrchestrator {
             let mut guard = self.state.lock().expect("viewer state mutex poisoned");
             let phase = guard.session.phase();
             if phase.is_terminal() {
+                guard.last_takeover_conflict = None;
                 return Ok(self.snapshot_locked(&guard));
             }
             if phase == SessionPhase::Idle {
