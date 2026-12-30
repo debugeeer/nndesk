@@ -1855,6 +1855,7 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                     let (decision, effective_cap_kbps, smoothed_jitter_ms) = {
                         let mut guard = abr.lock().unwrap_or_else(|p| p.into_inner());
                         guard.set_relay_cap_policy(relay_cap_policy);
+                        peer.set_video_relay_cap_policy(relay_cap_policy);
                         let decision = guard.observe_with_activity(&sample, activity);
                         let effective_rtt_u32 = activity
                             .rtt_ms_f32

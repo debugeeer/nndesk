@@ -197,6 +197,7 @@ pub(crate) async fn spawn_session_pumps_with_loopback(
         build_negotiated_stream_profile(&record.initial_profile, &record.negotiated);
     let st = peer.stats();
     let relay_cap_policy = (deps.relay_cap_policy_provider)();
+    peer.set_video_relay_cap_policy(relay_cap_policy);
     let path_kbps = initial_bitrate_for_path_with_relay(
         &negotiated_profile,
         st.path_kind,

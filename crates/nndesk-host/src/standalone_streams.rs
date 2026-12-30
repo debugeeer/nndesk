@@ -148,8 +148,9 @@ impl Session {
             .start
             .peer
             .sample_abr_inputs(self.runners.values().all(WindowMediaRunner::idle));
-        self.abr
-            .set_relay_cap_policy((self.start.relay_cap_policy_provider)());
+        let relay_cap_policy = (self.start.relay_cap_policy_provider)();
+        self.abr.set_relay_cap_policy(relay_cap_policy);
+        self.start.peer.set_video_relay_cap_policy(relay_cap_policy);
         let decision = self.abr.observe_with_activity(&sample, activity);
         self.start.config.bitrate_kbps = decision.recommended_bitrate_kbps;
         self.start.config.target_fps = decision

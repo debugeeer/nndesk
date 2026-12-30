@@ -358,6 +358,9 @@ pub(super) fn run(
     start
         .peer
         .set_video_target_bitrate_kbps(start.config.bitrate_kbps);
+    start
+        .peer
+        .set_video_relay_cap_policy((start.relay_cap_policy_provider)());
     let mut state = Session {
         start,
         owner,

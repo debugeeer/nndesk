@@ -368,6 +368,8 @@ fn commit_profile_non_runner_state(
     abr: nndesk_transport::AbrController,
 ) {
     *ctx.abr_for_ctrl.lock().unwrap_or_else(|p| p.into_inner()) = abr;
+    ctx.peer_ctrl
+        .set_video_relay_cap_policy((ctx.relay_cap_policy_provider)());
     ctx.clipboard_sync.store(clipboard_sync, Ordering::Relaxed);
     *ctx.saved_hw_format
         .lock()
@@ -490,6 +492,7 @@ pub(super) fn spawn_hot_profile_update_op(
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
             next_abr.set_relay_cap_policy(relay_cap_policy);
+            ctx.peer_ctrl.set_video_relay_cap_policy(relay_cap_policy);
             let (bitrate_kbps, fps) = reconfigure_hot_profile_abr(
                 &mut next_abr,
                 &clamped_profile,

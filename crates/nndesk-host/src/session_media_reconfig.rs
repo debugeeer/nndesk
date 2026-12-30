@@ -67,6 +67,8 @@ fn commit_profile_non_runner_state(
     abr: nndesk_transport::AbrController,
 ) {
     *ctx.abr.lock().unwrap_or_else(|p| p.into_inner()) = abr;
+    ctx.peer
+        .set_video_relay_cap_policy((ctx.deps.relay_cap_policy_provider)());
     ctx.clipboard_sync_enabled
         .store(clipboard_sync, Ordering::SeqCst);
     *ctx.control_state
@@ -482,6 +484,7 @@ async fn apply_hot_profile_update(ctx: &Arc<ControlContext>, update: &HostProfil
     let (prev_codec, prev_chroma, prev_depth, next_cfg, next_abr) = {
         let mut next_abr = ctx.abr.lock().unwrap_or_else(|p| p.into_inner()).clone();
         next_abr.set_relay_cap_policy(relay_cap_policy);
+        ctx.peer.set_video_relay_cap_policy(relay_cap_policy);
         let (bitrate_kbps, fps) = reconfigure_hot_profile_abr(
             &mut next_abr,
             &clamped_profile,
