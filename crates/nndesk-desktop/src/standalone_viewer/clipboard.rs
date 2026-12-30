@@ -247,8 +247,26 @@ async fn paste_sync_with_clipboard(
         return;
     }
     let deadline = tokio::time::Instant::now() + PRE_PASTE_SYNC_BUDGET;
+    if seq_before_read.is_none() {
+        let sc_bg = Arc::clone(clipboard);
+        let has_active_files = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            result = tokio::time::timeout_at(
+                deadline,
+                tokio::task::spawn_blocking(move || sc_bg.has_active_local_files_for_pre_paste()),
+            ) => result.map_or(true, |joined| joined.unwrap_or(true)),
+        };
+        if has_active_files {
+            return;
+        }
+    }
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return;
+    }
     // 不传历史游标：本会话可能因非剪贴板归属被宿主丢弃，粘贴时必须重新读取并重发。
-    let read = clipboard.sync_before_paste(None, PRE_PASTE_SYNC_BUDGET);
+    let read = clipboard.sync_before_paste(None, remaining);
     let payload = tokio::select! {
         biased;
         _ = cancel.cancelled() => return,
@@ -341,8 +359,8 @@ fn spawn_poll(args: ClipboardPollArgs) -> JoinHandle<()> {
     } = args;
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(250));
-        // 文件游标与轮询序列号按会话独立：防止共享端口互相吞文件，并阻断混合格式同序列文本覆写货架。
-        let mut files_cursor: Option<u64> = None;
+        // 文件游标与轮询序列号按会话独立：防止共享端口互相吞文件（含无序列号平台），并阻断混合格式同序列文本覆写货架。
+        let mut files_cursor = nndesk_infrastructure::ClipboardFilesCursor::default();
         let mut last_polled_seq: Option<u64> = None;
         let mut last_sent: Option<(u64, blake3::Hash)> = None;
         loop {
@@ -360,27 +378,49 @@ fn spawn_poll(args: ClipboardPollArgs) -> JoinHandle<()> {
                         ClipboardPostReadGate, evaluate_clipboard_slow_read_gate,
                     };
                     let mut cursor = prev_cursor;
-                    let paths = match clipboard_bg.poll_changed_files_since(&mut cursor) {
-                        Ok(paths) => paths,
+                    let paths = match clipboard_bg.poll_changed_files_state_since(&mut cursor) {
+                        Ok(nndesk_infrastructure::ClipboardFilesPoll::Changed(paths))
+                            if !paths.is_empty() =>
+                        {
+                            paths
+                        }
+                        Ok(nndesk_infrastructure::ClipboardFilesPoll::UnchangedActive) => {
+                            let live_ok = !cancelled.is_cancelled()
+                                && features_bg.load(Ordering::Acquire)
+                                    & FEAT_BIDIR_VIRTUAL_FILE_TREE
+                                    != 0;
+                            return if evaluate_clipboard_slow_read_gate(
+                                live_ok,
+                                seq_before,
+                                clipboard_bg.change_sequence(),
+                            ) == ClipboardPostReadGate::Proceed
+                            {
+                                StandaloneFilePollStep::UnchangedActive(cursor)
+                            } else {
+                                StandaloneFilePollStep::Skip
+                            };
+                        }
+                        Ok(nndesk_infrastructure::ClipboardFilesPoll::Changed(_))
+                        | Ok(nndesk_infrastructure::ClipboardFilesPoll::Absent) => {
+                            let live_ok = !cancelled.is_cancelled()
+                                && features_bg.load(Ordering::Acquire)
+                                    & FEAT_BIDIR_VIRTUAL_FILE_TREE
+                                    != 0;
+                            return if evaluate_clipboard_slow_read_gate(
+                                live_ok,
+                                seq_before,
+                                clipboard_bg.change_sequence(),
+                            ) == ClipboardPostReadGate::Proceed
+                            {
+                                StandaloneFilePollStep::Absent(cursor)
+                            } else {
+                                StandaloneFilePollStep::Skip
+                            };
+                        }
                         Err(error) => {
                             tracing::warn!(%error, "读取单应用剪贴板文件失败，等待下一拍重试");
-                            return (prev_cursor, None, true);
+                            return StandaloneFilePollStep::Skip;
                         }
-                    };
-                    let Some(paths) = paths.filter(|paths| !paths.is_empty()) else {
-                        let live_ok = !cancelled.is_cancelled()
-                            && features_bg.load(Ordering::Acquire) & FEAT_BIDIR_VIRTUAL_FILE_TREE
-                                != 0;
-                        return if evaluate_clipboard_slow_read_gate(
-                            live_ok,
-                            seq_before,
-                            clipboard_bg.change_sequence(),
-                        ) == ClipboardPostReadGate::Proceed
-                        {
-                            (cursor, None, false)
-                        } else {
-                            (prev_cursor, None, true)
-                        };
                     };
                     // 锁外枚举目录树；复核取消令牌、对端能力位与序列号通过后再提交货架。
                     let prepared = shelf_bg.prepare_offer_paths(&paths);
@@ -392,26 +432,29 @@ fn spawn_poll(args: ClipboardPollArgs) -> JoinHandle<()> {
                         clipboard_bg.change_sequence(),
                     ) != ClipboardPostReadGate::Proceed
                     {
-                        return (prev_cursor, None, true);
+                        return StandaloneFilePollStep::Skip;
                     }
                     let snapshot = shelf_bg.commit_prepared_offer(prepared);
                     let offer_id = snapshot.offer_id;
-                    let message = snapshot.to_control_message_for_peer(
+                    match snapshot.to_control_message_for_peer(
                         &PeerCapabilitiesExtInfo {
                             feature_bits: bits,
                             ..Default::default()
                         },
                         false,
-                    );
-                    if message.is_none() {
-                        shelf_bg.revoke_offer(offer_id);
+                    ) {
+                        Some(msg) => StandaloneFilePollStep::Offer(cursor, offer_id, msg),
+                        None => {
+                            shelf_bg.revoke_offer(offer_id);
+                            shelf_bg.clear_and_withdraw();
+                            StandaloneFilePollStep::UnchangedActive(cursor)
+                        }
                     }
-                    (cursor, message.map(|msg| (offer_id, msg)), false)
                 })
                 .await;
                 match result {
-                    Ok((_, _, true)) => continue,
-                    Ok((cursor, Some((offer_id, message)), false)) => {
+                    Ok(StandaloneFilePollStep::Skip) => continue,
+                    Ok(StandaloneFilePollStep::Offer(cursor, offer_id, message)) => {
                         let offer_guard = shelf.guard_pending_offer(offer_id);
                         let _send_guard = tokio::select! {
                             biased;
@@ -450,7 +493,16 @@ fn spawn_poll(args: ClipboardPollArgs) -> JoinHandle<()> {
                         last_sent = None;
                         continue;
                     }
-                    Ok((cursor, None, false)) => {
+                    Ok(StandaloneFilePollStep::UnchangedActive(cursor)) => {
+                        if !cancel.is_cancelled()
+                            && features.load(Ordering::Acquire) & FEAT_BIDIR_VIRTUAL_FILE_TREE != 0
+                            && clipboard.change_sequence() == seq_before
+                        {
+                            files_cursor = cursor;
+                        }
+                        continue;
+                    }
+                    Ok(StandaloneFilePollStep::Absent(cursor)) => {
                         if cancel.is_cancelled()
                             || features.load(Ordering::Acquire) & FEAT_BIDIR_VIRTUAL_FILE_TREE == 0
                             || clipboard.change_sequence() != seq_before
@@ -529,6 +581,18 @@ fn spawn_poll(args: ClipboardPollArgs) -> JoinHandle<()> {
             }
         }
     })
+}
+
+/// 单应用剪贴板文件轮询单步裁决，显式区分仍活跃跳过与真正无文件回落文本通道。
+enum StandaloneFilePollStep {
+    Offer(
+        nndesk_infrastructure::ClipboardFilesCursor,
+        u64,
+        ControlMessage,
+    ),
+    UnchangedActive(nndesk_infrastructure::ClipboardFilesCursor),
+    Absent(nndesk_infrastructure::ClipboardFilesCursor),
+    Skip,
 }
 
 /// 计算剪贴板载荷快速原始字节摘要，与 Desktop 轮询保持同一去重口径。

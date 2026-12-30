@@ -487,7 +487,7 @@ pub(crate) async fn start_viewer_pipelines(
         tasks.push(tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(250));
             let mut last_polled_seq: Option<u64> = None;
-            let mut last_files_seq: Option<u64> = None;
+            let mut last_files_cursor = nndesk_infrastructure::ClipboardFilesCursor::default();
             // 出站去重必须绑定远端覆写代次：否则本地重新复制回原内容会被当成“已发送”永久静默。
             let mut last_sent: Option<(u64, blake3::Hash)> = None;
             loop {
@@ -513,34 +513,54 @@ pub(crate) async fn start_viewer_pipelines(
                             let sess_bg = Arc::clone(&sess_clip);
                             let ext_for_msg = remote_ext.clone();
                             let sys_seq_before = sys_clip.change_sequence();
-                            // 文件游标按会话独立：Desktop 与 RemoteApp 并发轮询同一剪贴板端口时不得互相吞掉 Explorer 复制。
-                            let prev_cursor = last_files_seq;
+                            // 文件游标按会话独立：Desktop 与 RemoteApp 并发轮询同一剪贴板端口时不得互相吞掉文件复制（含无序列号平台）。
+                            let prev_cursor = last_files_cursor;
                             let offer = tokio::task::spawn_blocking(move || {
                                 use crate::host_net_diag::{
                                     ClipboardPostReadGate, evaluate_clipboard_slow_read_gate,
                                 };
                                 let mut cursor = prev_cursor;
-                                let paths = match sc.poll_changed_files_since(&mut cursor) {
-                                    Ok(paths) => paths,
+                                let paths = match sc.poll_changed_files_state_since(&mut cursor) {
+                                    Ok(nndesk_infrastructure::ClipboardFilesPoll::Changed(paths))
+                                        if !paths.is_empty() =>
+                                    {
+                                        paths
+                                    }
+                                    Ok(nndesk_infrastructure::ClipboardFilesPoll::UnchangedActive) => {
+                                        let live_ok = !cancelled.is_cancelled()
+                                            && sess_bg.clipboard_sync.load(Ordering::Acquire)
+                                            && !sess_bg.closed_by_user.load(Ordering::Acquire);
+                                        return if evaluate_clipboard_slow_read_gate(
+                                            live_ok,
+                                            sys_seq_before,
+                                            sc.change_sequence(),
+                                        ) == ClipboardPostReadGate::Proceed
+                                        {
+                                            ViewerFilePollStep::UnchangedActive(cursor)
+                                        } else {
+                                            ViewerFilePollStep::Skip
+                                        };
+                                    }
+                                    Ok(nndesk_infrastructure::ClipboardFilesPoll::Changed(_))
+                                    | Ok(nndesk_infrastructure::ClipboardFilesPoll::Absent) => {
+                                        let live_ok = !cancelled.is_cancelled()
+                                            && sess_bg.clipboard_sync.load(Ordering::Acquire)
+                                            && !sess_bg.closed_by_user.load(Ordering::Acquire);
+                                        return if evaluate_clipboard_slow_read_gate(
+                                            live_ok,
+                                            sys_seq_before,
+                                            sc.change_sequence(),
+                                        ) == ClipboardPostReadGate::Proceed
+                                        {
+                                            ViewerFilePollStep::Absent(cursor)
+                                        } else {
+                                            ViewerFilePollStep::Skip
+                                        };
+                                    }
                                     Err(error) => {
                                         tracing::warn!(%error, "读取主控端剪贴板文件失败，等待下一轮重试");
-                                        return (prev_cursor, None, true);
+                                        return ViewerFilePollStep::Skip;
                                     }
-                                };
-                                let Some(paths) = paths.filter(|paths| !paths.is_empty()) else {
-                                    let live_ok = !cancelled.is_cancelled()
-                                        && sess_bg.clipboard_sync.load(Ordering::Acquire)
-                                        && !sess_bg.closed_by_user.load(Ordering::Acquire);
-                                    return if evaluate_clipboard_slow_read_gate(
-                                        live_ok,
-                                        sys_seq_before,
-                                        sc.change_sequence(),
-                                    ) == ClipboardPostReadGate::Proceed
-                                    {
-                                        (cursor, None, false)
-                                    } else {
-                                        (prev_cursor, None, true)
-                                    };
                                 };
                                 // 锁外准备目录树快照；复核实时状态与序列号通过后再提交货架，防止旧代次污染。
                                 let prepared = sh.prepare_offer_paths(&paths);
@@ -553,95 +573,110 @@ pub(crate) async fn start_viewer_pipelines(
                                     sc.change_sequence(),
                                 ) != ClipboardPostReadGate::Proceed
                                 {
-                                    return (prev_cursor, None, true);
+                                    return ViewerFilePollStep::Skip;
                                 }
                                 let snapshot = sh.commit_prepared_offer(prepared);
                                 let offer_id = snapshot.offer_id;
-                                let message =
-                                    snapshot.to_control_message_for_peer(&ext_for_msg, false);
-                                if message.is_none() {
-                                    sh.revoke_offer(offer_id);
+                                match snapshot.to_control_message_for_peer(&ext_for_msg, false) {
+                                    Some(msg) => ViewerFilePollStep::Offer(cursor, offer_id, msg),
+                                    None => {
+                                        sh.revoke_offer(offer_id);
+                                        sh.clear_and_withdraw();
+                                        ViewerFilePollStep::UnchangedActive(cursor)
+                                    }
                                 }
-                                (cursor, message.map(|msg| (offer_id, msg)), false)
                             })
                             .await;
-                            let (cursor, message, skip_tick) = match offer {
-                                Ok(triple) => triple,
+                            let step = match offer {
+                                Ok(step) => step,
                                 Err(error) => {
                                     tracing::warn!(%error, "主控端剪贴板文件目录树读取任务异常退出，跳过本轮");
                                     continue;
                                 }
                             };
-                            if skip_tick {
-                                continue;
-                            }
-                            if let Some((offer_id, offer_msg)) = message {
-                                let offer_guard = local_clip_shelf.guard_pending_offer(offer_id);
-                                let _send_guard = tokio::select! {
-                                    biased;
-                                    _ = c_clip.cancelled() => {
-                                        offer_guard.revoke();
-                                        break;
+                            match step {
+                                ViewerFilePollStep::Skip => continue,
+                                ViewerFilePollStep::UnchangedActive(cursor) => {
+                                    if !c_clip.is_cancelled()
+                                        && sess_clip.clipboard_sync.load(Ordering::Acquire)
+                                        && !sess_clip.closed_by_user.load(Ordering::Acquire)
+                                        && sys_clip.change_sequence() == sys_seq_before
+                                        && clipboard.change_sequence() == seq_before
+                                    {
+                                        last_files_cursor = cursor;
                                     }
-                                    guard = sess_clip.clipboard_send_arbiter.lock() => guard,
-                                };
-                                if c_clip.is_cancelled()
-                                    || !sess_clip.clipboard_sync.load(Ordering::Acquire)
-                                    || sess_clip.closed_by_user.load(Ordering::Acquire)
-                                {
-                                    offer_guard.disarm();
-                                    local_clip_shelf.clear_and_withdraw();
-                                    sess_clip.last_offered_file_seq.store(0, Ordering::Release);
                                     continue;
                                 }
-                                if sys_clip.change_sequence() != sys_seq_before
-                                    || clipboard.change_sequence() != seq_before
-                                {
-                                    // 仅候选失效：精确撤销本批候选快照，保留货架中仍在拉流的历史快照。
-                                    offer_guard.revoke();
-                                    continue;
+                                ViewerFilePollStep::Absent(cursor) => {
+                                    if c_clip.is_cancelled()
+                                        || !sess_clip.clipboard_sync.load(Ordering::Acquire)
+                                        || sess_clip.closed_by_user.load(Ordering::Acquire)
+                                        || sys_clip.change_sequence() != sys_seq_before
+                                        || clipboard.change_sequence() != seq_before
+                                    {
+                                        continue;
+                                    }
+                                    last_files_cursor = cursor;
                                 }
-                                tracing::debug!("主控端检测到本地剪贴板文件，正在下发 ClipboardVirtualFilesOffer");
-                                match send_clipboard_control(&t_clip, &c_clip, "clipboard_offer", &offer_msg).await {
-                                    nndesk_application::ClipboardDelivery::Sent => {
-                                        // 仅在真正发送成功且候选仍未被撤回时才确认货架快照、提交文件游标与作废旧文本/图像出站去重缓存，失败或撤回保留旧游标等待重试。
-                                        if !offer_guard.confirm() {
+                                ViewerFilePollStep::Offer(cursor, offer_id, offer_msg) => {
+                                    let offer_guard = local_clip_shelf.guard_pending_offer(offer_id);
+                                    let _send_guard = tokio::select! {
+                                        biased;
+                                        _ = c_clip.cancelled() => {
+                                            offer_guard.revoke();
+                                            break;
+                                        }
+                                        guard = sess_clip.clipboard_send_arbiter.lock() => guard,
+                                    };
+                                    if c_clip.is_cancelled()
+                                        || !sess_clip.clipboard_sync.load(Ordering::Acquire)
+                                        || sess_clip.closed_by_user.load(Ordering::Acquire)
+                                    {
+                                        offer_guard.disarm();
+                                        local_clip_shelf.clear_and_withdraw();
+                                        sess_clip.last_offered_file_seq.store(0, Ordering::Release);
+                                        continue;
+                                    }
+                                    if sys_clip.change_sequence() != sys_seq_before
+                                        || clipboard.change_sequence() != seq_before
+                                    {
+                                        // 仅候选失效：精确撤销本批候选快照，保留货架中仍在拉流的历史快照。
+                                        offer_guard.revoke();
+                                        continue;
+                                    }
+                                    tracing::debug!("主控端检测到本地剪贴板文件，正在下发 ClipboardVirtualFilesOffer");
+                                    match send_clipboard_control(&t_clip, &c_clip, "clipboard_offer", &offer_msg).await {
+                                        nndesk_application::ClipboardDelivery::Sent => {
+                                            // 仅在真正发送成功且候选仍未被撤回时才确认货架快照、提交文件游标与作废旧文本/图像出站去重缓存，失败或撤回保留旧游标等待重试。
+                                            if !offer_guard.confirm() {
+                                                continue;
+                                            }
+                                            last_files_cursor = cursor;
+                                            last_sent = None;
+                                            last_polled_seq = seq_before;
+                                            if let Some(seq) = seq_before {
+                                                sess_clip.last_synced_clipboard_seq.store(seq, Ordering::Release);
+                                            }
+                                            sess_clip.last_offered_file_seq.store(
+                                                sys_seq_before
+                                                    .or(seq_before)
+                                                    .filter(|&seq| seq != 0)
+                                                    .unwrap_or(0),
+                                                Ordering::Release,
+                                            );
                                             continue;
                                         }
-                                        last_files_seq = cursor;
-                                        last_sent = None;
-                                        last_polled_seq = seq_before;
-                                        if let Some(seq) = seq_before {
-                                            sess_clip.last_synced_clipboard_seq.store(seq, Ordering::Release);
+                                        nndesk_application::ClipboardDelivery::Failed => {
+                                            offer_guard.revoke();
+                                            continue;
                                         }
-                                        sess_clip.last_offered_file_seq.store(
-                                            sys_seq_before
-                                                .or(seq_before)
-                                                .filter(|&seq| seq != 0)
-                                                .unwrap_or(0),
-                                            Ordering::Release,
-                                        );
-                                        continue;
-                                    }
-                                    nndesk_application::ClipboardDelivery::Failed => {
-                                        offer_guard.revoke();
-                                        continue;
-                                    }
-                                    nndesk_application::ClipboardDelivery::Cancelled => {
-                                        offer_guard.revoke();
-                                        break;
+                                        nndesk_application::ClipboardDelivery::Cancelled => {
+                                            offer_guard.revoke();
+                                            break;
+                                        }
                                     }
                                 }
                             }
-                            if c_clip.is_cancelled()
-                                || !sess_clip.clipboard_sync.load(Ordering::Acquire)
-                                || sess_clip.closed_by_user.load(Ordering::Acquire)
-                                || sys_clip.change_sequence() != sys_seq_before
-                                || clipboard.change_sequence() != seq_before
-                            {
-                                continue;
-                            }
-                            last_files_seq = cursor;
                         }
                         match clipboard.read().await {
                             Ok(Some(payload)) => {
@@ -736,6 +771,18 @@ pub(crate) async fn start_viewer_pipelines(
         secondary_decoders,
         tasks,
     })
+}
+
+/// 主控端剪贴板文件轮询单步裁决，显式区分仍活跃跳过与真正无文件回落文本通道。
+enum ViewerFilePollStep {
+    Offer(
+        nndesk_infrastructure::ClipboardFilesCursor,
+        u64,
+        ControlMessage,
+    ),
+    UnchangedActive(nndesk_infrastructure::ClipboardFilesCursor),
+    Absent(nndesk_infrastructure::ClipboardFilesCursor),
+    Skip,
 }
 
 /// 计算剪贴板载荷的快速原始字节 `blake3` 哈希（不触发二次 PNG 解码，配合 `ClipboardPort::poll_changed` 零冗余去重）。

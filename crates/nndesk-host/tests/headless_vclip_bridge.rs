@@ -28,7 +28,10 @@ use nndesk_domain::TransferId;
 use nndesk_host::{
     bulk_handler::dispatch_file_transfer_with_shelf,
     host_file_security::build_headless_file_access_guard,
-    host_net_diag::HOST_EXT_FEATURE_BITS,
+    host_net_diag::{
+        HOST_EXT_FEATURE_BITS, PreparedLegacyClipboardFilesOutcome,
+        prepare_offered_clipboard_files_since,
+    },
     session_vclip_bridge::{
         VirtualClipboardCollectContext, VirtualClipboardCollectOutcome,
         WindowedBulkVirtualFileSource, build_tree_virtual_descriptors,
@@ -37,7 +40,8 @@ use nndesk_host::{
     },
 };
 use nndesk_infrastructure::{
-    ClipboardBackend, ClipboardOutboundGuard, FileAccessOperation, InfraError, SystemClipboardPort,
+    ClipboardBackend, ClipboardFilesCursor, ClipboardOutboundGuard, FileAccessOperation,
+    InfraError, SystemClipboardPort,
     platform::{
         clipboard_files::MemoryClipboardBackend,
         virtual_file_source::{VirtualFileChunkSource, VirtualFileError},
@@ -447,7 +451,7 @@ fn collect_virtual_clipboard_tree_offer_since_covers_outcomes_and_dedup_reset() 
         hw_encode: false,
         capture_backend: String::new(),
     };
-    let mut cursor = None;
+    let mut cursor = ClipboardFilesCursor::default();
 
     // 1. 瞬时读取失败返回 RetryLater，不推进游标，也不污染货架或白名单。
     backend.fail_files.store(true, Ordering::Release);
@@ -462,7 +466,7 @@ fn collect_virtual_clipboard_tree_offer_since_covers_outcomes_and_dedup_reset() 
         collect_virtual_clipboard_tree_offer_since(&ctx, &mut cursor, || true, |op| Some(op())),
         VirtualClipboardCollectOutcome::RetryLater
     ));
-    assert_eq!(cursor, None);
+    assert_eq!(cursor.seq, None);
     assert!(
         file_guard
             .authorize(&shared, FileAccessOperation::ReadDownload)
@@ -480,12 +484,12 @@ fn collect_virtual_clipboard_tree_offer_since_covers_outcomes_and_dedup_reset() 
         collect_virtual_clipboard_tree_offer_since(&ctx, &mut cursor, || false, |op| Some(op())),
         VirtualClipboardCollectOutcome::Cancelled
     ));
-    assert_eq!(cursor, None);
+    assert_eq!(cursor.seq, None);
     assert!(matches!(
         collect_virtual_clipboard_tree_offer_since(&ctx, &mut cursor, || true, |_| None),
         VirtualClipboardCollectOutcome::Cancelled
     ));
-    assert_eq!(cursor, None);
+    assert_eq!(cursor.seq, None);
     assert!(
         file_guard
             .authorize(&shared, FileAccessOperation::ReadDownload)
@@ -501,7 +505,7 @@ fn collect_virtual_clipboard_tree_offer_since_covers_outcomes_and_dedup_reset() 
         collect_virtual_clipboard_tree_offer_since(&ctx, &mut cursor, || true, |op| Some(op())),
         VirtualClipboardCollectOutcome::RetryLater
     ));
-    assert_eq!(cursor, None);
+    assert_eq!(cursor.seq, None);
     assert!(
         file_guard
             .authorize(&shared, FileAccessOperation::ReadDownload)
@@ -520,7 +524,7 @@ fn collect_virtual_clipboard_tree_offer_since_covers_outcomes_and_dedup_reset() 
         |op| Some(op()),
     );
     assert!(matches!(outcome, VirtualClipboardCollectOutcome::Offer(_)));
-    assert_eq!(cursor, Some(2));
+    assert_eq!(cursor.seq, Some(2));
     assert!(
         file_guard
             .authorize(&shared, FileAccessOperation::ReadDownload)
@@ -529,18 +533,18 @@ fn collect_virtual_clipboard_tree_offer_since_covers_outcomes_and_dedup_reset() 
 
     let outbound = ClipboardOutboundGuard::new();
     let text_a = blake3::hash(b"T:alpha");
-    let mut last_files_seq = None;
+    let mut last_files_cursor = ClipboardFilesCursor::default();
     let mut last_polled_seq = Some(1);
     let mut last_sent = Some((outbound.generation(), text_a));
     assert!(outbound.is_duplicate(last_sent, text_a));
     commit_file_offer_sent(
-        &mut last_files_seq,
+        &mut last_files_cursor,
         &mut last_polled_seq,
         &mut last_sent,
         cursor,
         Some(2),
     );
-    assert_eq!(last_files_seq, Some(2));
+    assert_eq!(last_files_cursor.seq, Some(2));
     assert_eq!(last_polled_seq, Some(2));
     assert!(last_sent.is_none());
     assert!(
@@ -548,7 +552,7 @@ fn collect_virtual_clipboard_tree_offer_since_covers_outcomes_and_dedup_reset() 
         "成功发送文件供给后必须重置文本去重状态，使随后的文本 A 再次送达"
     );
 
-    // 5. 复制全部被过滤的敏感文件返回 Empty、推进游标并清空旧白名单。
+    // 5. 复制全部被过滤的敏感文件返回 UnchangedActive（防止退回文本路径泄漏路径）、推进游标并清空旧白名单。
     backend.set_files(vec![vault]);
     backend.set_seq(3);
     let ctx_seq3 = VirtualClipboardCollectContext {
@@ -562,9 +566,9 @@ fn collect_virtual_clipboard_tree_offer_since_covers_outcomes_and_dedup_reset() 
             || true,
             |op| Some(op())
         ),
-        VirtualClipboardCollectOutcome::Empty
+        VirtualClipboardCollectOutcome::UnchangedActive
     ));
-    assert_eq!(cursor, Some(3));
+    assert_eq!(cursor.seq, Some(3));
     assert!(
         file_guard
             .authorize(&shared, FileAccessOperation::ReadDownload)
@@ -588,7 +592,7 @@ fn collect_virtual_clipboard_tree_offer_since_covers_outcomes_and_dedup_reset() 
         ),
         VirtualClipboardCollectOutcome::Empty
     ));
-    assert_eq!(cursor, Some(4));
+    assert_eq!(cursor.seq, Some(4));
 }
 
 /// 验证宿主目录树采集在候选 B 发送前漂移或发送失败时，仅撤销 B 的货架条目并按修订号回滚白名单，
@@ -625,7 +629,7 @@ fn vclip_collect_drift_and_send_failure_revoke_only_candidate_b() {
         hw_encode: false,
         capture_backend: String::new(),
     };
-    let mut cursor = None;
+    let mut cursor = ClipboardFilesCursor::default();
 
     // 1. 成功供给 A 并提交游标。
     let ctx_a = VirtualClipboardCollectContext {
@@ -744,7 +748,7 @@ fn host_four_slot_shelf_keeps_a_when_candidate_e_fails_or_drifts() {
     };
 
     // 先填满 4 个已确认槽位 [A, B, C, D]。
-    let mut cursor = None;
+    let mut cursor = ClipboardFilesCursor::default();
     for (idx, file) in files[..4].iter().enumerate() {
         let seq = (idx + 1) as u64;
         backend.set_files(vec![file.clone()]);
@@ -848,4 +852,92 @@ fn host_four_slot_shelf_keeps_a_when_candidate_e_fails_or_drifts() {
                 .is_ok()
         );
     }
+}
+
+/// 校验无序列号（`seq == None`，模拟 Linux）下，`collect_virtual_clipboard_tree_offer_since_with_rollback`
+/// 与 `prepare_offered_clipboard_files_since` 在 Tick 2 返回 `UnchangedActive`，仅在真正无文件时返回 `Empty`。
+#[test]
+fn host_no_seq_collect_and_prepare_return_unchanged_active_until_absent() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let cfg_root = temp.path().join("cfg");
+    let downloads = cfg_root.join("downloads");
+    let work = temp.path().join("work");
+    std::fs::create_dir_all(&downloads).expect("mkdir downloads");
+    std::fs::create_dir_all(&work).expect("mkdir work");
+    let shared = work.join("linux_host.txt");
+    std::fs::write(&shared, b"linux-host-file").expect("write shared");
+
+    let backend = Arc::new(MemoryClipboardBackend::new());
+    backend
+        .simulate_local_file_copy(vec![shared])
+        .expect("copy files");
+    // `simulated_sequence == 0` -> `change_sequence() == None`
+    let clipboard = SystemClipboardPort::with_backend(backend.clone());
+    let file_guard = build_headless_file_access_guard(
+        Some(&cfg_root),
+        &downloads,
+        false,
+        AuthMethod::TemporaryPin,
+        false,
+    );
+    let shelf = VirtualClipboardShelf::new();
+    let peer_caps = PeerCapabilitiesExtInfo {
+        feature_bits: FEAT_BIDIR_VIRTUAL_FILE_TREE,
+        hw_encode: false,
+        capture_backend: String::new(),
+    };
+    let ctx = VirtualClipboardCollectContext {
+        clipboard: &clipboard,
+        file_guard: &file_guard,
+        shelf: &shelf,
+        peer_caps: &peer_caps,
+        expected_seq: None,
+    };
+
+    // 1. 树形采集：Tick 1 Offer → Tick 2 UnchangedActive → 清空后 Empty。
+    let mut tree_cursor = ClipboardFilesCursor::default();
+    let (tick1, _, _) = collect_virtual_clipboard_tree_offer_since_with_rollback(
+        &ctx,
+        &mut tree_cursor,
+        || true,
+        |op| Some(op()),
+    );
+    assert!(matches!(tick1, VirtualClipboardCollectOutcome::Offer(_)));
+    let (tick2, _, _) = collect_virtual_clipboard_tree_offer_since_with_rollback(
+        &ctx,
+        &mut tree_cursor,
+        || true,
+        |op| Some(op()),
+    );
+    assert!(matches!(
+        tick2,
+        VirtualClipboardCollectOutcome::UnchangedActive
+    ));
+
+    // 2. 旧版 prepare：独立游标在无序列号下仍先收到 Prepared，再收到 UnchangedActive。
+    let mut legacy_cursor = ClipboardFilesCursor::default();
+    assert!(matches!(
+        prepare_offered_clipboard_files_since(&clipboard, &mut legacy_cursor, Some(&file_guard)),
+        PreparedLegacyClipboardFilesOutcome::Prepared(_)
+    ));
+    assert!(matches!(
+        prepare_offered_clipboard_files_since(&clipboard, &mut legacy_cursor, Some(&file_guard)),
+        PreparedLegacyClipboardFilesOutcome::UnchangedActive
+    ));
+
+    // 3. 剪贴板确实不含文件后，两条路径均返回 Empty。
+    backend
+        .simulate_local_file_copy(Vec::new())
+        .expect("clear files");
+    let (tick3, _, _) = collect_virtual_clipboard_tree_offer_since_with_rollback(
+        &ctx,
+        &mut tree_cursor,
+        || true,
+        |op| Some(op()),
+    );
+    assert!(matches!(tick3, VirtualClipboardCollectOutcome::Empty));
+    assert!(matches!(
+        prepare_offered_clipboard_files_since(&clipboard, &mut legacy_cursor, Some(&file_guard)),
+        PreparedLegacyClipboardFilesOutcome::Empty
+    ));
 }

@@ -293,10 +293,30 @@ impl crate::session_bridge::DesktopSessionBridge {
             return;
         }
 
+        // 无序列号平台（Linux）在抢同步读取文本前先探测活跃本地文件，超时或命中均保守跳过，
+        // 防止粘贴时把文件管理器附带的路径文本发往 Windows 覆写文件挂载。
+        if seq_before_read.is_none()
+            && let Some(sc) = sys_clip.as_ref()
+        {
+            let sc_bg = std::sync::Arc::clone(sc);
+            let has_active_files = tokio::time::timeout_at(
+                deadline,
+                tokio::task::spawn_blocking(move || sc_bg.has_active_local_files_for_pre_paste()),
+            )
+            .await
+            .map_or(true, |joined| joined.unwrap_or(true));
+            if has_active_files {
+                return;
+            }
+        }
+
         // 统一绝对截止时间：读取超限就不发送任何内容，且不会再有任何后台任务补发。
         let maybe_payload = match sys_clip.as_ref() {
             Some(sc) => {
                 let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if budget.is_zero() {
+                    return;
+                }
                 tokio::time::timeout(budget, sc.sync_before_paste(None, budget))
                     .await
                     .ok()

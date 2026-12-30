@@ -244,6 +244,8 @@ enum LegacyOfferStep {
         Vec<nndesk_protocol::OfferedRemoteFile>,
         Option<nndesk_infrastructure::ClipboardOfferRollback>,
     ),
+    /// 剪贴板仍持有同一批文件、全部被安全策略过滤，或处于回声/隐私/虚源跳过态；必须跳过文本/图像轮询。
+    UnchangedActive,
     Empty,
     RetryLater,
     Cancelled,
@@ -293,7 +295,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
         let mut last_polled_seq: Option<u64> = None;
-        let mut last_files_seq: Option<u64> = None;
+        let mut last_files_cursor = nndesk_infrastructure::ClipboardFilesCursor::default();
         // 出站去重绑定远端覆写代次：`A → B → A` 的第二次 `A` 必须重新发送。
         let mut last_sent: Option<(u64, blake3::Hash)> = None;
         let mut next_offer_id = 1_u64;
@@ -329,7 +331,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                             let orch_bg = Arc::clone(&args.orchestrator);
                             let sid_bg = args.session_id;
                             let allow_ft_bg = args.allow_file_transfer;
-                            let files_cursor = last_files_seq;
+                            let files_cursor = last_files_cursor;
                             let join = tokio::task::spawn_blocking(move || {
                                 use crate::session_vclip_bridge::{
                                     VirtualClipboardCollectContext,
@@ -427,7 +429,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                         continue;
                                     }
                                     crate::session_vclip_bridge::commit_file_offer_sent(
-                                        &mut last_files_seq,
+                                        &mut last_files_cursor,
                                         &mut last_polled_seq,
                                         &mut last_sent,
                                         cursor,
@@ -439,13 +441,21 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                     // 瞬时剪贴板锁冲突或代次已取消：不推进两级游标，也不落入文本分支。
                                     continue;
                                 }
+                                Ok((cursor, crate::session_vclip_bridge::VirtualClipboardCollectOutcome::UnchangedActive, _, _)) => {
+                                    if host_clipboard_live(&args, epoch.as_ref(), true)
+                                        && args.clipboard.change_sequence() == seq_before
+                                    {
+                                        last_files_cursor = cursor;
+                                    }
+                                    continue;
+                                }
                                 Ok((cursor, crate::session_vclip_bridge::VirtualClipboardCollectOutcome::Empty, _, _)) => {
                                     if !host_clipboard_live(&args, epoch.as_ref(), true)
                                         || args.clipboard.change_sequence() != seq_before
                                     {
                                         continue;
                                     }
-                                    last_files_seq = cursor;
+                                    last_files_cursor = cursor;
                                 }
                                 Err(err) => {
                                     tracing::warn!(%err, "无头被控端剪贴板文件目录树采集任务异常退出，跳过本轮");
@@ -462,7 +472,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                             let orch_bg = Arc::clone(&args.orchestrator);
                             let sid_bg = args.session_id;
                             let allow_ft_bg = args.allow_file_transfer;
-                            let files_cursor = last_files_seq;
+                            let files_cursor = last_files_cursor;
                             let join = tokio::task::spawn_blocking(move || {
                                 use crate::host_net_diag::{
                                     PreparedLegacyClipboardFilesOutcome,
@@ -527,9 +537,12 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                             }
                                         };
                                         match cleared {
-                                            Some(()) => (cursor, LegacyOfferStep::Empty),
+                                            Some(()) => (cursor, LegacyOfferStep::UnchangedActive),
                                             None => (files_cursor, LegacyOfferStep::Cancelled),
                                         }
+                                    }
+                                    PreparedLegacyClipboardFilesOutcome::UnchangedActive => {
+                                        (cursor, LegacyOfferStep::UnchangedActive)
                                     }
                                     PreparedLegacyClipboardFilesOutcome::Empty => {
                                         (cursor, LegacyOfferStep::Empty)
@@ -576,7 +589,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                         continue;
                                     }
                                     crate::session_vclip_bridge::commit_file_offer_sent(
-                                        &mut last_files_seq,
+                                        &mut last_files_cursor,
                                         &mut last_polled_seq,
                                         &mut last_sent,
                                         cursor,
@@ -587,13 +600,21 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                 Ok((_, LegacyOfferStep::RetryLater | LegacyOfferStep::Cancelled)) => {
                                     continue;
                                 }
+                                Ok((cursor, LegacyOfferStep::UnchangedActive)) => {
+                                    if host_clipboard_live(&args, epoch.as_ref(), true)
+                                        && args.clipboard.change_sequence() == seq_before
+                                    {
+                                        last_files_cursor = cursor;
+                                    }
+                                    continue;
+                                }
                                 Ok((cursor, LegacyOfferStep::Empty)) => {
                                     if !host_clipboard_live(&args, epoch.as_ref(), true)
                                         || args.clipboard.change_sequence() != seq_before
                                     {
                                         continue;
                                     }
-                                    last_files_seq = cursor;
+                                    last_files_cursor = cursor;
                                 }
                                 Err(err) => {
                                     tracing::warn!(%err, "无头被控端旧版剪贴板文件采集任务异常退出，跳过本轮");

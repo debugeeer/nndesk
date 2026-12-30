@@ -8,6 +8,7 @@
 //! @author kongweiguang
 
 use std::{
+    collections::HashSet,
     path::PathBuf,
     sync::{
         Mutex,
@@ -598,6 +599,74 @@ impl ClipboardBackend for MemoryClipboardBackend {
     fn is_virtual_clipboard_origin(&self) -> bool {
         self.virtual_origin_marked.load(Ordering::SeqCst)
     }
+}
+
+/// 文件列表增量轮询结果：显式区分“新文件列表”“当前文件仍活跃且未变化”与“剪贴板已无文件”。
+///
+/// 设计原因：无序列号平台（如 Linux X11/Wayland）在 Tick 2 必须区分“仍持有同一批文件”与
+/// “剪贴板已切回纯文本/清空”；仅 `Absent` 才允许调用方清货架并继续文本/图像轮询，
+/// `UnchangedActive` 必须跳过后续文本/图像轮询，防止文件管理器同时提供的路径文本覆写文件供给。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ClipboardFilesPoll {
+    /// 检测到需要向对端下发的新文件列表。
+    Changed(Vec<PathBuf>),
+    /// 剪贴板仍处于同一文件批次、回声/虚源抑制态或隐私跳过态；不得落入文本/图像轮询或清货架。
+    UnchangedActive,
+    /// 剪贴板确认不含文件列表；调用方可继续文本/图像轮询。
+    Absent,
+}
+
+/// 面向单消费者的文件列表轮询游标（按会话隔离 OS 序列号与无序列号平台内容摘要）。
+///
+/// 设计约束：Linux X11/Wayland 不提供全局序列号，仅靠 `seq` 无法同时实现多消费者隔离与
+/// Tick 2 去重；将 `last_digest` 随消费者游标独立持有，Desktop 与 RemoteApp 才都会各收到一次
+/// `Changed(files)`，并在下一拍各自收敛至 `UnchangedActive`。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ClipboardFilesCursor {
+    pub seq: Option<u64>,
+    pub last_digest: Option<blake3::Hash>,
+}
+
+/// 规范化 `arboard` 在 Linux 上从 `text/uri-list` 解析出的文件路径列表。
+///
+/// 设计原因与跨平台约束：
+/// - `arboard 3.7.0` 的 `paths_from_uri_list` 仅剥离 `file://` 前缀，未处理 RFC 8089 的
+///   `file://localhost/...`，导致返回相对形状的 `localhost/home/...`；此处剥离 `localhost/` 还原为 `/...`；
+/// - 过滤空项、远端主机 URI（如 `remotehost/share/...`）、非绝对路径、根目录 `/` 及含 NUL 的异常项，
+///   按首次出现顺序去重并截断至 `MAX_CLIPBOARD_FILES_COUNT`；
+/// - 显式按 Unix `'/'` 前缀判定绝对性而非宿主 `Path::is_absolute()`，确保 Windows CI 单测与 Linux 运行期语义一致。
+pub fn normalize_linux_clipboard_file_paths(raw: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for path in raw {
+        if out.len() >= MAX_CLIPBOARD_FILES_COUNT {
+            break;
+        }
+        let Some(text) = path.to_str() else {
+            continue;
+        };
+        if text.is_empty() {
+            continue;
+        }
+        let normalized = if text.starts_with('/') {
+            text.to_owned()
+        } else if let Some((host, rest)) = text.split_once('/') {
+            if host.eq_ignore_ascii_case("localhost") && !rest.is_empty() {
+                format!("/{rest}")
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
+        if normalized == "/" || normalized.contains('\0') {
+            continue;
+        }
+        if seen.insert(normalized.clone()) {
+            out.push(PathBuf::from(normalized));
+        }
+    }
+    out
 }
 
 /// 计算文件列表的规范 `blake3` 摘要（统一正斜杠路径分隔符后参与哈希，防止跨平台斜杠差异破坏防回环）。

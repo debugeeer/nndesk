@@ -41,9 +41,9 @@ use nndesk_desktop::{
 };
 use nndesk_domain::{AccessMode, AccessPolicy, SessionPhase, StreamProfile, VideoCodecKind};
 use nndesk_infrastructure::{
-    ClipboardBackend, ClipboardOutboundGuard, FileAccessOperation, FileSessionTrust,
-    HostFileAccessGuard, HostFileAccessPolicy, InfraError, MemoryClipboardBackend,
-    SystemClipboardPort, SystemControlAdapter, SystemControlBackend,
+    ClipboardBackend, ClipboardFilesCursor, ClipboardOutboundGuard, FileAccessOperation,
+    FileSessionTrust, HostFileAccessGuard, HostFileAccessPolicy, InfraError,
+    MemoryClipboardBackend, SystemClipboardPort, SystemControlAdapter, SystemControlBackend,
 };
 use nndesk_protocol::CodecCapabilities;
 use nndesk_transport::{EndpointConfig, IrohTransportEndpoint};
@@ -755,7 +755,7 @@ fn legacy_collect_offered_files_since_retries_and_resets_text_dedup() -> TestRes
         allow_assist_file_transfer: false,
     });
 
-    let mut last_files_seq = None;
+    let mut last_files_cursor = ClipboardFilesCursor::default();
     let mut last_polled_seq = Some(9);
     let outbound = ClipboardOutboundGuard::new();
     let text_a = blake3::hash(b"T:alpha");
@@ -763,20 +763,20 @@ fn legacy_collect_offered_files_since_retries_and_resets_text_dedup() -> TestRes
 
     // 1. 读取失败返回 RetryLater，绝不推进游标，也不写入白名单。
     backend.fail_files_once.store(true, Ordering::Release);
-    let mut candidate = last_files_seq;
+    let mut candidate = last_files_cursor;
     assert_eq!(
         collect_offered_clipboard_files_since(&clipboard, &mut candidate, Some(&file_guard)),
         LegacyClipboardFilesOutcome::RetryLater
     );
-    assert_eq!(candidate, None);
+    assert_eq!(candidate.seq, None);
     assert!(
         file_guard
             .authorize(&shared, FileAccessOperation::ReadDownload)
             .is_err()
     );
 
-    // 2. 模拟首次发送失败：未提交 `last_files_seq`/`last_polled_seq`，同序列号下一拍必须仍可重新采集。
-    let mut attempt1 = last_files_seq;
+    // 2. 模拟首次发送失败：未提交 `last_files_cursor`/`last_polled_seq`，同序列号下一拍必须仍可重新采集。
+    let mut attempt1 = last_files_cursor;
     match collect_offered_clipboard_files_since(&clipboard, &mut attempt1, Some(&file_guard)) {
         LegacyClipboardFilesOutcome::Offered(files) => {
             assert_eq!(files.len(), 1);
@@ -784,12 +784,12 @@ fn legacy_collect_offered_files_since_retries_and_resets_text_dedup() -> TestRes
         }
         other => panic!("期望首次采集返回 Offered，收到 {other:?}"),
     }
-    assert_eq!(attempt1, Some(10));
-    // 模拟发送失败：不更新 last_files_seq / last_polled_seq / last_sent。
-    assert_eq!(last_files_seq, None);
+    assert_eq!(attempt1.seq, Some(10));
+    // 模拟发送失败：不更新 last_files_cursor / last_polled_seq / last_sent。
+    assert_eq!(last_files_cursor.seq, None);
     assert!(outbound.is_duplicate(last_sent, text_a));
 
-    let mut attempt2 = last_files_seq;
+    let mut attempt2 = last_files_cursor;
     match collect_offered_clipboard_files_since(&clipboard, &mut attempt2, Some(&file_guard)) {
         LegacyClipboardFilesOutcome::Offered(files) => {
             assert_eq!(files.len(), 1);
@@ -805,25 +805,25 @@ fn legacy_collect_offered_files_since_retries_and_resets_text_dedup() -> TestRes
 
     // 3. 发送成功后统一提交双游标并重置文本去重缓存。
     commit_file_offer_sent(
-        &mut last_files_seq,
+        &mut last_files_cursor,
         &mut last_polled_seq,
         &mut last_sent,
         attempt2,
         Some(10),
     );
-    assert_eq!(last_files_seq, Some(10));
+    assert_eq!(last_files_cursor.seq, Some(10));
     assert_eq!(last_polled_seq, Some(10));
     assert!(last_sent.is_none());
     assert!(!outbound.is_duplicate(last_sent, text_a));
 
     // 4. 全敏感文件批次返回 Empty、推进游标并清空旧白名单。
     backend.copy_files(11, vec![vault]);
-    let mut filtered_cursor = last_files_seq;
+    let mut filtered_cursor = last_files_cursor;
     assert_eq!(
         collect_offered_clipboard_files_since(&clipboard, &mut filtered_cursor, Some(&file_guard)),
         LegacyClipboardFilesOutcome::Empty
     );
-    assert_eq!(filtered_cursor, Some(11));
+    assert_eq!(filtered_cursor.seq, Some(11));
     assert!(
         file_guard
             .authorize(&shared, FileAccessOperation::ReadDownload)
@@ -854,7 +854,7 @@ fn prepare_commit_whitelist_separation_and_post_read_gate() -> TestResult {
     backend.copy_files(20, vec![new_file.clone()]);
     let clipboard = SystemClipboardPort::with_backend(backend);
 
-    let mut cursor = None;
+    let mut cursor = ClipboardFilesCursor::default();
     let prepared =
         match prepare_offered_clipboard_files_since(&clipboard, &mut cursor, Some(&file_guard)) {
             PreparedLegacyClipboardFilesOutcome::Prepared(prep) => prep,
@@ -1504,7 +1504,7 @@ fn legacy_whitelist_rollback_preserves_a_and_ignores_post_clear_rollback() -> Te
     backend.copy_files(30, vec![file_a.clone()]);
     let clipboard = SystemClipboardPort::with_backend(backend.clone());
 
-    let mut cursor = None;
+    let mut cursor = ClipboardFilesCursor::default();
     let prep_a =
         match prepare_offered_clipboard_files_since(&clipboard, &mut cursor, Some(&file_guard)) {
             PreparedLegacyClipboardFilesOutcome::Prepared(prep) => prep,
@@ -1550,5 +1550,182 @@ fn legacy_whitelist_rollback_preserves_a_and_ignores_post_clear_rollback() -> Te
             .authorize(&file_a, FileAccessOperation::ReadDownload)
             .is_err()
     );
+    Ok(())
+}
+
+/// 模拟 Linux 无序列号（`change_sequence() == None`）混合格式剪贴板后端，用于端到端验证
+/// Tick 2+ 抑制文本回退、`paste_sync_now` 跳过活跃文件以及切纯文本后撤回并送达文本。
+struct NoSeqMixedDesktopBackend {
+    text_slot: Mutex<Option<ClipboardPayload>>,
+    files_slot: Mutex<Vec<std::path::PathBuf>>,
+    text_reads: std::sync::atomic::AtomicUsize,
+    file_reads: std::sync::atomic::AtomicUsize,
+}
+
+impl ClipboardBackend for NoSeqMixedDesktopBackend {
+    fn read_raw(&self) -> Result<Option<ClipboardPayload>, InfraError> {
+        self.text_reads.fetch_add(1, Ordering::SeqCst);
+        Ok(self
+            .text_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone())
+    }
+
+    fn write_raw(&self, payload: &ClipboardPayload) -> Result<(), InfraError> {
+        *self.text_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(payload.clone());
+        Ok(())
+    }
+
+    fn read_files_raw(&self) -> Result<Vec<std::path::PathBuf>, InfraError> {
+        self.file_reads.fetch_add(1, Ordering::SeqCst);
+        Ok(self
+            .files_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone())
+    }
+}
+
+/// 验证 Linux 无序列号（`seq == None`）混合格式桌面端到端闭环：
+/// 1. 连续多拍轮询只维持文件供给，不读取/不发出文件路径文本；
+/// 2. 粘贴前抢同步 `paste_sync_now` 检测到活跃本地文件时直接跳过发送文本；
+/// 3. 切换为纯文本（`files = []`）后立即送达文本。
+#[tokio::test]
+async fn desktop_no_seq_mixed_format_preserves_files_and_skips_prepaste_text() -> TestResult {
+    let temp = TempDir::new()?;
+    let shared_file = temp.path().join("linux_bundle.txt");
+    std::fs::write(&shared_file, b"linux-bundle")?;
+
+    let host_backend = Arc::new(RecordingHostClipboardBackend::default());
+    let host_clip: Arc<dyn ClipboardPort> =
+        Arc::new(SystemClipboardPort::with_backend(host_backend.clone()));
+    let mixed_text = ClipboardPayload::Text(shared_file.to_string_lossy().into_owned());
+    let viewer_backend = Arc::new(NoSeqMixedDesktopBackend {
+        text_slot: Mutex::new(None),
+        files_slot: Mutex::new(Vec::new()),
+        text_reads: std::sync::atomic::AtomicUsize::new(0),
+        file_reads: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let viewer_sys = Arc::new(SystemClipboardPort::with_backend(viewer_backend.clone()));
+    let injected_keys = Arc::new(Mutex::new(Vec::new()));
+    let injector_log = Arc::clone(&injected_keys);
+    let harness = ClipboardHarness::connect(
+        host_clip,
+        Arc::clone(&viewer_sys) as Arc<dyn ClipboardPort>,
+        Some(Arc::clone(&viewer_sys)),
+        Arc::new(move |_| {
+            Ok(Box::new(OrderedInjector {
+                log: Arc::clone(&injector_log),
+            }))
+        }),
+    )
+    .await?;
+
+    // 等待能力握手就绪并确认轮询泵已完整走完一轮“文件分支 Absent → 空文本读取”，
+    // 防止上一拍在途的 `Absent` 文本读取在写入混合剪贴板后才计数造成假阳性。
+    let caps_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < caps_deadline {
+        if harness
+            .viewer
+            .remote_capabilities_ext()
+            .is_some_and(|ext| ext.supports(nndesk_protocol::FEAT_BIDIR_VIRTUAL_FILE_TREE))
+            && viewer_backend.file_reads.load(Ordering::SeqCst) >= 1
+            && viewer_backend.text_reads.load(Ordering::SeqCst) >= 1
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        viewer_backend.file_reads.load(Ordering::SeqCst) >= 1
+            && viewer_backend.text_reads.load(Ordering::SeqCst) >= 1,
+        "等待轮询泵进入 FEAT_BIDIR_VIRTUAL_FILE_TREE 文件分支并完成空拍超时"
+    );
+
+    // 能力就绪后再写入无序列号混合剪贴板，观察至少 3 个轮询周期（> 750ms）确认不落入文本分支。
+    let text_reads_before = viewer_backend.text_reads.load(Ordering::SeqCst);
+    let file_reads_before = viewer_backend.file_reads.load(Ordering::SeqCst);
+    *viewer_backend
+        .text_slot
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(mixed_text.clone());
+    *viewer_backend
+        .files_slot
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = vec![shared_file];
+    tokio::time::sleep(Duration::from_millis(750)).await;
+
+    // 触发真实粘贴按键消费 `paste_sync_now`，文件仍活跃时不得发出文件路径文本。
+    harness.bridge.pre_paste_clipboard_sync();
+    harness
+        .bridge
+        .send_reliable_input(ReliableInputEvent::Key {
+            scancode: 0x2f,
+            hid_usage: Some(0x19),
+            state: KeyState::Pressed,
+            modifiers: ModifierFlags(ModifierFlags::CTRL),
+        })?;
+    let key1_deadline = Instant::now() + Duration::from_secs(2);
+    while injected_keys
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_empty()
+    {
+        assert!(Instant::now() < key1_deadline, "无序列号粘贴按键未抵达宿主");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let writes_while_files_active = host_backend
+        .writes
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    assert!(
+        !writes_while_files_active.contains(&mixed_text),
+        "无序列号混合格式在文件活跃期间不得把文件路径文本发往宿主，收到：{writes_while_files_active:?}"
+    );
+    let file_reads_delta = viewer_backend
+        .file_reads
+        .load(Ordering::SeqCst)
+        .saturating_sub(file_reads_before);
+    assert!(
+        file_reads_delta >= 3,
+        "无序列号混合格式应至少完成 3 次文件轮询（含抢同步探测），实际增量：{file_reads_delta}"
+    );
+    assert_eq!(
+        viewer_backend.text_reads.load(Ordering::SeqCst),
+        text_reads_before,
+        "无序列号文件活跃期间不应新增文本读取"
+    );
+
+    // 切换到纯文本（清空文件列表）后必须正常送达新文本。
+    let plain_text = ClipboardPayload::Text("linux-plain-after-files".to_owned());
+    viewer_backend
+        .files_slot
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
+    *viewer_backend
+        .text_slot
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(plain_text.clone());
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut delivered = false;
+    while Instant::now() < deadline {
+        if host_backend
+            .writes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&plain_text)
+        {
+            delivered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    harness.shutdown().await;
+    assert!(delivered, "无序列号切换为纯文本后未将新文本送达宿主");
     Ok(())
 }

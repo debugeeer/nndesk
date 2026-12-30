@@ -6,6 +6,10 @@ use std::{borrow::Cow, path::PathBuf, time::Duration};
 
 use nndesk_application::ports::system::ClipboardPayload;
 
+#[cfg(target_os = "linux")]
+use crate::platform::clipboard_files::normalize_linux_clipboard_file_paths;
+#[cfg(not(target_os = "linux"))]
+use crate::platform::clipboard_files::read_system_clipboard_files;
 use crate::{
     error::InfraError,
     platform::{
@@ -14,8 +18,7 @@ use crate::{
             encode_rgba_to_png_fitting_budget,
         },
         clipboard_files::{
-            ClipboardBackend, SingleThreadClipboardDriver, read_system_clipboard_files,
-            write_system_clipboard_files,
+            ClipboardBackend, SingleThreadClipboardDriver, write_system_clipboard_files,
         },
         clipboard_privacy::{
             system_clipboard_change_sequence, system_clipboard_has_any_format,
@@ -151,11 +154,29 @@ impl ArboardSingleThreadDriver {
     }
 }
 
+/// 将 Linux `arboard::Clipboard::get().file_list()` 结果映射为统一文件列表或剪贴板错误。
+///
+/// 设计取舍：仅 `ContentNotAvailable`（空剪贴板或纯文本/图像无 `text/uri-list`）映射为空列表，
+/// 其余错误一律保留原因上抛，避免调用方推进游标或误清活跃文件货架。
+#[cfg(target_os = "linux")]
+fn map_linux_file_list_result(
+    result: Result<Vec<PathBuf>, arboard::Error>,
+) -> Result<Vec<PathBuf>, InfraError> {
+    match result {
+        Ok(paths) => Ok(normalize_linux_clipboard_file_paths(paths)),
+        Err(arboard::Error::ContentNotAvailable) => Ok(Vec::new()),
+        Err(err) => Err(InfraError::Clipboard {
+            reason: format!("读取 Linux 剪贴板文件列表失败：{err}"),
+        }),
+    }
+}
+
 /// 判断文件剪贴板读取失败后是否值得重新附着活动输入桌面并立即重读。
 ///
 /// 设计原因：`read_cf_hdrop_inner` 在打开剪贴板前已同步一次活动输入桌面，而探针超时/退出
 /// 或 OLE/COM HRESULT 错误与 `arboard` 桌面句柄无关；若在同一拍无条件重读，
 /// 会在单个剪贴板工作线程上连续消耗两次 2.5s 探针预算。
+#[cfg(not(target_os = "linux"))]
 fn should_retry_files_after_desktop_sync(err: &InfraError) -> bool {
     match err {
         InfraError::Clipboard { reason } => {
@@ -206,20 +227,31 @@ impl SingleThreadClipboardDriver for ArboardSingleThreadDriver {
         system_clipboard_privacy_marked()
     }
 
-    /// 在剪贴板专用线程（已附着活动输入桌面）上读取 `CF_HDROP` 本地文件列表。
-    ///
-    /// 设计取舍：仅对桌面句柄可能陈旧的失败（如 `OpenClipboard` 失败）尝试重连活动输入桌面后重读一次，
-    /// 探针与 OLE/COM 错误直接向上返回，避免同一拍双倍阻塞剪贴板线程。
+    /// 在剪贴板专用线程上读取本地文件列表：
+    /// - Linux 直接复用常驻 `arboard::Clipboard` 实例读取 `text/uri-list`，避免 250ms 轮询反复重建 X11/Wayland 连接；
+    /// - Windows/macOS 维持既有原生读取，且 Windows 仅对桌面句柄可能陈旧的失败重连重读一次，
+    ///   探针与 OLE/COM 错误直接向上返回以避免双倍阻塞剪贴板线程。
     fn read_files(&mut self) -> Result<Vec<PathBuf>, InfraError> {
-        match read_system_clipboard_files() {
-            Ok(files) => Ok(files),
-            Err(first_err) => {
-                if should_retry_files_after_desktop_sync(&first_err)
-                    && self.sync_desktop_and_reopen()
-                {
-                    read_system_clipboard_files()
-                } else {
-                    Err(first_err)
+        #[cfg(target_os = "linux")]
+        {
+            if system_clipboard_has_virtual_origin_marker() {
+                return Ok(Vec::new());
+            }
+            let result = retry_clipboard_occupied(|| self.clipboard.get().file_list());
+            map_linux_file_list_result(result)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            match read_system_clipboard_files() {
+                Ok(files) => Ok(files),
+                Err(first_err) => {
+                    if should_retry_files_after_desktop_sync(&first_err)
+                        && self.sync_desktop_and_reopen()
+                    {
+                        read_system_clipboard_files()
+                    } else {
+                        Err(first_err)
+                    }
                 }
             }
         }

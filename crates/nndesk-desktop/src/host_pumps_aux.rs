@@ -309,6 +309,8 @@ enum HostFileOfferStep {
         files: Vec<nndesk_protocol::OfferedRemoteFile>,
         rollback: Option<nndesk_infrastructure::ClipboardOfferRollback>,
     },
+    /// 当前文件批次仍活跃、全部被安全策略过滤，或处于回声/隐私/虚源跳过态；必须跳过文本/图像轮询。
+    UnchangedActive,
     Empty,
     Skip,
 }
@@ -355,7 +357,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(250));
         let mut last_polled_seq: Option<u64> = None;
-        let mut last_files_seq: Option<u64> = None;
+        let mut last_files_cursor = nndesk_infrastructure::ClipboardFilesCursor::default();
         // 出站去重绑定远端覆写代次：远端写入本机剪贴板后，本地重新复制回原内容必须重发。
         let mut last_sent: Option<(u64, blake3::Hash)> = None;
         let mut next_offer_id = 1_u64;
@@ -392,15 +394,37 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                             let orch_bg = Arc::clone(&args.orchestrator);
                             let sid_bg = args.session_id;
                             let allow_ft_bg = Arc::clone(&args.allow_file_transfer);
-                            let files_cursor = last_files_seq;
+                            let files_cursor = last_files_cursor;
                             let join = tokio::task::spawn_blocking(move || {
                                 use crate::host_net_diag::{
                                     ClipboardPostReadGate, evaluate_clipboard_slow_read_gate,
                                 };
                                 let mut cursor = files_cursor;
-                                let raw = match sc.poll_changed_files_since(&mut cursor) {
-                                    Ok(Some(paths)) if !paths.is_empty() => paths,
-                                    Ok(_) => {
+                                let raw = match sc.poll_changed_files_state_since(&mut cursor) {
+                                    Ok(nndesk_infrastructure::ClipboardFilesPoll::Changed(paths))
+                                        if !paths.is_empty() =>
+                                    {
+                                        paths
+                                    }
+                                    Ok(nndesk_infrastructure::ClipboardFilesPoll::UnchangedActive) => {
+                                        let live_ok = !cancel_bg.is_cancelled()
+                                            && sync_bg.load(Ordering::Acquire)
+                                            && orch_bg.owns_clipboard_sync(sid_bg)
+                                            && allow_ft_bg.load(Ordering::Acquire)
+                                            && offer_epoch.as_ref().is_none_or(|t| !t.is_cancelled());
+                                        return if evaluate_clipboard_slow_read_gate(
+                                            live_ok,
+                                            sys_seq_before,
+                                            sc.change_sequence(),
+                                        ) == ClipboardPostReadGate::Proceed
+                                        {
+                                            (cursor, HostFileOfferStep::UnchangedActive)
+                                        } else {
+                                            (files_cursor, HostFileOfferStep::Skip)
+                                        };
+                                    }
+                                    Ok(nndesk_infrastructure::ClipboardFilesPoll::Changed(_))
+                                    | Ok(nndesk_infrastructure::ClipboardFilesPoll::Absent) => {
                                         let live_ok = !cancel_bg.is_cancelled()
                                             && sync_bg.load(Ordering::Acquire)
                                             && orch_bg.owns_clipboard_sync(sid_bg)
@@ -452,7 +476,8 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                 let commit_op = || {
                                     if prepared_paths.is_empty() {
                                         fg.commit_clipboard_offered_files(&[]);
-                                        return HostFileOfferStep::Empty;
+                                        sh.clear_and_withdraw();
+                                        return HostFileOfferStep::UnchangedActive;
                                     }
                                     let rollback = fg
                                         .commit_clipboard_offered_files_with_rollback(
@@ -462,7 +487,8 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                         if let Some(rollback) = rollback {
                                             fg.rollback_clipboard_offered_files(rollback);
                                         }
-                                        return HostFileOfferStep::Empty;
+                                        sh.clear_and_withdraw();
+                                        return HostFileOfferStep::UnchangedActive;
                                     };
                                     let snapshot = sh.commit_prepared_offer(prep);
                                     let offer_id = snapshot.offer_id;
@@ -477,7 +503,8 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                             if let Some(rollback) = rollback {
                                                 fg.rollback_clipboard_offered_files(rollback);
                                             }
-                                            HostFileOfferStep::Empty
+                                            sh.clear_and_withdraw();
+                                            HostFileOfferStep::UnchangedActive
                                         }
                                     }
                                 };
@@ -554,12 +581,21 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                         continue;
                                     }
                                     crate::host_net_diag::commit_file_offer_sent(
-                                        &mut last_files_seq,
+                                        &mut last_files_cursor,
                                         &mut last_polled_seq,
                                         &mut last_sent,
                                         cursor,
                                         seq_before,
                                     );
+                                    continue;
+                                }
+                                HostFileOfferStep::UnchangedActive => {
+                                    if desktop_host_clipboard_live(&args, epoch.as_ref(), true)
+                                        && args.clipboard.change_sequence() == seq_before
+                                        && sys_clip.change_sequence() == sys_seq_before
+                                    {
+                                        last_files_cursor = cursor;
+                                    }
                                     continue;
                                 }
                                 HostFileOfferStep::Empty => {
@@ -569,7 +605,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                     {
                                         continue;
                                     }
-                                    last_files_seq = cursor;
+                                    last_files_cursor = cursor;
                                 }
                                 HostFileOfferStep::Legacy { .. } => {}
                             }
@@ -583,7 +619,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                             let orch_bg = Arc::clone(&args.orchestrator);
                             let sid_bg = args.session_id;
                             let allow_ft_bg = Arc::clone(&args.allow_file_transfer);
-                            let files_cursor = last_files_seq;
+                            let files_cursor = last_files_cursor;
                             let join = tokio::task::spawn_blocking(move || {
                                 use crate::host_net_diag::{
                                     ClipboardPostReadGate, PreparedLegacyClipboardFilesOutcome,
@@ -644,15 +680,21 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                         match (&gate, &offer_epoch) {
                                             (Some(gate), Some(token)) => {
                                                 match gate.with_epoch(token, clear_op) {
-                                                    Some(()) => (cursor, HostFileOfferStep::Empty),
+                                                    Some(()) => (
+                                                        cursor,
+                                                        HostFileOfferStep::UnchangedActive,
+                                                    ),
                                                     None => (files_cursor, HostFileOfferStep::Skip),
                                                 }
                                             }
                                             _ => {
                                                 clear_op();
-                                                (cursor, HostFileOfferStep::Empty)
+                                                (cursor, HostFileOfferStep::UnchangedActive)
                                             }
                                         }
+                                    }
+                                    PreparedLegacyClipboardFilesOutcome::UnchangedActive => {
+                                        (cursor, HostFileOfferStep::UnchangedActive)
                                     }
                                     PreparedLegacyClipboardFilesOutcome::Empty => {
                                         (cursor, HostFileOfferStep::Empty)
@@ -709,12 +751,21 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                         continue;
                                     }
                                     crate::host_net_diag::commit_file_offer_sent(
-                                        &mut last_files_seq,
+                                        &mut last_files_cursor,
                                         &mut last_polled_seq,
                                         &mut last_sent,
                                         cursor,
                                         seq_before,
                                     );
+                                    continue;
+                                }
+                                HostFileOfferStep::UnchangedActive => {
+                                    if desktop_host_clipboard_live(&args, epoch.as_ref(), true)
+                                        && args.clipboard.change_sequence() == seq_before
+                                        && sys_clip.change_sequence() == sys_seq_before
+                                    {
+                                        last_files_cursor = cursor;
+                                    }
                                     continue;
                                 }
                                 HostFileOfferStep::Empty => {
@@ -724,7 +775,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                     {
                                         continue;
                                     }
-                                    last_files_seq = cursor;
+                                    last_files_cursor = cursor;
                                 }
                                 HostFileOfferStep::Offer { .. } => {}
                             }

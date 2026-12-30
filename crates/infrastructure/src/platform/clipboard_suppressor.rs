@@ -333,6 +333,28 @@ impl ClipboardLoopSuppressor {
         self.last_observed_local_files = None;
     }
 
+    /// 按单消费者游标评估无序列号平台的文件列表摘要：仅拦截远端回声，绝不以共享观测槽吞没其他消费者。
+    ///
+    /// 设计原因：Linux X11/Wayland 不提供全局剪贴板序列号，若沿用 `last_observed_local_files` 抑制，
+    /// Desktop 与 RemoteApp 并发轮询同一 `SystemClipboardPort` 时先到者会吞掉后到者的同批文件；
+    /// 一旦确认不是远端回声，仍须解除 `armed` 并同步更新兼容观测槽。
+    pub fn evaluate_local_file_list_for_cursor(
+        &mut self,
+        digest: blake3::Hash,
+        cursor_digest: Option<blake3::Hash>,
+        now: Instant,
+    ) -> ClipboardReadDecision {
+        if self.matches_remote_echo(&ClipboardFingerprintSet::from_digest(digest), now) {
+            return ClipboardReadDecision::SuppressRemoteEcho;
+        }
+        self.armed = None;
+        if cursor_digest == Some(digest) {
+            return ClipboardReadDecision::SuppressUnchangedLocal;
+        }
+        self.last_observed_local_files = Some(digest);
+        ClipboardReadDecision::Emit
+    }
+
     /// 评估一次读取到的本地文件列表规范摘要：先匹配远端回环，再与独立的文件通道观测槽去重。
     pub fn evaluate_file_list_read(
         &mut self,

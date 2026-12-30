@@ -336,13 +336,13 @@ pub fn evaluate_clipboard_slow_read_gate(
 
 /// 在成功发送文件供给后统一提交两级游标并清空文本/图像出站去重缓存，确保 `文本 A → 文件 → 文本 A` 再次发送。
 pub fn commit_file_offer_sent(
-    last_files_seq: &mut Option<u64>,
+    last_files_cursor: &mut nndesk_infrastructure::ClipboardFilesCursor,
     last_polled_seq: &mut Option<u64>,
     last_sent: &mut Option<(u64, blake3::Hash)>,
-    candidate_files_seq: Option<u64>,
+    candidate_files_cursor: nndesk_infrastructure::ClipboardFilesCursor,
     seq_before: Option<u64>,
 ) {
-    *last_files_seq = candidate_files_seq;
+    *last_files_cursor = candidate_files_cursor;
     *last_polled_seq = seq_before;
     *last_sent = None;
 }
@@ -363,11 +363,13 @@ pub fn should_skip_pre_paste_for_offered_files(
     matches!(current_seq, Some(seq) if seq != 0 && last_offered_file_seq == seq)
 }
 
-/// 旧版 `FEAT_REMOTE_FILE_OFFER` 剪贴板文件采集三态结果。
+/// 旧版 `FEAT_REMOTE_FILE_OFFER` 剪贴板文件采集结果。
 #[derive(Debug, PartialEq, Eq)]
 pub enum LegacyClipboardFilesOutcome {
     /// 成功采集并登记白名单的顶层普通文件列表。
     Offered(Vec<nndesk_protocol::OfferedRemoteFile>),
+    /// 剪贴板仍持有同一批文件或处于回声/隐私/虚源跳过态，调用方不得落入文本/图像轮询。
+    UnchangedActive,
     /// 当前剪贴板不含可供给的顶层普通文件（或已全部被安全策略过滤）。
     Empty,
     /// 读取失败（例如剪贴板瞬时占用），调用方不得推进游标并应下一拍重试。
@@ -418,9 +420,11 @@ impl PreparedLegacyClipboardFiles {
 pub enum PreparedLegacyClipboardFilesOutcome {
     /// 至少存在一个通过安全校验的顶层普通文件，等待短临界区提交白名单后发送。
     Prepared(PreparedLegacyClipboardFiles),
-    /// 读到了剪贴板文件列表，但全部被安全策略过滤或非普通文件；提交阶段应清空旧白名单。
+    /// 读到了剪贴板文件列表，但全部被安全策略过滤或非普通文件；提交阶段应清空旧白名单且不得退回文本通道。
     AllFiltered,
-    /// 当前剪贴板不含新文件列表。
+    /// 剪贴板仍持有同一批文件或处于回声/隐私/虚源跳过态；调用方必须跳过文本/图像轮询并保留当前状态。
+    UnchangedActive,
+    /// 当前剪贴板不含文件列表。
     Empty,
     /// 读取失败，调用方应保持旧游标并在下一拍重试。
     RetryLater,
@@ -429,13 +433,21 @@ pub enum PreparedLegacyClipboardFilesOutcome {
 /// 在锁外完成旧版 `FEAT_REMOTE_FILE_OFFER` 剪贴板文件读取、规范化、黑名单过滤与元数据收集（不修改白名单）。
 pub fn prepare_offered_clipboard_files_since(
     clipboard: &nndesk_infrastructure::SystemClipboardPort,
-    cursor: &mut Option<u64>,
+    cursor: &mut nndesk_infrastructure::ClipboardFilesCursor,
     file_guard: Option<&HostFileAccessGuard>,
 ) -> PreparedLegacyClipboardFilesOutcome {
     let prev_cursor = *cursor;
-    let raw_paths: Vec<PathBuf> = match clipboard.poll_changed_files_since(cursor) {
-        Ok(Some(paths)) if !paths.is_empty() => paths.into_iter().take(64).collect(),
-        Ok(_) => return PreparedLegacyClipboardFilesOutcome::Empty,
+    let raw_paths: Vec<PathBuf> = match clipboard.poll_changed_files_state_since(cursor) {
+        Ok(nndesk_infrastructure::ClipboardFilesPoll::Changed(paths)) if !paths.is_empty() => {
+            paths.into_iter().take(64).collect()
+        }
+        Ok(nndesk_infrastructure::ClipboardFilesPoll::UnchangedActive) => {
+            return PreparedLegacyClipboardFilesOutcome::UnchangedActive;
+        }
+        Ok(nndesk_infrastructure::ClipboardFilesPoll::Changed(_))
+        | Ok(nndesk_infrastructure::ClipboardFilesPoll::Absent) => {
+            return PreparedLegacyClipboardFilesOutcome::Empty;
+        }
         Err(err) => {
             *cursor = prev_cursor;
             tracing::warn!(%err, "桌面被控端读取旧版剪贴板文件列表失败，等待下一拍重试");
@@ -480,10 +492,10 @@ pub fn prepare_offered_clipboard_files_since(
     }
 }
 
-/// 使用外部独立游标增量提取可供主控端按需拉取的普通文件列表（上限 64 个），返回三态结果并同步维护白名单。
+/// 使用外部独立游标增量提取可供主控端按需拉取的普通文件列表（上限 64 个），返回四态结果并同步维护白名单。
 pub fn collect_offered_clipboard_files_since(
     clipboard: &nndesk_infrastructure::SystemClipboardPort,
-    cursor: &mut Option<u64>,
+    cursor: &mut nndesk_infrastructure::ClipboardFilesCursor,
     file_guard: Option<&HostFileAccessGuard>,
 ) -> LegacyClipboardFilesOutcome {
     match prepare_offered_clipboard_files_since(clipboard, cursor, file_guard) {
@@ -497,6 +509,9 @@ pub fn collect_offered_clipboard_files_since(
             }
             LegacyClipboardFilesOutcome::Empty
         }
+        PreparedLegacyClipboardFilesOutcome::UnchangedActive => {
+            LegacyClipboardFilesOutcome::UnchangedActive
+        }
         PreparedLegacyClipboardFilesOutcome::Empty => LegacyClipboardFilesOutcome::Empty,
         PreparedLegacyClipboardFilesOutcome::RetryLater => LegacyClipboardFilesOutcome::RetryLater,
     }
@@ -507,9 +522,11 @@ pub fn collect_offered_clipboard_files(
     clipboard: &nndesk_infrastructure::SystemClipboardPort,
     file_guard: Option<&HostFileAccessGuard>,
 ) -> Option<Vec<nndesk_protocol::OfferedRemoteFile>> {
-    let mut cursor = None;
+    let mut cursor = nndesk_infrastructure::ClipboardFilesCursor::default();
     match collect_offered_clipboard_files_since(clipboard, &mut cursor, file_guard) {
         LegacyClipboardFilesOutcome::Offered(files) => Some(files),
-        LegacyClipboardFilesOutcome::Empty | LegacyClipboardFilesOutcome::RetryLater => None,
+        LegacyClipboardFilesOutcome::UnchangedActive
+        | LegacyClipboardFilesOutcome::Empty
+        | LegacyClipboardFilesOutcome::RetryLater => None,
     }
 }

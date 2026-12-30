@@ -27,7 +27,7 @@ use nndesk_application::{
 };
 use nndesk_domain::TransferId;
 use nndesk_infrastructure::{
-    HostFileAccessGuard, SystemClipboardPort,
+    ClipboardFilesCursor, ClipboardFilesPoll, HostFileAccessGuard, SystemClipboardPort,
     platform::virtual_file_source::{
         DEFAULT_VIRTUAL_FILE_CHUNK_BYTES, VirtualFileChunkSource, VirtualFileDescriptor,
         VirtualFileError,
@@ -74,7 +74,9 @@ pub fn build_tree_virtual_descriptors(
 pub enum VirtualClipboardCollectOutcome {
     /// 成功采集并编码为控制消息。
     Offer(ControlMessage),
-    /// 当前剪贴板不含可供给的本地文件（或已全部被安全策略过滤）。
+    /// 剪贴板仍持有同一批文件、全部被安全策略过滤，或处于回声/隐私/虚源跳过态；调用方不得退回文本通道。
+    UnchangedActive,
+    /// 当前剪贴板确认不含任何本地文件。
     Empty,
     /// 瞬时无法打开系统剪贴板（例如资源管理器刚执行 `Ctrl+C` 尚未释放锁），调用方不得推进轮询序号，应下一拍重试。
     RetryLater,
@@ -94,13 +96,13 @@ pub struct VirtualClipboardCollectContext<'a> {
 
 /// 在成功发送剪贴板文件供给后统一提交两级游标并清空文本/图像出站去重缓存，确保 `文本 A → 文件 → 文本 A` 再次发送。
 pub fn commit_file_offer_sent(
-    last_files_seq: &mut Option<u64>,
+    last_files_cursor: &mut ClipboardFilesCursor,
     last_polled_seq: &mut Option<u64>,
     last_sent: &mut Option<(u64, blake3::Hash)>,
-    candidate_files_seq: Option<u64>,
+    candidate_files_cursor: ClipboardFilesCursor,
     seq_before: Option<u64>,
 ) {
-    *last_files_seq = candidate_files_seq;
+    *last_files_cursor = candidate_files_cursor;
     *last_polled_seq = seq_before;
     *last_sent = None;
 }
@@ -109,9 +111,10 @@ pub fn commit_file_offer_sent(
 ///
 /// 设计原因：当候选 B 在发送前发生序列号漂移或发送失败时，调用方必须仅撤销 B 的货架条目并按修订号回滚白名单，
 /// 既保留仍在分段拉流的历史快照 A，又避免重试重复占用 4 槽货架挤出 A。
+/// 当全部文件被安全策略过滤或当前剪贴板仍持同一批文件时返回 `UnchangedActive`，防止无序列号平台回落至文本通道泄漏文件路径。
 pub fn collect_virtual_clipboard_tree_offer_since_with_rollback(
     ctx: &VirtualClipboardCollectContext<'_>,
-    cursor: &mut Option<u64>,
+    cursor: &mut ClipboardFilesCursor,
     can_commit: impl FnOnce() -> bool,
     in_commit_lock: impl FnOnce(
         &mut dyn FnMut() -> VirtualClipboardCollectOutcome,
@@ -123,9 +126,20 @@ pub fn collect_virtual_clipboard_tree_offer_since_with_rollback(
 ) {
     let prev_cursor = *cursor;
     let seq_before = ctx.expected_seq.or_else(|| ctx.clipboard.change_sequence());
-    let raw_paths: Vec<PathBuf> = match ctx.clipboard.poll_changed_files_since(cursor) {
-        Ok(Some(paths)) if !paths.is_empty() => paths,
-        Ok(_) => {
+    let raw_paths: Vec<PathBuf> = match ctx.clipboard.poll_changed_files_state_since(cursor) {
+        Ok(ClipboardFilesPoll::Changed(paths)) if !paths.is_empty() => paths,
+        Ok(ClipboardFilesPoll::UnchangedActive) => {
+            if !can_commit() {
+                *cursor = prev_cursor;
+                return (VirtualClipboardCollectOutcome::Cancelled, None, None);
+            }
+            if ctx.clipboard.change_sequence() != seq_before {
+                *cursor = prev_cursor;
+                return (VirtualClipboardCollectOutcome::RetryLater, None, None);
+            }
+            return (VirtualClipboardCollectOutcome::UnchangedActive, None, None);
+        }
+        Ok(ClipboardFilesPoll::Changed(_)) | Ok(ClipboardFilesPoll::Absent) => {
             if !can_commit() {
                 *cursor = prev_cursor;
                 return (VirtualClipboardCollectOutcome::Cancelled, None, None);
@@ -177,13 +191,14 @@ pub fn collect_virtual_clipboard_tree_offer_since_with_rollback(
         };
         let offer_opt = pending_offer.take().flatten();
         if safe_paths.is_empty() {
-            // 同步清空旧白名单，避免复制敏感文件后旧授权仍残留可下载；若外层代次已取消则不会执行本闭包。
+            // 同步清空旧白名单与旧货架，并返回 `UnchangedActive` 避免回落文本通道泄漏敏感文件路径。
             ctx.file_guard.commit_clipboard_offered_files(&[]);
+            ctx.shelf.clear_and_withdraw();
             tracing::warn!(
                 raw_count,
                 "无头被控端剪贴板文件全部被安全策略过滤或无法规范化"
             );
-            return VirtualClipboardCollectOutcome::Empty;
+            return VirtualClipboardCollectOutcome::UnchangedActive;
         }
         let rollback = ctx
             .file_guard
@@ -192,7 +207,8 @@ pub fn collect_virtual_clipboard_tree_offer_since_with_rollback(
             if let Some(rollback) = rollback {
                 ctx.file_guard.rollback_clipboard_offered_files(rollback);
             }
-            return VirtualClipboardCollectOutcome::Empty;
+            ctx.shelf.clear_and_withdraw();
+            return VirtualClipboardCollectOutcome::UnchangedActive;
         };
         let snapshot = ctx.shelf.commit_prepared_offer(prepared);
         let offer_id = snapshot.offer_id;
@@ -207,7 +223,8 @@ pub fn collect_virtual_clipboard_tree_offer_since_with_rollback(
                 if let Some(rollback) = rollback {
                     ctx.file_guard.rollback_clipboard_offered_files(rollback);
                 }
-                VirtualClipboardCollectOutcome::Empty
+                ctx.shelf.clear_and_withdraw();
+                VirtualClipboardCollectOutcome::UnchangedActive
             }
         }
     };
@@ -229,7 +246,7 @@ pub fn collect_virtual_clipboard_tree_offer_since_with_rollback(
 /// - 仅在 `in_commit_lock` 返回 `Some(...)` 时提交纯内存白名单与货架（若期间代次被取消则回滚游标并返回 `Cancelled`）。
 pub fn collect_virtual_clipboard_tree_offer_since(
     ctx: &VirtualClipboardCollectContext<'_>,
-    cursor: &mut Option<u64>,
+    cursor: &mut ClipboardFilesCursor,
     can_commit: impl FnOnce() -> bool,
     in_commit_lock: impl FnOnce(
         &mut dyn FnMut() -> VirtualClipboardCollectOutcome,
@@ -263,7 +280,7 @@ pub fn collect_virtual_clipboard_tree_offer_outcome(
         peer_caps,
         expected_seq: None,
     };
-    let mut cursor = None;
+    let mut cursor = ClipboardFilesCursor::default();
     collect_virtual_clipboard_tree_offer_since(&ctx, &mut cursor, || true, |op| Some(op()))
 }
 
@@ -276,7 +293,8 @@ pub fn collect_virtual_clipboard_tree_offer(
 ) -> Option<ControlMessage> {
     match collect_virtual_clipboard_tree_offer_outcome(clipboard, file_guard, shelf, peer_caps) {
         VirtualClipboardCollectOutcome::Offer(msg) => Some(msg),
-        VirtualClipboardCollectOutcome::Empty
+        VirtualClipboardCollectOutcome::UnchangedActive
+        | VirtualClipboardCollectOutcome::Empty
         | VirtualClipboardCollectOutcome::RetryLater
         | VirtualClipboardCollectOutcome::Cancelled => None,
     }

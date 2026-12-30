@@ -896,3 +896,126 @@ async fn standalone_offer_confirm_failure_keeps_cursors_and_reoffers_same_seq() 
     cancel.cancel();
     let _ = poll.await;
 }
+
+/// 模拟 Linux 无序列号（`change_sequence() == None`）单应用混合格式剪贴板后端。
+struct NoSeqMixedStandaloneBackend {
+    text: std::sync::Mutex<Option<ClipboardPayload>>,
+    files: std::sync::Mutex<Vec<std::path::PathBuf>>,
+    text_reads: AtomicUsize,
+}
+
+impl nndesk_infrastructure::ClipboardBackend for NoSeqMixedStandaloneBackend {
+    fn read_raw(&self) -> Result<Option<ClipboardPayload>, nndesk_infrastructure::InfraError> {
+        self.text_reads.fetch_add(1, Ordering::SeqCst);
+        Ok(self.text.lock().unwrap_or_else(|p| p.into_inner()).clone())
+    }
+
+    fn write_raw(
+        &self,
+        payload: &ClipboardPayload,
+    ) -> Result<(), nndesk_infrastructure::InfraError> {
+        *self.text.lock().unwrap_or_else(|p| p.into_inner()) = Some(payload.clone());
+        Ok(())
+    }
+
+    fn read_files_raw(&self) -> Result<Vec<std::path::PathBuf>, nndesk_infrastructure::InfraError> {
+        Ok(self.files.lock().unwrap_or_else(|p| p.into_inner()).clone())
+    }
+}
+
+/// 验证单应用在 Linux 无序列号（`seq == None`）混合格式下：
+/// Tick 1 下发文件供给，Tick 2+ 持续抑制 `ClipboardUpdate(Text)` 并保留货架，
+/// `paste_sync_with_clipboard` 跳过文本重发，切纯文本后撤回文件货架并发送文本。
+#[tokio::test]
+async fn standalone_no_seq_mixed_format_suppresses_text_and_withdraws_on_plain_text() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let file_a = temp.path().join("no_seq_alpha.txt");
+    std::fs::write(&file_a, b"no-seq-alpha").expect("write file_a");
+    let file_a_str = file_a.to_string_lossy().into_owned();
+
+    let backend = Arc::new(NoSeqMixedStandaloneBackend {
+        text: std::sync::Mutex::new(Some(ClipboardPayload::Text(file_a_str.clone()))),
+        files: std::sync::Mutex::new(vec![file_a.clone()]),
+        text_reads: AtomicUsize::new(0),
+    });
+    let clipboard = Arc::new(nndesk_infrastructure::SystemClipboardPort::with_backend(
+        backend.clone(),
+    ));
+    let peer = Arc::new(RecordingPeer::new(0));
+    let transport: Arc<dyn PeerTransport> = peer.clone();
+    let shelf = Arc::new(VirtualClipboardShelf::new());
+    let features = Arc::new(AtomicU64::new(FEAT_BIDIR_VIRTUAL_FILE_TREE));
+    let last_offered_file_seq = Arc::new(AtomicU64::new(0));
+    let clipboard_send_arbiter = Arc::new(tokio::sync::Mutex::new(()));
+    let outbound = nndesk_infrastructure::ClipboardOutboundGuard::new();
+    let cancel = CancellationToken::new();
+
+    let poll = spawn_poll(ClipboardPollArgs {
+        clipboard: clipboard.clone(),
+        transport: transport.clone(),
+        shelf: shelf.clone(),
+        features,
+        last_offered_file_seq: last_offered_file_seq.clone(),
+        clipboard_send_arbiter: clipboard_send_arbiter.clone(),
+        outbound,
+        cancel: cancel.clone(),
+    });
+
+    // 连续运行至少 3 拍（> 650ms）：仅发出 1 次文件 Offer，绝不读取/发出路径文本且保留货架。
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    assert_eq!(backend.text_reads.load(Ordering::SeqCst), 0);
+    assert!(shelf.authorize_stream_source(&file_a_str).is_ok());
+    let sent_before_paste = peer.sent();
+    assert_eq!(sent_before_paste.len(), 1);
+    assert!(matches!(
+        sent_before_paste[0],
+        ControlMessage::ClipboardVirtualFilesOffer {
+            withdrawn: false,
+            ..
+        }
+    ));
+
+    // 粘贴前抢同步检测到活跃本地文件必须直接跳过，不得发出 ClipboardUpdate。
+    paste_sync_with_clipboard(
+        &clipboard,
+        &transport,
+        &last_offered_file_seq,
+        &clipboard_send_arbiter,
+        &cancel,
+    )
+    .await;
+    assert_eq!(backend.text_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(peer.sent().len(), 1);
+
+    // 切换为纯文本（files = []）后，货架必须立即撤回并发送文本。
+    backend
+        .files
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
+    *backend.text.lock().unwrap_or_else(|p| p.into_inner()) =
+        Some(ClipboardPayload::Text("plain-after-linux-files".to_owned()));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if shelf.authorize_stream_source(&file_a_str).is_err()
+            && peer.sent().iter().any(|msg| {
+                matches!(
+                    msg,
+                    ControlMessage::ClipboardUpdate(ClipboardPayload::Text(t))
+                        if t == "plain-after-linux-files"
+                )
+            })
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "切换纯文本后未撤回文件货架或未发送文本：{:?}",
+            peer.sent()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    cancel.cancel();
+    let _ = poll.await;
+}
