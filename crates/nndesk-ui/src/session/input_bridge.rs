@@ -97,7 +97,7 @@ pub struct InputBridge {
     pub(super) capslock_on: Option<bool>,
     pub(super) pressed_modifier_hids: [Option<TrackedKey>; 4],
     pub(super) pressed_keys: HashMap<u16, TrackedKey>,
-    /// 当前按键事件的物理键位；`None` 表示平台未提供，按键名回退解析。
+    /// 当前按键事件的物理键位（单次事件消费）；`None` 表示平台未提供，按键名回退解析。
     pub(super) physical_key_hid: Option<u16>,
     pub(super) cmd_held_keys: Vec<u16>,
     pub(super) pressed_mouse_buttons: HashMap<ProtocolMouseButton, u16>,
@@ -158,9 +158,10 @@ impl InputBridge {
         self.capturing
     }
 
-    /// 登记即将处理的按键事件的物理键位，必须在每次按下与抬起前调用（无物理键位时传 `None`）。
+    /// 登记即将处理的按键事件的物理键位，供紧随其后的单次按下或抬起事件消费（无物理键位时传 `None`）。
     ///
-    /// 设计原因：GPUI 键名是本地布局产生的字符，按美式键位表反查在其他布局上会得到错误键位。
+    /// 设计原因：GPUI 键名是本地布局产生的字符，按美式键位表反查在其他布局上会得到错误键位；
+    /// 入口处 `take()` 消费后自动清空，防止早退分支将其残留到下一次事件。
     pub fn set_physical_key_hid(&mut self, hid_usage: Option<u16>) {
         self.physical_key_hid = hid_usage;
     }
@@ -324,6 +325,8 @@ impl InputBridge {
         )
     }
 
+    /// 按键按下共同内核：入口即消费 `physical_key_hid` 以杜绝早退残留；
+    /// 仅在未按住快捷修饰键时允许小键盘逗号小数点转文本，避免组合键丢失修饰语义。
     fn on_key_down_inner(
         &mut self,
         keystroke: &Keystroke,
@@ -332,6 +335,8 @@ impl InputBridge {
         prefer_character_input: bool,
         allow_desktop_local_shortcuts: bool,
     ) -> KeyDispatchOutcome {
+        let physical_key_hid = self.physical_key_hid.take();
+
         if allow_desktop_local_shortcuts && let Some(action) = Self::match_local_shortcut(keystroke)
         {
             let pre_events = self.release_for_local_shortcut(access_mode, streaming);
@@ -342,7 +347,11 @@ impl InputBridge {
             return KeyDispatchOutcome::Ignored;
         }
 
-        if (prefer_character_input || self.is_comma_decimal_key(&keystroke.key))
+        let m = keystroke.modifiers;
+        let has_shortcut_modifier = m.control || m.alt || m.platform || m.function;
+        if (prefer_character_input
+            || (!has_shortcut_modifier
+                && Self::is_comma_decimal_key(physical_key_hid, &keystroke.key)))
             && let Some(text) = keystroke.key_char.as_deref()
             && !text.is_empty()
         {
@@ -353,12 +362,11 @@ impl InputBridge {
             return KeyDispatchOutcome::RemoteEvents(events);
         }
 
-        let Some(raw_hid) = self.resolve_raw_hid(&keystroke.key) else {
+        let Some(raw_hid) = Self::resolve_raw_hid(physical_key_hid, &keystroke.key) else {
             // 对未命中物理 HID 键表、且未按住功能修饰键的非 ASCII 可打印字符（如欧语重音字母或小众输入法字符）
             // 回退至 `UnicodeText` 注入，避免静默吞键；纯 ASCII 字符已全量覆盖于物理 HID 表，
             // 因此未知功能键名（即便误带 ASCII `key_char`）仍严格保持忽略，杜绝误注入。
-            let m = keystroke.modifiers;
-            if !m.control && !m.alt && !m.platform && !m.function {
+            if !has_shortcut_modifier {
                 let fallback_text = keystroke
                     .key_char
                     .as_deref()
@@ -421,12 +429,15 @@ impl InputBridge {
     }
 
     /// 处理按键抬起事件；严格按物理 `raw_hid` 匹配按下时记录的 `(scancode, hid_usage)` 成对释放，观看模式直接忽略。
+    ///
+    /// 设计原因：入口处立即消费 `physical_key_hid`，避免未映射键或观看模式早退时把物理键位残留到下一次事件。
     pub fn on_key_up(
         &mut self,
         keystroke: &Keystroke,
         access_mode: AccessMode,
     ) -> Option<ReliableInputEvent> {
-        let raw_hid = self.resolve_raw_hid(&keystroke.key)?;
+        let physical_key_hid = self.physical_key_hid.take();
+        let raw_hid = Self::resolve_raw_hid(physical_key_hid, &keystroke.key)?;
         self.cmd_held_keys.retain(|&h| h != raw_hid);
         let tracked = self.pressed_keys.remove(&raw_hid)?;
         if access_mode == AccessMode::ViewOnly {
