@@ -1643,17 +1643,33 @@ async fn desktop_no_seq_mixed_format_preserves_files_and_skips_prepaste_text() -
         "等待轮询泵进入 FEAT_BIDIR_VIRTUAL_FILE_TREE 文件分支并完成空拍超时"
     );
 
-    // 能力就绪后再写入无序列号混合剪贴板，观察至少 3 个轮询周期（> 750ms）确认不落入文本分支。
-    let text_reads_before = viewer_backend.text_reads.load(Ordering::SeqCst);
-    let file_reads_before = viewer_backend.file_reads.load(Ordering::SeqCst);
-    *viewer_backend
-        .text_slot
-        .lock()
-        .unwrap_or_else(|p| p.into_inner()) = Some(mixed_text.clone());
+    // 先在 `text_slot` 仍为 `None` 时激活文件列表，并等待至少 2 次 `read_files_raw`，
+    // 确保写入前任何在途 `Absent -> read_raw()` 轮询已结束且至少完成一轮“文件活跃”拍次；
+    // 随后再写入 `mixed_text` 并快照计数，消除两把独立锁之间的竞态窗口。
     *viewer_backend
         .files_slot
         .lock()
         .unwrap_or_else(|p| p.into_inner()) = vec![shared_file];
+    let file_reads_at_activate = viewer_backend.file_reads.load(Ordering::SeqCst);
+    let activate_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < activate_deadline {
+        if viewer_backend.file_reads.load(Ordering::SeqCst) >= file_reads_at_activate + 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        viewer_backend.file_reads.load(Ordering::SeqCst) >= file_reads_at_activate + 2,
+        "等待无序列号文件活跃拍次就绪超时：期望 file_reads >= {}，实际 {}",
+        file_reads_at_activate + 2,
+        viewer_backend.file_reads.load(Ordering::SeqCst)
+    );
+    *viewer_backend
+        .text_slot
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(mixed_text.clone());
+    let text_reads_before = viewer_backend.text_reads.load(Ordering::SeqCst);
+    let file_reads_before = viewer_backend.file_reads.load(Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(750)).await;
 
     // 触发真实粘贴按键消费 `paste_sync_now`，文件仍活跃时不得发出文件路径文本。
@@ -1699,17 +1715,17 @@ async fn desktop_no_seq_mixed_format_preserves_files_and_skips_prepaste_text() -
         "无序列号文件活跃期间不应新增文本读取"
     );
 
-    // 切换到纯文本（清空文件列表）后必须正常送达新文本。
+    // 切换到纯文本：先写入新文本再清空文件列表，避免两把独立锁之间暴露旧 `mixed_text`。
     let plain_text = ClipboardPayload::Text("linux-plain-after-files".to_owned());
+    *viewer_backend
+        .text_slot
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(plain_text.clone());
     viewer_backend
         .files_slot
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clear();
-    *viewer_backend
-        .text_slot
-        .lock()
-        .unwrap_or_else(|p| p.into_inner()) = Some(plain_text.clone());
 
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut delivered = false;
