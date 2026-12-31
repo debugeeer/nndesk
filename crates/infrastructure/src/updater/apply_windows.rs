@@ -17,16 +17,32 @@ use std::{fs, path::Path};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 
-#[cfg(windows)]
-use crate::error::InfraError;
 use crate::updater::install::WINDOWS_INNO_UNINSTALL_SUBKEY;
+#[cfg(windows)]
+use crate::{
+    error::InfraError,
+    platform::win_elevation::{
+        WindowsProcessElevationState, current_process_elevation_state, launch_via_explorer_shell,
+        resolve_windows_powershell_exe,
+    },
+};
 
 /// Windows 升级协调脚本在 UAC 取消或安装器异常退出时写出的单次失败提示文件名。
 pub const LAST_UPDATE_ERROR_FILE_NAME: &str = "last-update-error.txt";
 
+/// Windows 安装日志最大回读字节数（256 KiB），避免异常膨胀日志文件拖慢启动。
+const MAX_INSTALL_LOG_READ_BYTES: u64 = 256 * 1024;
+/// Inno Setup 安装日志失败摘要字符上限（按 Unicode 字符边界截断）。
+const MAX_INSTALL_LOG_DETAIL_CHARS: usize = 240;
+/// 通用安装器非零退出提示前缀；仅对此类笼统提示附加 `last-install.log` 的具体诊断。
+const GENERIC_INSTALL_ABORT_PREFIX: &str = "升级安装程序未完成（退出码 ";
+
 /// 读取并一次性消费（删除）上一次自更新留下的失败提示文本（如 UAC 被取消或安装器非零退出码）。
 ///
-/// 设计原因、约束与取舍：跳过符号链接与 >64 KiB 异常文件，剥离 PowerShell 5.1 UTF-8 BOM（`\u{FEFF}`），读取一次后删除防重复提示。
+/// 设计原因、约束与取舍：
+/// - 跳过符号链接与 >64 KiB 异常文件，剥离 PowerShell 5.1 UTF-8 BOM（`\u{FEFF}`），读取一次后删除防重复提示；
+/// - 若提示仅为笼统的「升级安装程序未完成（退出码 N）」，则只读解析同目录 `last-install.log` 透出真实原因，
+///   且保留 `last-install.log` 原文件便于人工排查。
 pub fn take_last_update_failure_notice(updates_root: &Path) -> Option<String> {
     let notice_path = updates_root.join(LAST_UPDATE_ERROR_FILE_NAME);
     let meta = fs::symlink_metadata(&notice_path).ok()?;
@@ -40,11 +56,132 @@ pub fn take_last_update_failure_notice(updates_root: &Path) -> Option<String> {
     let raw = fs::read_to_string(&notice_path).ok();
     let _ = fs::remove_file(&notice_path);
     let cleaned = raw.as_deref()?.trim_start_matches('\u{feff}').trim();
-    (!cleaned.is_empty()).then(|| cleaned.to_owned())
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.starts_with(GENERIC_INSTALL_ABORT_PREFIX)
+        && let Some(detail) =
+            read_inno_install_log_failure_detail(&updates_root.join("last-install.log"))
+    {
+        return Some(format!("{cleaned}：{detail}"));
+    }
+    Some(cleaned.to_owned())
+}
+
+/// 读取 `last-install.log` 并提取 Inno Setup 失败原因（跳过符号链接与超大文件，绝不删除原日志）。
+fn read_inno_install_log_failure_detail(log_path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(log_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_INSTALL_LOG_READ_BYTES {
+        return None;
+    }
+    let bytes = fs::read(log_path).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    extract_inno_install_log_failure_detail(&text)
+}
+
+/// 纯函数：从 Inno Setup `/LOG` 文本中提取面向用户的失败诊断摘要。
+///
+/// 解析优先级：
+/// 1. 被静默吞掉或显式弹出的 MessageBox 正文（如缺少管理员权限）；
+/// 2. `Exception message:` / `Installation process failed` / `Aborting installation` 等明确异常行。
+///
+/// 刻意忽略孤立的 `Got EAbort exception.`，避免掩盖上游真正原因或破坏既有测试契约。
+pub fn extract_inno_install_log_failure_detail(log_content: &str) -> Option<String> {
+    let lines: Vec<&str> = log_content.trim_start_matches('\u{feff}').lines().collect();
+
+    for (idx, line) in lines.iter().enumerate() {
+        let is_msgbox = (line.contains("Defaulting to ")
+            && line.contains("for suppressed message box"))
+            || line.contains("Message box (");
+        if !is_msgbox {
+            continue;
+        }
+        let mut msg_parts = Vec::new();
+        for cont in &lines[idx + 1..] {
+            let trimmed = cont.trim();
+            if trimmed.is_empty() {
+                if !msg_parts.is_empty() {
+                    break;
+                }
+                continue;
+            }
+            let starts_with_ws = cont.starts_with([' ', '\t']);
+            if !starts_with_ws || is_inno_timestamp_line(cont) {
+                break;
+            }
+            msg_parts.push(trimmed);
+        }
+        if !msg_parts.is_empty() {
+            let joined = msg_parts.join(" ");
+            if joined
+                .to_ascii_lowercase()
+                .contains("you must be logged in as an administrator when installing this program")
+            {
+                return Some(
+                    "安装程序未获得管理员权限，请彻底退出 nnDesk 后从开始菜单或桌面重新打开再重试更新"
+                        .to_owned(),
+                );
+            }
+            return Some(truncate_chars(&joined, MAX_INSTALL_LOG_DETAIL_CHARS));
+        }
+    }
+
+    for line in &lines {
+        for marker in [
+            "Exception message:",
+            "Installation process failed",
+            "Aborting installation",
+        ] {
+            if let Some(pos) = line.find(marker) {
+                let tail = line[pos..].trim();
+                if !tail.is_empty() {
+                    return Some(truncate_chars(tail, MAX_INSTALL_LOG_DETAIL_CHARS));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// 判断一行是否以 Inno Setup 日志时间戳（`YYYY-MM-DD HH:MM:SS.`）开头。
+fn is_inno_timestamp_line(line: &str) -> bool {
+    let b = line.as_bytes();
+    if b.len() < 20 {
+        return false;
+    }
+    b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && b[10] == b' '
+        && b[11..13].iter().all(u8::is_ascii_digit)
+        && b[13] == b':'
+        && b[14..16].iter().all(u8::is_ascii_digit)
+        && b[16] == b':'
+        && b[17..19].iter().all(u8::is_ascii_digit)
+        && b[19] == b'.'
+}
+
+/// 按 Unicode 字符边界安全截断文本，避免在多字节 UTF-8 字符中间切开。
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_owned()
+    } else {
+        text.chars().take(max_chars).collect()
+    }
 }
 
 /// Windows 平台写出并拉起后台非提权 PowerShell 协调脚本，待当前进程退出后以 `runas` 提权执行 Inno 安装程序，
 /// 并在升级完成后由协调脚本自身以原普通用户令牌重启新版 `nnDesk.exe`。
+///
+/// 令牌逃逸策略：
+/// - `StandardUnelevated`：直接拉起隐藏协调脚本，零额外开销；
+/// - `RestrictedElevatedToken`：必须经 Explorer 桌面外壳 COM 切回干净非提权令牌启动并等待启动确认文件，
+///   严禁回退直接拉起（否则 `runas` 会再次被系统跳过导致死循环失败）；
+/// - `RealAdmin`：优先经 Explorer 桌面外壳启动以使升级后重启的 GUI 恢复普通用户权级（防 UIPI 破坏拖放），
+///   无桌面外壳（如 CI 无头环境）时安全回退直启。
 #[cfg(windows)]
 pub(in crate::updater) fn spawn_windows_installer_helper(
     installer_path: &Path,
@@ -53,15 +190,87 @@ pub(in crate::updater) fn spawn_windows_installer_helper(
     target_install_dir: Option<&Path>,
     updates_root: &Path,
 ) -> Result<(), InfraError> {
-    spawn_windows_installer_helper_for_pid(
-        std::process::id(),
-        installer_path,
-        staging_dir,
-        current_exe,
-        target_install_dir,
-        updates_root,
-    )
-    .map(|_| ())
+    let target_pid = std::process::id();
+    let elevation_state = match current_process_elevation_state() {
+        Ok(state) => state,
+        Err(err) => {
+            tracing::warn!("查询当前进程真实管理员权级失败，回退常规协调启动路径：{err}");
+            WindowsProcessElevationState::StandardUnelevated
+        }
+    };
+
+    match elevation_state {
+        WindowsProcessElevationState::StandardUnelevated => spawn_windows_installer_helper_for_pid(
+            target_pid,
+            installer_path,
+            staging_dir,
+            current_exe,
+            target_install_dir,
+            updates_root,
+        )
+        .map(|_| ()),
+        WindowsProcessElevationState::RestrictedElevatedToken => {
+            let install_log_path = updates_root.join("last-install.log");
+            let ack_path = updates_root
+                .join("apply")
+                .join(format!("ack-{target_pid}-{}.txt", uuid::Uuid::new_v4()));
+            let script = render_windows_installer_script_with_ack(
+                target_pid,
+                installer_path,
+                staging_dir,
+                current_exe,
+                target_install_dir,
+                Some(&install_log_path),
+                Some(&ack_path),
+            );
+            spawn_windows_powershell_via_explorer_with_ack(
+                updates_root,
+                target_pid,
+                &script,
+                &ack_path,
+            )
+            .map_err(|err| InfraError::Update {
+                reason: format!(
+                    "当前 nnDesk 运行在受限降权令牌下，无法直接唤起管理员安装程序且桌面外壳代理启动失败（{err}）；请彻底退出 nnDesk 后从开始菜单或桌面图标重新打开再重试更新"
+                ),
+            })
+        }
+        WindowsProcessElevationState::RealAdmin => {
+            let install_log_path = updates_root.join("last-install.log");
+            let ack_path = updates_root
+                .join("apply")
+                .join(format!("ack-{target_pid}-{}.txt", uuid::Uuid::new_v4()));
+            let script = render_windows_installer_script_with_ack(
+                target_pid,
+                installer_path,
+                staging_dir,
+                current_exe,
+                target_install_dir,
+                Some(&install_log_path),
+                Some(&ack_path),
+            );
+            if let Err(err) = spawn_windows_powershell_via_explorer_with_ack(
+                updates_root,
+                target_pid,
+                &script,
+                &ack_path,
+            ) {
+                tracing::warn!(
+                    "管理员态通过 Explorer 桌面外壳启动更新协调脚本失败，回退直启：{err}"
+                );
+                return spawn_windows_installer_helper_for_pid(
+                    target_pid,
+                    installer_path,
+                    staging_dir,
+                    current_exe,
+                    target_install_dir,
+                    updates_root,
+                )
+                .map(|_| ());
+            }
+            Ok(())
+        }
+    }
 }
 
 /// 按指定待退出 `target_pid` 生成升级协调脚本并以隐藏控制台拉起 `powershell.exe`。
@@ -86,22 +295,15 @@ pub fn spawn_windows_installer_helper_for_pid(
     spawn_windows_powershell_apply_script(updates_root, target_pid, &script)
 }
 
-/// 在 `updates_root/apply/` 下写出带 UTF-8 BOM 的 `.ps1` 脚本并以 `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`
-/// 启动隐藏 `powershell.exe`；显式将子进程工作目录切至 `updates_root` 避免锁死待清理的旧安装目录。
+/// 在 `updates_root/apply/` 下写出带 UTF-8 BOM 的 `.ps1` 协调脚本并返回其路径。
 #[cfg(windows)]
-pub fn spawn_windows_powershell_apply_script(
+fn write_windows_powershell_apply_script(
     updates_root: &Path,
     target_pid: u32,
     script: &str,
-) -> Result<std::process::Child, InfraError> {
-    use std::{
-        os::windows::process::CommandExt,
-        process::{Command, Stdio},
-    };
+) -> Result<PathBuf, InfraError> {
     use uuid::Uuid;
 
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
     let apply_dir = updates_root.join("apply");
@@ -117,6 +319,26 @@ pub fn spawn_windows_powershell_apply_script(
     script_bytes.extend_from_slice(script.as_bytes());
     fs::write(&script_path, &script_bytes)
         .map_err(|error| InfraError::storage_io("write_windows_installer_script", error))?;
+    Ok(script_path)
+}
+
+/// 在 `updates_root/apply/` 下写出带 UTF-8 BOM 的 `.ps1` 脚本并以 `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`
+/// 启动隐藏 `powershell.exe`；显式将子进程工作目录切至 `updates_root` 避免锁死待清理的旧安装目录。
+#[cfg(windows)]
+pub fn spawn_windows_powershell_apply_script(
+    updates_root: &Path,
+    target_pid: u32,
+    script: &str,
+) -> Result<std::process::Child, InfraError> {
+    use std::{
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+    };
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    let script_path = write_windows_powershell_apply_script(updates_root, target_pid, script)?;
 
     Command::new(resolve_windows_powershell_exe())
         .current_dir(updates_root)
@@ -140,13 +362,64 @@ pub fn spawn_windows_powershell_apply_script(
         })
 }
 
-/// 优先解析 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` 绝对路径，避免受工作目录同名文件干扰。
+/// 经由 Explorer 桌面外壳代理启动隐藏协调脚本，并等待脚本首行写出启动确认标记后才允许主进程退出。
+///
+/// 设计约束：`IShellDispatch2::ShellExecute` 为异步投递且不返回子进程句柄，通过启动确认握手
+/// 防止协调脚本未能真正拉起时 `nnDesk.exe` 已经自行退出。
 #[cfg(windows)]
-fn resolve_windows_powershell_exe() -> PathBuf {
-    std::env::var_os("SystemRoot")
-        .map(|root| PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
-        .filter(|path| path.is_file())
-        .unwrap_or_else(|| PathBuf::from("powershell.exe"))
+fn spawn_windows_powershell_via_explorer_with_ack(
+    updates_root: &Path,
+    target_pid: u32,
+    script: &str,
+    startup_ack_path: &Path,
+) -> Result<(), InfraError> {
+    use std::time::{Duration, Instant};
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    const ACK_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+    const ACK_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+    let script_path = write_windows_powershell_apply_script(updates_root, target_pid, script)?;
+    let _ = fs::remove_file(startup_ack_path);
+
+    let script_arg = crate::platform::win_session::quote_windows_command_arg(
+        &script_path.to_string_lossy(),
+        true,
+    )
+    .map_err(|err| {
+        let _ = fs::remove_file(&script_path);
+        InfraError::Update {
+            reason: format!("构造协调脚本参数失败：{err}"),
+        }
+    })?;
+    let ps_exe = resolve_windows_powershell_exe();
+    let ps_args = format!(
+        "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File {script_arg}"
+    );
+
+    if let Err(err) =
+        launch_via_explorer_shell(&ps_exe, &ps_args, Some(updates_root), "open", SW_HIDE.0)
+    {
+        let _ = fs::remove_file(&script_path);
+        let _ = fs::remove_file(startup_ack_path);
+        return Err(InfraError::Update {
+            reason: format!("通过 Explorer 桌面外壳启动更新协调脚本失败：{err}"),
+        });
+    }
+
+    let deadline = Instant::now() + ACK_WAIT_TIMEOUT;
+    while Instant::now() < deadline {
+        if startup_ack_path.is_file() {
+            return Ok(());
+        }
+        std::thread::sleep(ACK_POLL_INTERVAL);
+    }
+
+    let _ = fs::remove_file(&script_path);
+    let _ = fs::remove_file(startup_ack_path);
+    Err(InfraError::Update {
+        reason: "等待 Explorer 代理启动的更新协调脚本就绪超时（5 秒）".to_owned(),
+    })
 }
 
 /// 生成 Windows 管理员 Inno Setup 提权升级协调 PowerShell 脚本（纯函数，便于跨平台单测校验参数与状态流转）。
@@ -165,10 +438,47 @@ pub fn render_windows_installer_script(
     target_install_dir: Option<&Path>,
     install_log_path: Option<&Path>,
 ) -> String {
+    render_windows_installer_script_with_ack(
+        target_pid,
+        installer_path,
+        staging_dir,
+        current_exe,
+        target_install_dir,
+        install_log_path,
+        None,
+    )
+}
+
+/// 生成带可选启动确认握手标记的 Windows 提权升级协调 PowerShell 脚本。
+///
+/// 当通过 Explorer COM 异步启动时传入 `startup_ack_path`，脚本在定义完解码函数后立即落盘确认标记，
+/// 并在 `finally` 中一并清理该标记文件，确保无残留且避免主进程盲目退出。
+pub fn render_windows_installer_script_with_ack(
+    target_pid: u32,
+    installer_path: &Path,
+    staging_dir: &Path,
+    current_exe: &Path,
+    target_install_dir: Option<&Path>,
+    install_log_path: Option<&Path>,
+    startup_ack_path: Option<&Path>,
+) -> String {
     let setup_exe_b64 = encode_utf8_b64(&installer_path.to_string_lossy());
     let staging_b64 = encode_utf8_b64(&staging_dir.to_string_lossy());
     let fallback_exe_b64 = encode_utf8_b64(&current_exe.to_string_lossy());
     let uninstall_reg_b64 = encode_utf8_b64(&format!(r"HKLM:\{WINDOWS_INNO_UNINSTALL_SUBKEY}"));
+
+    let (startup_ack_write, startup_ack_cleanup) = if let Some(ack_path) = startup_ack_path {
+        let ack_b64 = encode_utf8_b64(&ack_path.to_string_lossy());
+        (
+            format!(
+                "$startupAckFile = Decode-Utf8Base64 '{ack_b64}'\nSet-Content -LiteralPath $startupAckFile -Value 'started' -Encoding UTF8 -ErrorAction SilentlyContinue\n"
+            ),
+            "    Remove-Item -LiteralPath $startupAckFile -Force -ErrorAction SilentlyContinue\n"
+                .to_owned(),
+        )
+    } else {
+        (String::new(), String::new())
+    };
 
     let mut arg_parts = vec![
         "    '/SILENT'".to_owned(),
@@ -230,7 +540,7 @@ function Decode-Utf8Base64 {{
     if ([string]::IsNullOrEmpty($Encoded)) {{ return '' }}
     return [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($Encoded))
 }}
-if (-not (Get-Command Invoke-NnDeskElevatedSetup -ErrorAction SilentlyContinue)) {{
+{startup_ack_write}if (-not (Get-Command Invoke-NnDeskElevatedSetup -ErrorAction SilentlyContinue)) {{
     function Invoke-NnDeskElevatedSetup {{
         param([string]$FilePath, [string]$Arguments)
         $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -316,7 +626,7 @@ try {{
     }}
 }} finally {{
     Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+{startup_ack_cleanup}    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 }}
 "#
     )

@@ -8,9 +8,10 @@ use std::{error::Error, path::Path};
 
 use nndesk_infrastructure::{
     ELEVATED_DIAG_DIR_SDDL, ELEVATED_OP_DIAGNOSTIC_FILENAME, ElevatedOpDiagnostic,
-    HOST_INSTALL_SERVICE_ARG, SERVICE_DATA_DIR_SDDL, ServiceStartPollOutcome,
-    classify_service_start_poll, extract_matching_elevated_error, format_elevated_setup_exit_error,
-    format_service_win32_error, should_harden_service_parent_dir,
+    ExplorerElevatedTrampolineResult, HOST_INSTALL_SERVICE_ARG, SERVICE_DATA_DIR_SDDL,
+    ServiceStartPollOutcome, classify_service_start_poll, extract_matching_elevated_error,
+    format_elevated_setup_exit_error, format_service_win32_error,
+    parse_explorer_elevated_trampoline_result, should_harden_service_parent_dir,
     write_elevated_op_diagnostic_to_path,
 };
 
@@ -245,4 +246,44 @@ fn should_harden_service_parent_dir_matches_nndesk_host_layout() {
     )));
     assert!(!should_harden_service_parent_dir(Path::new("host")));
     assert!(!should_harden_service_parent_dir(Path::new("")));
+}
+
+/// 验证 Explorer 代理提权跳板脚本结果解析器对 BOM、成功/失败/取消（1223）及损坏文本的严格处理。
+#[test]
+fn parse_explorer_elevated_trampoline_result_covers_valid_and_invalid_inputs() {
+    assert_eq!(
+        parse_explorer_elevated_trampoline_result("\u{feff}ok|1234|0\r\n"),
+        Some(ExplorerElevatedTrampolineResult::Exited {
+            pid: 1234,
+            exit_code: 0
+        })
+    );
+    assert_eq!(
+        parse_explorer_elevated_trampoline_result("ok|5678|5"),
+        Some(ExplorerElevatedTrampolineResult::Exited {
+            pid: 5678,
+            exit_code: 5
+        })
+    );
+    assert_eq!(
+        parse_explorer_elevated_trampoline_result("\u{feff}err|1223|The operation was canceled"),
+        Some(ExplorerElevatedTrampolineResult::LaunchFailed {
+            win32_code: 1223,
+            message: "The operation was canceled".to_owned()
+        })
+    );
+    assert_eq!(
+        parse_explorer_elevated_trampoline_result("err|2|File not found|extra"),
+        Some(ExplorerElevatedTrampolineResult::LaunchFailed {
+            win32_code: 2,
+            message: "File not found|extra".to_owned()
+        })
+    );
+    assert_eq!(parse_explorer_elevated_trampoline_result(""), None);
+    assert_eq!(parse_explorer_elevated_trampoline_result("ok|bad|0"), None);
+    assert_eq!(parse_explorer_elevated_trampoline_result("ok|1234"), None);
+    assert_eq!(
+        parse_explorer_elevated_trampoline_result("unknown|1|msg"),
+        None
+    );
 }

@@ -627,35 +627,63 @@ pub(crate) fn is_isolated_runtime() -> bool {
     std::env::var_os(CONFIG_ROOT_ENV_VAR).is_some_and(|v| !v.is_empty())
 }
 
-/// 在 Windows 生产环境通过绝对路径 PowerShell 与环境变量传递目标可执行路径，延迟拉起新实例并请求当前实例优雅退出：
-/// 彻底规避 `cmd.exe /C` 对含空格路径（如 `C:\Program Files\nnDesk\nnDesk.exe`）的引号转义失效及元字符注入风险。
+/// 在 Windows 生产环境通过绝对路径 PowerShell 延迟拉起新实例并请求当前实例优雅退出：
+/// - 彻底规避 `cmd.exe /C` 对含空格路径（如 `C:\Program Files\nnDesk\nnDesk.exe`）的引号转义失效及元字符注入风险；
+/// - 当当前实例处于 `RestrictedElevatedToken` 或 `RealAdmin` 时，优先经 Explorer 桌面外壳代理启动重启脚本，
+///   确保重启后的 `nnDesk.exe` 恢复干净普通用户令牌（修复假提权锁死并避免 UIPI 破坏拖放），无桌面外壳时回退直启。
 pub(crate) fn schedule_self_relaunch_and_quit(
     window_cmd_tx: &crossbeam_channel::Sender<WindowCommand>,
 ) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        use std::path::PathBuf;
         use std::process::{Command, Stdio};
+
+        use nndesk_infrastructure::platform::win_elevation::{
+            WindowsProcessElevationState, build_windows_relaunch_ps_encoded_command,
+            current_process_elevation_state, launch_via_explorer_shell,
+            resolve_windows_powershell_exe,
+        };
         use tracing::{info, warn};
 
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const SW_HIDE: i32 = 0;
 
         let Ok(exe_path) = std::env::current_exe() else {
             return false;
         };
-        let system_root = std::env::var_os("SystemRoot")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        let ps_exe = system_root
-            .join("System32")
-            .join("WindowsPowerShell")
-            .join("v1.0")
-            .join("powershell.exe");
+        let ps_exe = resolve_windows_powershell_exe();
+        let current_pid = std::process::id();
 
-        let current_pid = std::process::id().to_string();
+        let should_escape_via_explorer = matches!(
+            current_process_elevation_state(),
+            Ok(WindowsProcessElevationState::RestrictedElevatedToken
+                | WindowsProcessElevationState::RealAdmin)
+        );
+        if should_escape_via_explorer {
+            let encoded = build_windows_relaunch_ps_encoded_command(&exe_path, current_pid);
+            let ps_args =
+                format!("-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {encoded}");
+            match launch_via_explorer_shell(&ps_exe, &ps_args, exe_path.parent(), "open", SW_HIDE) {
+                Ok(()) => {
+                    if window_cmd_tx.send(WindowCommand::QuitApplication).is_ok() {
+                        info!(
+                            exe = %exe_path.display(),
+                            "已通过 Explorer 桌面外壳安排自重启以恢复干净普通用户令牌"
+                        );
+                        return true;
+                    }
+                    warn!("桌面端窗口命令通道已关闭，无法触发自动退出重启，请手动重启 nnDesk");
+                    return false;
+                }
+                Err(err) => {
+                    warn!("经 Explorer 桌面外壳安排自重启失败，回退直启：{err}");
+                }
+            }
+        }
+
+        let current_pid_str = current_pid.to_string();
         // 显式等待旧 PID 退出后再以可执行文件所在目录为工作目录拉起新实例，彻底消除 1.2s 盲睡导致的单实例竞态双杀。
         match Command::new(&ps_exe)
             .args([
@@ -666,7 +694,7 @@ pub(crate) fn schedule_self_relaunch_and_quit(
                 "-Command",
                 "Wait-Process -Id ([int]$env:NNDESK_OLD_PID) -Timeout 12 -ErrorAction SilentlyContinue; $wd = Split-Path -Parent $env:NNDESK_RELAUNCH_EXE; Start-Process -FilePath $env:NNDESK_RELAUNCH_EXE -WorkingDirectory $wd",
             ])
-            .env("NNDESK_OLD_PID", &current_pid)
+            .env("NNDESK_OLD_PID", &current_pid_str)
             .env("NNDESK_RELAUNCH_EXE", &exe_path)
             .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
             .stdin(Stdio::null())

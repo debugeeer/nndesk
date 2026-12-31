@@ -14,7 +14,10 @@ pub mod staging;
 
 #[cfg(windows)]
 pub use apply::platform::spawn_windows_powershell_apply_script;
-pub use apply::platform::{LAST_UPDATE_ERROR_FILE_NAME, take_last_update_failure_notice};
+pub use apply::platform::{
+    LAST_UPDATE_ERROR_FILE_NAME, extract_inno_install_log_failure_detail,
+    render_windows_installer_script_with_ack, take_last_update_failure_notice,
+};
 #[cfg(windows)]
 pub use apply::spawn_windows_installer_helper_for_pid;
 pub use apply::{

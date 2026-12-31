@@ -4,7 +4,7 @@
 
 #![cfg(windows)]
 
-use std::{ffi::c_void, mem::size_of, ptr};
+use std::{ffi::c_void, ptr};
 
 use windows::{
     Win32::{
@@ -13,9 +13,8 @@ use windows::{
             HANDLE, LUID, RPC_E_CHANGED_MODE,
         },
         Security::{
-            AdjustTokenPrivileges, GetTokenInformation, LookupPrivilegeValueW,
-            SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_PRIVILEGES,
-            TOKEN_QUERY, TokenElevation,
+            AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
+            TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
         },
         System::{
             Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
@@ -392,32 +391,11 @@ pub(crate) fn call_block_input_on_current_thread(locked: bool) -> Result<(), Inf
     })
 }
 
-/// 查询当前进程令牌是否已提权。
+/// 查询当前进程是否实际具备有效管理员权限（委派给真实 `BUILTIN\Administrators` 成员校验）。
+///
+/// 避免仅检查 `TokenIsElevated` 时将受限降权/SAFER 令牌误判为管理员。
 pub(crate) fn is_current_process_elevated() -> Result<bool, InfraError> {
-    let mut token = HANDLE::default();
-    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.map_err(|err| {
-        InfraError::SystemControl {
-            action: "token_elevation",
-            reason: format!("打开进程令牌失败：{err}"),
-        }
-    })?;
-    let _token_guard = OwnedHandle(token);
-    let mut elevation = TOKEN_ELEVATION::default();
-    let mut returned = 0u32;
-    unsafe {
-        GetTokenInformation(
-            token,
-            TokenElevation,
-            Some((&mut elevation as *mut TOKEN_ELEVATION).cast::<c_void>()),
-            size_of::<TOKEN_ELEVATION>() as u32,
-            &mut returned,
-        )
-    }
-    .map_err(|err| InfraError::SystemControl {
-        action: "token_elevation",
-        reason: format!("查询进程提权状态失败：{err}"),
-    })?;
-    Ok(elevation.TokenIsElevated != 0)
+    crate::platform::win_elevation::is_current_process_real_admin()
 }
 
 fn enable_shutdown_privilege(action: &'static str) -> Result<(), InfraError> {

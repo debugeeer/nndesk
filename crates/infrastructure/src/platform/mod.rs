@@ -144,6 +144,8 @@ pub mod win_driver_setup;
 #[cfg(feature = "desktop")]
 pub mod win_drop_target;
 #[cfg(feature = "desktop")]
+pub mod win_elevation;
+#[cfg(feature = "desktop")]
 pub mod win_host_ipc;
 #[cfg(feature = "desktop")]
 pub mod win_idd_driver;

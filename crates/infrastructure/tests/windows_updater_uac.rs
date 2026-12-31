@@ -5,9 +5,12 @@
 use std::{fs, path::Path};
 
 use nndesk_infrastructure::{
+    platform::win_elevation::{WindowsProcessElevationState, classify_windows_elevation},
     take_last_update_failure_notice,
     updater::{
-        LAST_UPDATE_ERROR_FILE_NAME, WINDOWS_INNO_UNINSTALL_SUBKEY, render_windows_installer_script,
+        LAST_UPDATE_ERROR_FILE_NAME, WINDOWS_INNO_UNINSTALL_SUBKEY,
+        extract_inno_install_log_failure_detail, render_windows_installer_script,
+        render_windows_installer_script_with_ack,
     },
 };
 
@@ -455,5 +458,164 @@ fn windows_powershell_handles_smart_quotes_special_chars_and_real_win32_exceptio
     assert!(
         notice.contains("退出码 2"),
         "真实 PS 5.1 必须沿 InnerException 链提取到 Win32Exception NativeErrorCode=2，实际：{notice}"
+    );
+}
+
+/// 覆盖 `classify_windows_elevation` 的全部 4 种令牌组合，确保假提权受限令牌被准确识别。
+#[test]
+fn classify_windows_elevation_distinguishes_all_four_token_states() {
+    assert_eq!(
+        classify_windows_elevation(true, true),
+        WindowsProcessElevationState::RealAdmin
+    );
+    assert_eq!(
+        classify_windows_elevation(false, true),
+        WindowsProcessElevationState::RealAdmin
+    );
+    assert_eq!(
+        classify_windows_elevation(true, false),
+        WindowsProcessElevationState::RestrictedElevatedToken
+    );
+    assert_eq!(
+        classify_windows_elevation(false, false),
+        WindowsProcessElevationState::StandardUnelevated
+    );
+}
+
+/// 验证 Inno Setup 真实日志（含缺管理员权限弹窗、常规弹窗、异常行与孤立 EAbort）的诊断提取与消费拼装。
+#[test]
+fn extract_inno_install_log_failure_detail_and_enriches_generic_notice() {
+    let real_admin_log = concat!(
+        "\u{feff}",
+        "2026-12-31 17:19:25.592   Log opened. (Time zone: UTC+08:00)\r\n",
+        "2026-12-31 17:19:25.593   User privileges: None\r\n",
+        "2026-12-31 17:19:25.593   Defaulting to OK for suppressed message box (OK):\r\n",
+        "                          You must be logged in as an administrator when installing this program.\r\n",
+        "2026-12-31 17:19:25.593   Got EAbort exception.\r\n",
+        "2026-12-31 17:19:25.593   Log closed.\r\n",
+    );
+    let admin_detail =
+        extract_inno_install_log_failure_detail(real_admin_log).expect("admin detail");
+    assert!(admin_detail.contains("管理员权限"), "detail={admin_detail}");
+    assert!(admin_detail.contains("开始菜单"), "detail={admin_detail}");
+
+    let generic_msgbox_log = concat!(
+        "2026-12-31 17:19:25.593   Message box (OK):\r\n",
+        "                          An error occurred while trying to replace the existing file:\r\n",
+        "                          DeleteFile failed; code 5.\r\n",
+        "2026-12-31 17:19:25.594   Deinitializing Setup.\r\n",
+    );
+    assert_eq!(
+        extract_inno_install_log_failure_detail(generic_msgbox_log).as_deref(),
+        Some(
+            "An error occurred while trying to replace the existing file: DeleteFile failed; code 5."
+        )
+    );
+
+    let exception_log = concat!(
+        "2026-12-31 17:19:25.593   Exception message: Out of disk space on C:\r\n",
+        "2026-12-31 17:19:25.594   Log closed.\r\n",
+    );
+    assert_eq!(
+        extract_inno_install_log_failure_detail(exception_log).as_deref(),
+        Some("Exception message: Out of disk space on C:")
+    );
+
+    // 孤立 `Got EAbort exception.` 不应返回噪音详情。
+    assert_eq!(
+        extract_inno_install_log_failure_detail(
+            "2026-12-31 17:19:25.593   Got EAbort exception.\n"
+        ),
+        None
+    );
+
+    // 验证 take_last_update_failure_notice 仅对笼统退出码提示附加 last-install.log 诊断，且保留日志文件。
+    let temp = tempfile::tempdir().expect("tempdir");
+    let updates_root = temp.path().join("updates");
+    fs::create_dir_all(&updates_root).unwrap();
+    let log_path = updates_root.join("last-install.log");
+    let err_path = updates_root.join(LAST_UPDATE_ERROR_FILE_NAME);
+
+    fs::write(&log_path, real_admin_log).unwrap();
+    fs::write(&err_path, "\u{feff}升级安装程序未完成（退出码 1）\r\n").unwrap();
+    let enriched = take_last_update_failure_notice(&updates_root).expect("enriched notice");
+    assert!(
+        enriched.starts_with("升级安装程序未完成（退出码 1）：") && enriched.contains("管理员权限"),
+        "enriched={enriched}"
+    );
+    assert!(
+        log_path.exists(),
+        "消费失败提示后必须保留 last-install.log 供排查"
+    );
+
+    // UAC 1223 提示保持原样不被 last-install.log 干扰。
+    fs::write(&err_path, "用户取消了 UAC 管理员提权确认（退出码 1223）").unwrap();
+    let uac_notice = take_last_update_failure_notice(&updates_root).expect("uac notice");
+    assert_eq!(uac_notice, "用户取消了 UAC 管理员提权确认（退出码 1223）");
+}
+
+/// 验证真机 Windows 权级探测可用，且带启动确认标记的协调脚本在真实 PS 5.1 中写出并在 `finally` 清理确认文件。
+#[cfg(windows)]
+#[test]
+fn windows_elevation_probe_and_startup_ack_script_lifecycle() {
+    use nndesk_infrastructure::{
+        platform::win_elevation::current_process_elevation_state,
+        updater::spawn_windows_powershell_apply_script,
+    };
+
+    let state = current_process_elevation_state().expect("probe current process elevation");
+    assert!(matches!(
+        state,
+        WindowsProcessElevationState::RealAdmin
+            | WindowsProcessElevationState::StandardUnelevated
+            | WindowsProcessElevationState::RestrictedElevatedToken
+    ));
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let pid = exited_windows_pid();
+    let updates_root = temp.path().join("updates");
+    let staging_dir = updates_root.join("staging");
+    let mock_pf = temp.path().join("pf");
+    fs::create_dir_all(&staging_dir).unwrap();
+    fs::create_dir_all(&mock_pf).unwrap();
+
+    let ack_path = updates_root.join("apply").join("startup-ack.txt");
+    let ack_seen_marker = temp.path().join("ack-seen.txt");
+    let fake_setup = staging_dir.join("ok.cmd");
+    // 模拟安装器运行期间观测 startup-ack.txt 是否已写出。
+    fs::write(
+        &fake_setup,
+        format!(
+            "@echo off\r\nif exist \"{}\" echo SEEN > \"{}\"\r\nexit /b 0\r\n",
+            ack_path.display(),
+            ack_seen_marker.display()
+        ),
+    )
+    .unwrap();
+    let fallback_exe = temp.path().join("old-nnDesk.exe");
+    fs::write(&fallback_exe, b"MZ").unwrap();
+    let runas_rec = temp.path().join("ack-runas.txt");
+    let launch_rec = temp.path().join("ack-launch.txt");
+
+    let prod_script = render_windows_installer_script_with_ack(
+        pid,
+        &fake_setup,
+        &staging_dir,
+        &fallback_exe,
+        None,
+        None,
+        Some(&ack_path),
+    );
+    let harness =
+        build_isolated_ps_harness(&prod_script, false, None, &mock_pf, &runas_rec, &launch_rec);
+    let mut child = spawn_windows_powershell_apply_script(&updates_root, pid, &harness)
+        .expect("spawn powershell with ack");
+    assert!(child.wait().expect("wait ps").success());
+
+    let seen = fs::read_to_string(&ack_seen_marker).expect("ack file must exist before setup");
+    assert!(seen.contains("SEEN"));
+    assert!(
+        !ack_path.exists(),
+        "finally 块必须清理 startup-ack.txt 避免残留"
     );
 }

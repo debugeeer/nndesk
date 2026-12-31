@@ -19,7 +19,9 @@ pub use unix::unix_relaunch_wait_script;
 #[cfg(windows)]
 pub(super) use windows_apply::spawn_windows_installer_helper;
 pub use windows_apply::{
-    LAST_UPDATE_ERROR_FILE_NAME, render_windows_installer_script, take_last_update_failure_notice,
+    LAST_UPDATE_ERROR_FILE_NAME, extract_inno_install_log_failure_detail,
+    render_windows_installer_script, render_windows_installer_script_with_ack,
+    take_last_update_failure_notice,
 };
 #[cfg(windows)]
 pub use windows_apply::{

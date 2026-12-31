@@ -267,6 +267,42 @@ pub fn format_elevated_setup_exit_error(
     }
 }
 
+/// Explorer 桌面外壳代理提权跳板脚本回传的结果结构。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExplorerElevatedTrampolineResult {
+    /// 提权子进程已启动并正常退出，携带 PID（供关联诊断文件）与真实退出码。
+    Exited { pid: u32, exit_code: u32 },
+    /// 发起 UAC 或拉起提权子进程本身失败（例如用户拒绝 UAC 返回 `1223`）。
+    LaunchFailed { win32_code: u32, message: String },
+}
+
+/// 纯函数：解析 Explorer 代理提权跳板脚本写出的 `ok|<pid>|<exit_code>` 或 `err|<win32_code>|<message>`。
+///
+/// 剥离 PowerShell 5.1 UTF-8 BOM 并拒绝格式不合法或 PID/退出码无法解析的损坏输出。
+pub fn parse_explorer_elevated_trampoline_result(
+    raw: &str,
+) -> Option<ExplorerElevatedTrampolineResult> {
+    let cleaned = raw.trim_start_matches('\u{feff}').trim();
+    let mut parts = cleaned.splitn(3, '|');
+    let kind = parts.next()?;
+    match kind {
+        "ok" => {
+            let pid = parts.next()?.trim().parse::<u32>().ok()?;
+            let exit_code = parts.next()?.trim().parse::<u32>().ok()?;
+            Some(ExplorerElevatedTrampolineResult::Exited { pid, exit_code })
+        }
+        "err" => {
+            let win32_code = parts.next()?.trim().parse::<u32>().ok()?;
+            let message = parts.next().unwrap_or("").trim().to_owned();
+            Some(ExplorerElevatedTrampolineResult::LaunchFailed {
+                win32_code,
+                message,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// 虚拟显示器驱动只读健康状态（供桌面设置页与 CLI 复用）。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum VirtualDisplayDriverHealth {
@@ -1117,13 +1153,14 @@ mod win_ops {
     };
 
     use super::{
-        BUILTIN_USERS_SID, DriverSetupAction, MANAGED_VDD_MARKER_SCHEMA_VERSION,
-        MTT_VDD_CONFIG_DIR, MTT_VDD_DEFAULT_HARDWARE_ID, ManagedVddMarker,
-        NNDESK_MANAGED_VDD_MARKER_FILENAME, elevated_op_diagnostic_path,
+        BUILTIN_USERS_SID, DriverSetupAction, ExplorerElevatedTrampolineResult,
+        MANAGED_VDD_MARKER_SCHEMA_VERSION, MTT_VDD_CONFIG_DIR, MTT_VDD_DEFAULT_HARDWARE_ID,
+        ManagedVddMarker, NNDESK_MANAGED_VDD_MARKER_FILENAME, elevated_op_diagnostic_path,
         extract_matching_elevated_error, find_oem_inf_in_pnputil_enum,
         find_steam_audio_driver_infs, format_elevated_setup_exit_error, is_valid_inf_filename,
-        is_valid_oem_inf_name, parse_inf_catalog_filename, parse_inf_root_hardware_id,
-        parse_published_oem_inf, resolve_host_exe_path_from, should_disable_idle_mtt_for_setup,
+        is_valid_oem_inf_name, parse_explorer_elevated_trampoline_result,
+        parse_inf_catalog_filename, parse_inf_root_hardware_id, parse_published_oem_inf,
+        resolve_host_exe_path_from, should_disable_idle_mtt_for_setup,
     };
     use crate::{
         error::InfraError,
@@ -1133,6 +1170,10 @@ mod win_ops {
                 ensure_root_vdd_device_installed, remove_root_vdd_devices,
                 trust_catalog_signer_certificate,
             },
+            win_elevation::{
+                WindowsProcessElevationState, current_process_elevation_state,
+                launch_via_explorer_shell, resolve_windows_powershell_exe,
+            },
             win_idd_mtt::probe_primary_hardware_encode_gpu,
             win_mtt_pnp::{MttVddPnpPort, MttVddPnpState, WindowsMttVddPnpPort},
             win_mtt_settings::initialize_mtt_vdd_settings_idle,
@@ -1140,6 +1181,7 @@ mod win_ops {
                 capture_default_audio_endpoints_snapshot, restore_default_audio_endpoints_snapshot,
             },
             win_power_win32::{is_current_process_elevated, to_wide_null},
+            win_session::quote_windows_command_arg,
         },
         storage::atomic::atomic_write_file,
     };
@@ -1602,7 +1644,10 @@ mod win_ops {
         ))
     }
 
-    /// 定位同目录 `nndesk-host.exe`，通过 Win32 `ShellExecuteExW("runas", ...)` 发起受控白名单 UAC 提权执行并等待退出。
+    /// 定位同目录 `nndesk-host.exe`，发起受控白名单 UAC 提权执行并等待退出。
+    ///
+    /// 当当前进程处于假提权受限令牌（`RestrictedElevatedToken`）下时，直接调用 `ShellExecuteExW("runas")`
+    /// 会被系统跳过 UAC 并无权执行；此时自动改经 Explorer 桌面外壳代理启动跳板脚本触发真实 UAC。
     pub(super) fn launch_elevated_host_driver_setup_win(
         action: DriverSetupAction,
     ) -> Result<(), InfraError> {
@@ -1618,6 +1663,21 @@ mod win_ops {
                     current_exe.display()
                 ),
             })?;
+
+        match current_process_elevation_state() {
+            Ok(WindowsProcessElevationState::RestrictedElevatedToken) => {
+                return launch_elevated_host_via_explorer_trampoline(&host_exe, action);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "查询当前进程真实管理员权级失败，继续尝试常规 ShellExecuteExW(runas)：{err}"
+                );
+            }
+            Ok(
+                WindowsProcessElevationState::StandardUnelevated
+                | WindowsProcessElevationState::RealAdmin,
+            ) => {}
+        }
 
         let verb = to_wide_null("runas");
         let file = to_wide_null(&host_exe.to_string_lossy());
@@ -1694,6 +1754,177 @@ mod win_ops {
             });
         }
         Ok(())
+    }
+
+    /// 在受限降权令牌下经 Explorer 桌面外壳运行一次性 PowerShell 跳板脚本，以正常令牌唤起 UAC 并回传 PID/退出码。
+    ///
+    /// 所有路径经 UTF-8 Base64 编码免疫特殊字符注入；临时目录在函数返回或超时后自动清理。
+    fn launch_elevated_host_via_explorer_trampoline(
+        host_exe: &Path,
+        action: DriverSetupAction,
+    ) -> Result<(), InfraError> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+
+        const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+        const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+        let temp_dir = tempfile::Builder::new()
+            .prefix("nndesk-elev-")
+            .tempdir()
+            .map_err(|err| InfraError::SystemControl {
+                action: "launch_elevated_host_driver_setup",
+                reason: format!("创建 Explorer 提权跳板临时目录失败：{err}"),
+            })?;
+        let script_path = temp_dir.path().join("elevate.ps1");
+        let result_tmp = temp_dir.path().join("result.tmp");
+        let result_file = temp_dir.path().join("result.txt");
+        let host_dir = host_exe.parent().unwrap_or_else(|| Path::new("."));
+
+        let b64 = |text: &str| BASE64_STANDARD.encode(text.as_bytes());
+        let host_exe_b64 = b64(&host_exe.to_string_lossy());
+        let arg_b64 = b64(action.cli_arg());
+        let host_dir_b64 = b64(&host_dir.to_string_lossy());
+        let result_tmp_b64 = b64(&result_tmp.to_string_lossy());
+        let result_file_b64 = b64(&result_file.to_string_lossy());
+
+        let script = format!(
+            r#"$ErrorActionPreference = 'Stop'
+function Decode-Utf8Base64 {{
+    param([string]$Encoded)
+    if ([string]::IsNullOrEmpty($Encoded)) {{ return '' }}
+    return [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($Encoded))
+}}
+$hostExe = Decode-Utf8Base64 '{host_exe_b64}'
+$hostArg = Decode-Utf8Base64 '{arg_b64}'
+$hostDir = Decode-Utf8Base64 '{host_dir_b64}'
+$resultTmp = Decode-Utf8Base64 '{result_tmp_b64}'
+$resultFile = Decode-Utf8Base64 '{result_file_b64}'
+try {{
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $hostExe
+    $psi.Arguments = $hostArg
+    $psi.WorkingDirectory = $hostDir
+    $psi.UseShellExecute = $true
+    $psi.Verb = 'runas'
+    $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    if ($null -eq $proc) {{
+        Set-Content -LiteralPath $resultTmp -Value 'err|1|ProcessStart returned null' -Encoding UTF8
+    }} else {{
+        try {{
+            $childPid = $proc.Id
+            $proc.WaitForExit()
+            $exitCode = [int]$proc.ExitCode
+            Set-Content -LiteralPath $resultTmp -Value "ok|$childPid|$exitCode" -Encoding UTF8
+        }} finally {{
+            $proc.Dispose()
+        }}
+    }}
+}} catch {{
+    $win32Ex = $null
+    $curEx = $_.Exception
+    while ($null -ne $curEx) {{
+        if ($curEx -is [System.ComponentModel.Win32Exception]) {{
+            $win32Ex = $curEx
+            break
+        }}
+        $curEx = $curEx.InnerException
+    }}
+    $code = if ($null -ne $win32Ex -and $win32Ex.NativeErrorCode -ne 0) {{ $win32Ex.NativeErrorCode }} else {{ 1 }}
+    $msg = ($_.Exception.Message -replace '[\r\n]+', ' ').Trim()
+    Set-Content -LiteralPath $resultTmp -Value "err|$code|$msg" -Encoding UTF8
+}} finally {{
+    if (Test-Path -LiteralPath $resultTmp -ErrorAction SilentlyContinue) {{
+        Move-Item -LiteralPath $resultTmp -Destination $resultFile -Force -ErrorAction SilentlyContinue
+    }}
+    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+}}
+"#
+        );
+
+        let mut bytes = Vec::with_capacity(UTF8_BOM.len() + script.len());
+        bytes.extend_from_slice(UTF8_BOM);
+        bytes.extend_from_slice(script.as_bytes());
+        fs::write(&script_path, &bytes).map_err(|err| InfraError::SystemControl {
+            action: "launch_elevated_host_driver_setup",
+            reason: format!("写入 Explorer 提权跳板脚本失败：{err}"),
+        })?;
+
+        let quoted_script = quote_windows_command_arg(&script_path.to_string_lossy(), true)
+            .map_err(|err| InfraError::SystemControl {
+                action: "launch_elevated_host_driver_setup",
+                reason: format!("构造 Explorer 提权跳板参数失败：{err}"),
+            })?;
+        let ps_exe = resolve_windows_powershell_exe();
+        let ps_args = format!(
+            "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File {quoted_script}"
+        );
+        launch_via_explorer_shell(&ps_exe, &ps_args, Some(host_dir), "open", SW_HIDE.0).map_err(
+            |err| InfraError::SystemControl {
+                action: "launch_elevated_host_driver_setup",
+                reason: format!(
+                    "当前进程运行在受限降权令牌下且 Explorer 桌面外壳代理提权失败（{err}）；请彻底退出 nnDesk 后从开始菜单或桌面重新打开再重试"
+                ),
+            },
+        )?;
+
+        let deadline = Instant::now() + Duration::from_millis(u64::from(ELEVATED_SETUP_WAIT_MS));
+        while Instant::now() < deadline {
+            if result_file.is_file() {
+                break;
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        if !result_file.is_file() {
+            return Err(InfraError::SystemControl {
+                action: "launch_elevated_host_driver_setup",
+                reason: format!(
+                    "等待 Explorer 代理提权驱动维护子进程（{}）完成超时",
+                    action.cli_arg()
+                ),
+            });
+        }
+        let raw_result =
+            fs::read_to_string(&result_file).map_err(|err| InfraError::SystemControl {
+                action: "launch_elevated_host_driver_setup",
+                reason: format!("读取 Explorer 提权跳板执行结果失败：{err}"),
+            })?;
+        match parse_explorer_elevated_trampoline_result(&raw_result) {
+            Some(ExplorerElevatedTrampolineResult::Exited { exit_code: 0, .. }) => Ok(()),
+            Some(ExplorerElevatedTrampolineResult::Exited { pid, exit_code }) => {
+                let diag_error = fs::read_to_string(elevated_op_diagnostic_path())
+                    .ok()
+                    .and_then(|raw| extract_matching_elevated_error(&raw, pid, action.cli_arg()));
+                Err(InfraError::SystemControl {
+                    action: "launch_elevated_host_driver_setup",
+                    reason: format_elevated_setup_exit_error(
+                        action.cli_arg(),
+                        exit_code,
+                        diag_error.as_deref(),
+                    ),
+                })
+            }
+            Some(ExplorerElevatedTrampolineResult::LaunchFailed {
+                win32_code: 1223, ..
+            }) => Err(InfraError::PermissionDenied {
+                action: "launch_elevated_host_driver_setup",
+                reason: "用户取消了管理员权限确认（UAC）".to_owned(),
+            }),
+            Some(ExplorerElevatedTrampolineResult::LaunchFailed {
+                win32_code,
+                message,
+            }) => Err(InfraError::SystemControl {
+                action: "launch_elevated_host_driver_setup",
+                reason: format!(
+                    "提权启动 nndesk-host.exe {} 失败（Win32 错误 {win32_code}）：{message}",
+                    action.cli_arg()
+                ),
+            }),
+            None => Err(InfraError::SystemControl {
+                action: "launch_elevated_host_driver_setup",
+                reason: format!("无法解析 Explorer 提权跳板返回结果：{}", raw_result.trim()),
+            }),
+        }
     }
 
     fn ensure_elevated(action: &'static str, reason: &str) -> Result<(), InfraError> {
