@@ -82,51 +82,50 @@ fn read_inno_install_log_failure_detail(log_path: &Path) -> Option<String> {
 /// 纯函数：从 Inno Setup `/LOG` 文本中提取面向用户的失败诊断摘要。
 ///
 /// 解析优先级：
-/// 1. 被静默吞掉或显式弹出的 MessageBox 正文（如缺少管理员权限）；
-/// 2. `Exception message:` / `Installation process failed` / `Aborting installation` 等明确异常行。
+/// 1. 最后一个被静默吞掉或显式弹出的 MessageBox 正文（如缺少管理员权限），避免前序非致命提示掩盖真实中止原因；
+/// 2. 最后一条 `Exception message:` / `Installation process failed` / `Aborting installation` 明确异常行。
 ///
 /// 刻意忽略孤立的 `Got EAbort exception.`，避免掩盖上游真正原因或破坏既有测试契约。
 pub fn extract_inno_install_log_failure_detail(log_content: &str) -> Option<String> {
     let lines: Vec<&str> = log_content.trim_start_matches('\u{feff}').lines().collect();
+    let mut last_msgbox_detail: Option<String> = None;
+    let mut last_exception_detail: Option<String> = None;
 
     for (idx, line) in lines.iter().enumerate() {
         let is_msgbox = (line.contains("Defaulting to ")
             && line.contains("for suppressed message box"))
             || line.contains("Message box (");
-        if !is_msgbox {
-            continue;
-        }
-        let mut msg_parts = Vec::new();
-        for cont in &lines[idx + 1..] {
-            let trimmed = cont.trim();
-            if trimmed.is_empty() {
-                if !msg_parts.is_empty() {
+        if is_msgbox {
+            let mut msg_parts = Vec::new();
+            for cont in &lines[idx + 1..] {
+                let trimmed = cont.trim();
+                if trimmed.is_empty() {
+                    if !msg_parts.is_empty() {
+                        break;
+                    }
+                    continue;
+                }
+                let starts_with_ws = cont.starts_with([' ', '\t']);
+                if !starts_with_ws || is_inno_timestamp_line(cont) {
                     break;
                 }
-                continue;
+                msg_parts.push(trimmed);
             }
-            let starts_with_ws = cont.starts_with([' ', '\t']);
-            if !starts_with_ws || is_inno_timestamp_line(cont) {
-                break;
-            }
-            msg_parts.push(trimmed);
-        }
-        if !msg_parts.is_empty() {
-            let joined = msg_parts.join(" ");
-            if joined
-                .to_ascii_lowercase()
-                .contains("you must be logged in as an administrator when installing this program")
-            {
-                return Some(
+            if !msg_parts.is_empty() {
+                let joined = msg_parts.join(" ");
+                let detail = if joined.to_ascii_lowercase().contains(
+                    "you must be logged in as an administrator when installing this program",
+                ) {
                     "安装程序未获得管理员权限，请彻底退出 nnDesk 后从开始菜单或桌面重新打开再重试更新"
-                        .to_owned(),
-                );
+                        .to_owned()
+                } else {
+                    truncate_chars(&joined, MAX_INSTALL_LOG_DETAIL_CHARS)
+                };
+                last_msgbox_detail = Some(detail);
             }
-            return Some(truncate_chars(&joined, MAX_INSTALL_LOG_DETAIL_CHARS));
+            continue;
         }
-    }
 
-    for line in &lines {
         for marker in [
             "Exception message:",
             "Installation process failed",
@@ -135,13 +134,15 @@ pub fn extract_inno_install_log_failure_detail(log_content: &str) -> Option<Stri
             if let Some(pos) = line.find(marker) {
                 let tail = line[pos..].trim();
                 if !tail.is_empty() {
-                    return Some(truncate_chars(tail, MAX_INSTALL_LOG_DETAIL_CHARS));
+                    last_exception_detail =
+                        Some(truncate_chars(tail, MAX_INSTALL_LOG_DETAIL_CHARS));
+                    break;
                 }
             }
         }
     }
 
-    None
+    last_msgbox_detail.or(last_exception_detail)
 }
 
 /// 判断一行是否以 Inno Setup 日志时间戳（`YYYY-MM-DD HH:MM:SS.`）开头。
@@ -210,50 +211,31 @@ pub(in crate::updater) fn spawn_windows_installer_helper(
         )
         .map(|_| ()),
         WindowsProcessElevationState::RestrictedElevatedToken => {
-            let install_log_path = updates_root.join("last-install.log");
-            let ack_path = updates_root
-                .join("apply")
-                .join(format!("ack-{target_pid}-{}.txt", uuid::Uuid::new_v4()));
-            let script = render_windows_installer_script_with_ack(
+            try_spawn_windows_installer_via_explorer(
                 target_pid,
                 installer_path,
                 staging_dir,
                 current_exe,
                 target_install_dir,
-                Some(&install_log_path),
-                Some(&ack_path),
-            );
-            spawn_windows_powershell_via_explorer_with_ack(
                 updates_root,
-                target_pid,
-                &script,
-                &ack_path,
             )
-            .map_err(|err| InfraError::Update {
-                reason: format!(
-                    "当前 nnDesk 运行在受限降权令牌下，无法直接唤起管理员安装程序且桌面外壳代理启动失败（{err}）；请彻底退出 nnDesk 后从开始菜单或桌面图标重新打开再重试更新"
-                ),
+            .map_err(|err| {
+                tracing::warn!(
+                    "受限降权令牌下通过 Explorer 桌面外壳启动更新协调脚本失败：{err}"
+                );
+                InfraError::Update {
+                    reason: "当前应用运行在受限权限环境中，无法直接唤起管理员安装程序；请彻底退出 nnDesk 后从开始菜单或桌面重新打开再试，或前往发布页手动安装".to_owned(),
+                }
             })
         }
         WindowsProcessElevationState::RealAdmin => {
-            let install_log_path = updates_root.join("last-install.log");
-            let ack_path = updates_root
-                .join("apply")
-                .join(format!("ack-{target_pid}-{}.txt", uuid::Uuid::new_v4()));
-            let script = render_windows_installer_script_with_ack(
+            if let Err(err) = try_spawn_windows_installer_via_explorer(
                 target_pid,
                 installer_path,
                 staging_dir,
                 current_exe,
                 target_install_dir,
-                Some(&install_log_path),
-                Some(&ack_path),
-            );
-            if let Err(err) = spawn_windows_powershell_via_explorer_with_ack(
                 updates_root,
-                target_pid,
-                &script,
-                &ack_path,
             ) {
                 tracing::warn!(
                     "管理员态通过 Explorer 桌面外壳启动更新协调脚本失败，回退直启：{err}"
@@ -271,6 +253,32 @@ pub(in crate::updater) fn spawn_windows_installer_helper(
             Ok(())
         }
     }
+}
+
+/// 生成带启动确认与超时取消守卫的升级协调脚本并经 Explorer 桌面外壳启动。
+#[cfg(windows)]
+fn try_spawn_windows_installer_via_explorer(
+    target_pid: u32,
+    installer_path: &Path,
+    staging_dir: &Path,
+    current_exe: &Path,
+    target_install_dir: Option<&Path>,
+    updates_root: &Path,
+) -> Result<(), InfraError> {
+    let install_log_path = updates_root.join("last-install.log");
+    let ack_path = updates_root
+        .join("apply")
+        .join(format!("ack-{target_pid}-{}.txt", uuid::Uuid::new_v4()));
+    let script = render_windows_installer_script_with_ack(
+        target_pid,
+        installer_path,
+        staging_dir,
+        current_exe,
+        target_install_dir,
+        Some(&install_log_path),
+        Some(&ack_path),
+    );
+    spawn_windows_powershell_via_explorer_with_ack(updates_root, target_pid, &script, &ack_path)
 }
 
 /// 按指定待退出 `target_pid` 生成升级协调脚本并以隐藏控制台拉起 `powershell.exe`。
@@ -364,8 +372,9 @@ pub fn spawn_windows_powershell_apply_script(
 
 /// 经由 Explorer 桌面外壳代理启动隐藏协调脚本，并等待脚本首行写出启动确认标记后才允许主进程退出。
 ///
-/// 设计约束：`IShellDispatch2::ShellExecute` 为异步投递且不返回子进程句柄，通过启动确认握手
-/// 防止协调脚本未能真正拉起时 `nnDesk.exe` 已经自行退出。
+/// 设计约束：`IShellDispatch2::ShellExecute` 为异步投递且不返回子进程句柄，通过 12 秒启动确认握手
+/// 兼容 PowerShell 5.1 冷启动与安全软件扫描；超时时会先落盘同级 `.cancel` 取消哨兵再清理脚本，
+/// 杜绝晚到的协调实例在 `nnDesk` 未退出时误触发安装或删除暂存目录。
 #[cfg(windows)]
 fn spawn_windows_powershell_via_explorer_with_ack(
     updates_root: &Path,
@@ -376,11 +385,13 @@ fn spawn_windows_powershell_via_explorer_with_ack(
     use std::time::{Duration, Instant};
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
-    const ACK_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+    const ACK_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
     const ACK_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+    let cancel_path = startup_ack_path.with_extension("cancel");
     let script_path = write_windows_powershell_apply_script(updates_root, target_pid, script)?;
     let _ = fs::remove_file(startup_ack_path);
+    let _ = fs::remove_file(&cancel_path);
 
     let script_arg = crate::platform::win_session::quote_windows_command_arg(
         &script_path.to_string_lossy(),
@@ -402,6 +413,7 @@ fn spawn_windows_powershell_via_explorer_with_ack(
     {
         let _ = fs::remove_file(&script_path);
         let _ = fs::remove_file(startup_ack_path);
+        let _ = fs::remove_file(&cancel_path);
         return Err(InfraError::Update {
             reason: format!("通过 Explorer 桌面外壳启动更新协调脚本失败：{err}"),
         });
@@ -415,10 +427,12 @@ fn spawn_windows_powershell_via_explorer_with_ack(
         std::thread::sleep(ACK_POLL_INTERVAL);
     }
 
+    // 先写入取消哨兵再删除脚本，确保已加载到内存但尚未写出确认标记的晚到 PS 进程安全中止。
+    let _ = fs::write(&cancel_path, b"canceled");
     let _ = fs::remove_file(&script_path);
     let _ = fs::remove_file(startup_ack_path);
     Err(InfraError::Update {
-        reason: "等待 Explorer 代理启动的更新协调脚本就绪超时（5 秒）".to_owned(),
+        reason: "等待 Explorer 代理启动的更新协调脚本就绪超时（12 秒）".to_owned(),
     })
 }
 
@@ -467,18 +481,27 @@ pub fn render_windows_installer_script_with_ack(
     let fallback_exe_b64 = encode_utf8_b64(&current_exe.to_string_lossy());
     let uninstall_reg_b64 = encode_utf8_b64(&format!(r"HKLM:\{WINDOWS_INNO_UNINSTALL_SUBKEY}"));
 
-    let (startup_ack_write, startup_ack_cleanup) = if let Some(ack_path) = startup_ack_path {
-        let ack_b64 = encode_utf8_b64(&ack_path.to_string_lossy());
-        (
-            format!(
-                "$startupAckFile = Decode-Utf8Base64 '{ack_b64}'\nSet-Content -LiteralPath $startupAckFile -Value 'started' -Encoding UTF8 -ErrorAction SilentlyContinue\n"
-            ),
-            "    Remove-Item -LiteralPath $startupAckFile -Force -ErrorAction SilentlyContinue\n"
-                .to_owned(),
-        )
-    } else {
-        (String::new(), String::new())
-    };
+    let (startup_ack_write, startup_cancel_check, staging_cleanup, startup_ack_cleanup) =
+        if let Some(ack_path) = startup_ack_path {
+            let cancel_path = ack_path.with_extension("cancel");
+            let ack_b64 = encode_utf8_b64(&ack_path.to_string_lossy());
+            let cancel_b64 = encode_utf8_b64(&cancel_path.to_string_lossy());
+            (
+                format!(
+                    "$startupAckFile = Decode-Utf8Base64 '{ack_b64}'\n$startupCancelFile = Decode-Utf8Base64 '{cancel_b64}'\n$abortedByCancel = $false\nif (Test-Path -LiteralPath $startupCancelFile -ErrorAction SilentlyContinue) {{ $abortedByCancel = $true; Remove-Item -LiteralPath $startupCancelFile, $PSCommandPath -Force -ErrorAction SilentlyContinue; return }}\nSet-Content -LiteralPath $startupAckFile -Value 'started' -Encoding UTF8 -ErrorAction SilentlyContinue\n"
+                ),
+                "if (Test-Path -LiteralPath $startupCancelFile -ErrorAction SilentlyContinue) { $abortedByCancel = $true; return }\n    ",
+                "if (-not $abortedByCancel) { Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue }",
+                "    Remove-Item -LiteralPath $startupAckFile, $startupCancelFile -Force -ErrorAction SilentlyContinue\n",
+            )
+        } else {
+            (
+                String::new(),
+                "",
+                "Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue",
+                "",
+            )
+        };
 
     let mut arg_parts = vec![
         "    '/SILENT'".to_owned(),
@@ -572,7 +595,7 @@ try {{
         if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}
         Start-Sleep -Milliseconds 200
     }}
-    {pre_log_cleanup}$exitCode = 1
+    {startup_cancel_check}{pre_log_cleanup}$exitCode = 1
     $failureReason = ''
     try {{
         $code = Invoke-NnDeskElevatedSetup -FilePath $setupExe -Arguments $setupArgs
@@ -625,7 +648,7 @@ try {{
         }} catch {{}}
     }}
 }} finally {{
-    Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+    {staging_cleanup}
 {startup_ack_cleanup}    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 }}
 "#

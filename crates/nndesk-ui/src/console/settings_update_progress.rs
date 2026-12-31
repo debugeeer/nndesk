@@ -293,16 +293,18 @@ pub(super) fn render_error_body(
                 .border_color(theme.danger)
                 .bg(theme.background)
                 .flex()
-                .items_center()
+                .items_start()
                 .gap(px(8.0))
                 .child(
                     div()
+                        .mt(px(2.0))
                         .flex_shrink_0()
                         .text_color(theme.danger)
                         .child(Icon::new(IconName::CircleAlert).size(px(14.0))),
                 )
                 .child(
                     div()
+                        .flex_1()
                         .min_w_0()
                         .text_size(theme.text_xs)
                         .text_color(theme.danger)

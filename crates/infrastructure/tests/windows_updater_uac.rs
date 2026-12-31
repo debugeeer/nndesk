@@ -521,6 +521,21 @@ fn extract_inno_install_log_failure_detail_and_enriches_generic_notice() {
         Some("Exception message: Out of disk space on C:")
     );
 
+    // 多条 suppressed message box 共存时，应优先取最后一条真正导致中止的弹窗正文。
+    let multi_msgbox_log = concat!(
+        "2026-12-31 17:19:25.500   Defaulting to Yes for suppressed message box (Yes/No):\r\n",
+        "                          An older version is installed. Continue?\r\n",
+        "2026-12-31 17:19:25.593   Defaulting to OK for suppressed message box (OK):\r\n",
+        "                          You must be logged in as an administrator when installing this program.\r\n",
+        "2026-12-31 17:19:25.594   Got EAbort exception.\r\n",
+    );
+    let multi_detail =
+        extract_inno_install_log_failure_detail(multi_msgbox_log).expect("last msgbox wins");
+    assert!(
+        multi_detail.contains("管理员权限"),
+        "expected last msgbox detail, got={multi_detail}"
+    );
+
     // 孤立 `Got EAbort exception.` 不应返回噪音详情。
     assert_eq!(
         extract_inno_install_log_failure_detail(
@@ -554,7 +569,7 @@ fn extract_inno_install_log_failure_detail_and_enriches_generic_notice() {
     assert_eq!(uac_notice, "用户取消了 UAC 管理员提权确认（退出码 1223）");
 }
 
-/// 验证真机 Windows 权级探测可用，且带启动确认标记的协调脚本在真实 PS 5.1 中写出并在 `finally` 清理确认文件。
+/// 验证真机 Windows 权级探测可用，且带启动确认标记与取消哨兵的协调脚本在真实 PS 5.1 中完整闭环。
 #[cfg(windows)]
 #[test]
 fn windows_elevation_probe_and_startup_ack_script_lifecycle() {
@@ -606,6 +621,8 @@ fn windows_elevation_probe_and_startup_ack_script_lifecycle() {
         None,
         Some(&ack_path),
     );
+    assert!(prod_script.contains("$startupCancelFile"));
+    assert!(prod_script.contains("if (-not $abortedByCancel)"));
     let harness =
         build_isolated_ps_harness(&prod_script, false, None, &mock_pf, &runas_rec, &launch_rec);
     let mut child = spawn_windows_powershell_apply_script(&updates_root, pid, &harness)
@@ -617,5 +634,96 @@ fn windows_elevation_probe_and_startup_ack_script_lifecycle() {
     assert!(
         !ack_path.exists(),
         "finally 块必须清理 startup-ack.txt 避免残留"
+    );
+
+    // 取消哨兵回归：若 timeout 已写出 .cancel，晚到的协调脚本不得执行安装或删除 stagingDir。
+    let cancel_updates = temp.path().join("updates-canceled");
+    let cancel_staging = cancel_updates.join("staging");
+    let cancel_apply = cancel_updates.join("apply");
+    fs::create_dir_all(&cancel_staging).unwrap();
+    fs::create_dir_all(&cancel_apply).unwrap();
+    let payload_keep = cancel_staging.join("keep.bin");
+    fs::write(&payload_keep, b"keep").unwrap();
+    let cancel_ack = cancel_apply.join("late-ack.txt");
+    let cancel_sentinel = cancel_ack.with_extension("cancel");
+    fs::write(&cancel_sentinel, b"canceled").unwrap();
+    let cancel_runas = temp.path().join("cancel-runas.txt");
+    let cancel_launch = temp.path().join("cancel-launch.txt");
+    let cancel_script = render_windows_installer_script_with_ack(
+        pid,
+        &fake_setup,
+        &cancel_staging,
+        &fallback_exe,
+        None,
+        None,
+        Some(&cancel_ack),
+    );
+    let cancel_harness = build_isolated_ps_harness(
+        &cancel_script,
+        false,
+        None,
+        &mock_pf,
+        &cancel_runas,
+        &cancel_launch,
+    );
+    let mut cancel_child =
+        spawn_windows_powershell_apply_script(&cancel_updates, pid, &cancel_harness)
+            .expect("spawn canceled powershell");
+    assert!(cancel_child.wait().expect("wait canceled ps").success());
+    assert!(!cancel_runas.exists(), "取消哨兵存在时不得启动安装程序");
+    assert!(
+        payload_keep.exists(),
+        "取消哨兵存在时不得删除 stagingDir 载荷"
+    );
+    assert!(!cancel_ack.exists());
+    assert!(!cancel_sentinel.exists());
+}
+
+/// 真实 Windows COM 集成测试：验证 Rust `windows 0.62.2` 的 Explorer 桌面外壳委托链路
+/// 能拉起干净的非提权普通用户 PowerShell（`IsAdmin=False`）。
+///
+/// 无头无桌面会话（如无 `explorer.exe` 的 CI runner）时优雅跳过。
+#[cfg(windows)]
+#[test]
+fn windows_explorer_shell_launches_clean_unelevated_process() {
+    use std::time::{Duration, Instant};
+
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+    use nndesk_infrastructure::platform::win_elevation::{
+        encode_powershell_encoded_command, launch_via_explorer_shell,
+        resolve_windows_powershell_exe,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let out_file = temp.path().join("explorer-probe.txt");
+    let out_b64 = BASE64_STANDARD.encode(out_file.to_string_lossy().as_bytes());
+    let ps_script = format!(
+        "$p = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{out_b64}')); $adm = (New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); Set-Content -LiteralPath $p -Value \"IsAdmin=$adm\" -Encoding UTF8"
+    );
+    let encoded = encode_powershell_encoded_command(&ps_script);
+    let ps_exe = resolve_windows_powershell_exe();
+    let ps_args =
+        format!("-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {encoded}");
+
+    if let Err(err) = launch_via_explorer_shell(&ps_exe, &ps_args, Some(temp.path()), "open", 0) {
+        let msg = err.to_string();
+        if msg.contains("查找桌面外壳窗口") || msg.contains("连接 IShellWindows") {
+            return;
+        }
+        panic!("Explorer 桌面外壳 COM 代理启动失败：{msg}");
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if out_file.is_file() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let content = fs::read_to_string(&out_file).expect("Explorer 代理启动的探针应写出结果文件");
+    assert_eq!(
+        content.trim_start_matches('\u{feff}').trim(),
+        "IsAdmin=False",
+        "经 Explorer 桌面外壳启动的进程应运行在普通非提权用户上下文"
     );
 }
